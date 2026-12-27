@@ -1,0 +1,1261 @@
+#!/usr/bin/env python3
+"""Unified CLI for TrueGauge — double-loop calibration and adversarial evaluation for non-deterministic writing skills."""
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import sys
+from typing import Any
+
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
+from engine.anchor_diff import extract_human_diff, record_human_edits, summarize_human_edits  # noqa: E402
+from engine.budget import check_budget  # noqa: E402
+from engine.calibrator import (  # noqa: E402
+    export_blind_packets,
+    load_certified_reviewers,
+    run_calibration_models,
+    run_drafts_audit,
+)
+from engine.caliper_health import build_caliper_health_report  # noqa: E402
+from engine.common import (  # noqa: E402
+    git_head_short,
+    load_config,
+    load_rubric,
+    resolve_path,
+    resolve_state_path,
+    rubric_item_map,
+    sidecar_dir_for_repo,
+    utc_now_iso,
+    write_json,
+)
+from engine.corpus_conveyor import (  # noqa: E402
+    export_calibration_ground_truth,
+    export_gold_vs_gold_pairs,
+    ingest_document,
+    promote_pool,
+    summarize_conveyor,
+)
+from engine.corpus_gate import run_corpus_gate, run_script_audit_bench  # noqa: E402
+from engine.latency_ux import extract_latency_records  # noqa: E402
+from engine.ledger import load_validated_verdicts, score_calibration, summarize_verdicts  # noqa: E402
+from engine.open_diff import compare_checklist_vs_open  # noqa: E402
+from engine.reconstruct import (  # noqa: E402
+    export_gold_vs_gold_packet,
+    export_turing_blind_packet,
+    extract_dirty_briefs,
+    import_gold_vs_gold_verdicts,
+    import_turing_verdicts,
+    record_reconstruct_run,
+    run_reconstruct_eval,
+    run_turing_eval,
+    run_turing_gold_vs_gold,
+    summarize_reconstruct_runs,
+    summarize_turing_runs,
+)
+from engine.visual_ledger import (  # noqa: E402
+    inspect_docx_artifact,
+    inspect_xlsx_artifact,
+    load_validated_visual_verdicts,
+    load_visual_rubric_map,
+    merge_text_and_visual_summaries,
+    score_visual_calibration,
+    summarize_visual_verdicts,
+)
+from engine.watchlist import ingest_verdicts, load_watchlist, promote_item, retire_item, save_watchlist  # noqa: E402
+
+
+def _redact_for_writer(kind: str, rep: dict[str, Any]) -> dict[str, Any]:
+    """Anti-leakage writer-facing summary: exposes aggregate metrics & alarms without per-case exam details."""
+    if kind == "audit":
+        led = rep.get("ledger_summary") or {}
+        ux = rep.get("ux_latency") or {}
+        return {
+            "writer_view": True,
+            "run_id": rep.get("run_id"),
+            "draft_count": rep.get("draft_count"),
+            "progress_validity": rep.get("progress_validity"),
+            "floor_gate": rep.get("floor_gate"),
+            "uncalibrated_reviewer_warnings": rep.get("uncalibrated_reviewer_warnings"),
+            "quota_report": rep.get("quota_report"),
+            "dual_review_degraded": rep.get("dual_review_degraded"),
+            "p0_rate": led.get("p0_rate"),
+            "fail_rate": led.get("fail_rate"),
+            "recurrence_rate": led.get("recurrence_rate"),
+            "dimension_counts": led.get("dimension_counts"),
+            "open_models": rep.get("open_models"),
+            "open_p01_findings": rep.get("open_p01_findings"),
+            "stop_signal": led.get("stop_signal"),
+            "stop_signal_blocked_by_open": rep.get("stop_signal_blocked_by_open"),
+            "positive_utility": rep.get("positive_utility"),
+            "length_guard": rep.get("length_guard"),
+            "gaming_alarm": rep.get("gaming_alarm"),
+            "ux_latency_summary": {
+                "avg_wall_sec": ux.get("avg_wall_sec"),
+                "p95_wall_sec": ux.get("p95_wall_sec"),
+                "exceeded_count": ux.get("exceeded_count"),
+                "passed_ux_gate": ux.get("passed_ux_gate"),
+            }
+            if ux
+            else None,
+            "watchlist_ready_to_promote": (rep.get("watchlist_ingest") or {}).get("newly_ready_to_promote", []),
+            "note": "Per-case exam transcripts are isolated in external sidecar state; writer thread receives aggregate metrics only.",
+        }
+    if kind == "reconstruct":
+        sh = rep.get("shadow_judge_report") or {}
+        return {
+            "writer_view": True,
+            "run_id": rep.get("run_id"),
+            "telemetry_valid": rep.get("telemetry_valid"),
+            "arm_b_win_rate": rep.get("arm_b_win_rate"),
+            "ci95": rep.get("ci95"),
+            "swap_consistency": rep.get("swap_consistency"),
+            "arm_b_avg_fact_token_recall": rep.get("arm_b_avg_fact_token_recall"),
+            "arm_b_vs_gold_length_ratio": rep.get("arm_b_vs_gold_length_ratio"),
+            "arm_b_avg_ref_reads": rep.get("arm_b_avg_ref_reads"),
+            "latency_delta_sec": rep.get("latency_delta_sec"),
+            "gaming_alarm": rep.get("gaming_alarm"),
+            "shadow_overfit_warning": sh.get("overfit_warning") if sh else None,
+            "passed": rep.get("passed"),
+            "note": "Per-case judgments are isolated in external sidecar state.",
+        }
+    if kind == "turing":
+        pr = rep.get("primary") or {}
+        sh = rep.get("shadow_judge_report") or {}
+        clusters = [
+            {
+                "category": c["category"],
+                "count": c["count"],
+                "genres": c["genres"],
+                "sample_clues": c["sample_clues"][:2],
+            }
+            for c in (rep.get("clue_clusters") or [])
+        ]
+        return {
+            "writer_view": True,
+            "run_id": rep.get("run_id"),
+            "domain": rep.get("domain"),
+            "run_kind": rep.get("run_kind"),
+            "counts_as_progress": rep.get("counts_as_progress"),
+            "pair_count": rep.get("pair_count"),
+            "north_star": rep.get("north_star"),
+            "turing_fool_rate": pr.get("turing_fool_rate"),
+            "turing_fool_ci95": pr.get("turing_fool_ci95"),
+            "swap_consistency": pr.get("swap_consistency"),
+            "avg_length_ratio_vs_gold": rep.get("avg_length_ratio_vs_gold"),
+            "length_guard": rep.get("length_guard"),
+            "avg_fact_token_recall": rep.get("avg_fact_token_recall"),
+            "shadow_fool_rate": sh.get("turing_fool_rate") if sh else None,
+            "shadow_overfit_warning": sh.get("overfit_warning") if sh else None,
+            "clue_clusters": clusters,
+            "filtered_carrier_artifacts": rep.get("filtered_carrier_artifacts"),
+            "turing_watchlist_ingest": rep.get("turing_watchlist_ingest"),
+            "quota_report": rep.get("quota_report"),
+            "note": "Full per-pair transcripts are isolated in external sidecar state; non-carrier clues are clustered into the watchlist.",
+        }
+    return rep
+
+
+def _print_json(data: Any) -> None:
+    print(json.dumps(data, ensure_ascii=False, indent=2))
+
+
+def _require_target(args: argparse.Namespace) -> tuple[Path, Path | None]:
+    target = Path(args.target).expanduser().resolve()
+    cfg_p = Path(args.config).expanduser().resolve() if args.config else None
+    return target, cfg_p
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    target, cfg_p = _require_target(args)
+    skill_name = args.skill_name or target.name
+    if cfg_p is not None:
+        fw = cfg_p.parent if cfg_p.name == "config.json" else cfg_p
+    elif getattr(args, "in_repo", False):
+        fw = target / ".truegauge"
+    else:
+        fw = sidecar_dir_for_repo(target, skill_name)
+
+    cfg_path = fw / "config.json"
+    if cfg_path.exists() and not args.force:
+        print(f"TrueGauge config already exists: {cfg_path} (pass --force to overwrite)", file=sys.stderr)
+        return 1
+
+    rubric_rel = ".truegauge/rubrics/rubric_v1.0.json"
+    cfg: dict[str, Any] = {
+        "schema_version": "1.0",
+        "skill_name": skill_name,
+        "domain": args.domain,
+        "target_repo": str(target),
+        "rules": {
+            "root": args.rules_root,
+            "entry_file": args.entry_file,
+            "leaf_glob": args.leaf_glob,
+            "exclude_files": [x.strip() for x in (args.exclude_file or []) if x.strip()],
+            "core_files": [x.strip() for x in (args.core_file or []) if x.strip()],
+            "budget": {
+                "entry_max_chars": args.entry_max_chars,
+                "leaf_max_chars": args.leaf_max_chars,
+                "total_max_chars": args.total_max_chars,
+            },
+        },
+        "rubric": {
+            "active_version": "v1.0",
+            "path": rubric_rel,
+            "open_review_persona": args.open_persona,
+        },
+        "external_anchors": {
+            "calibration_ground_truth": ".truegauge/calibration/ground_truth.json",
+            "authoritative_corpus_dir": args.corpus_dir or "",
+            "human_edits_ledger": ".truegauge/anchors/human_edits.jsonl",
+            "reconstruct_ledger": ".truegauge/anchors/reconstruct_runs.jsonl",
+            "turing_ledger": ".truegauge/anchors/turing_runs.jsonl",
+        },
+        "governance": {
+            "calibration_min_recall": 0.80,
+            "calibration_max_fpr": 0.10,
+            "calibration_allow_clean_p0": False,
+            "watchlist_min_genres": 2,
+            "watchlist_min_families": 2,
+            "recurrence_alert_rounds": 2,
+            "stop_signal_clean_rounds": 2,
+        },
+    }
+    write_json(cfg_path, cfg)
+
+    rubric_path = resolve_state_path(target, fw, rubric_rel)
+    if not rubric_path.exists() or args.force:
+        write_json(
+            rubric_path,
+            {
+                "rubric_version": "v1.0",
+                "domain": args.domain,
+                "frozen_at": utc_now_iso()[:10],
+                "description": f"Frozen in-rubric regression checklist for {skill_name}.",
+                "items": [
+                    {
+                        "id": "R1.1",
+                        "dimension": "D1",
+                        "title": "Factual and numeric integrity",
+                        "basis_type": "fact",
+                        "max_severity": "P0",
+                        "default_carrier": "L1_engine_or_script",
+                        "canonical_modes": ["math_sum_conflict", "fabricated_fact_or_citation", "date_contradiction"],
+                        "criteria": "No fabricated facts, citations, arithmetic conflicts, or date contradictions.",
+                        "false_positive_guard": "Do not flag rounded summary figures when consistent with source.",
+                    }
+                ],
+            },
+        )
+
+    wl_path = fw / "watchlist.json"
+    if not wl_path.exists() or args.force:
+        write_json(wl_path, {"schema_version": "1.0", "items": {}})
+
+    cal_path = fw / "calibration" / "ground_truth.json"
+    if not cal_path.exists() or args.force:
+        write_json(cal_path, [])
+
+    (fw / "runs").mkdir(parents=True, exist_ok=True)
+    (fw / "anchors").mkdir(parents=True, exist_ok=True)
+    _print_json(
+        {
+            "status": "INITIALIZED",
+            "storage_mode": "sidecar" if fw != (target / ".truegauge") else "in_repo",
+            "target": str(target),
+            "config": str(cfg_path),
+        }
+    )
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    target, cfg_p = _require_target(args)
+    cfg = load_config(target, config_path=cfg_p)
+    state_dir = Path(cfg["_state_dir"])
+    rubric = load_rubric(target, cfg)
+    wl = load_watchlist(state_dir / "watchlist.json")
+    wl_counts: dict[str, int] = {}
+    for item in (wl.get("items") or {}).values():
+        st = item.get("status", "UNKNOWN")
+        wl_counts[st] = wl_counts.get(st, 0) + 1
+
+    runs_dir = state_dir / "runs"
+    runs = sorted(p.name for p in runs_dir.iterdir() if p.is_dir()) if runs_dir.is_dir() else []
+    cal_rel = (cfg.get("external_anchors") or {}).get("calibration_ground_truth") or ""
+    cal_count = 0
+    cal_splits: dict[str, int] = {}
+    if cal_rel:
+        cp = resolve_state_path(target, state_dir, cal_rel)
+        if cp.is_file():
+            cdata = json.loads(cp.read_text(encoding="utf-8"))
+            cal_count = len(cdata)
+            for c in cdata:
+                sp = str(c.get("split") or "unsplit")
+                cal_splits[sp] = cal_splits.get(sp, 0) + 1
+
+    rec_rel = (cfg.get("external_anchors") or {}).get("reconstruct_ledger") or ".truegauge/anchors/reconstruct_runs.jsonl"
+    rec_sum = summarize_reconstruct_runs(resolve_state_path(target, state_dir, rec_rel))
+    tur_rel = (cfg.get("external_anchors") or {}).get("turing_ledger") or ".truegauge/anchors/turing_runs.jsonl"
+    tur_sum = summarize_turing_runs(resolve_state_path(target, state_dir, tur_rel))
+    cert_reg = load_certified_reviewers(state_dir).get("reviewers") or {}
+    cert_summary = {
+        k: {
+            "passed_gate": v.get("passed_gate"),
+            "recall": v.get("defect_recall"),
+            "fpr": v.get("clean_control_fpr"),
+            "clean_p0": v.get("clean_control_p0_cases"),
+        }
+        for k, v in sorted(cert_reg.items())
+    }
+    _print_json(
+        {
+            "skill_name": cfg["skill_name"],
+            "domain": cfg.get("domain"),
+            "storage_mode": cfg.get("_storage_mode"),
+            "target_repo": str(target),
+            "git_head": git_head_short(target),
+            "rubric_version": rubric.get("rubric_version"),
+            "rubric_items": len(rubric.get("items") or []),
+            "calibration_cases": cal_count,
+            "calibration_splits": cal_splits,
+            "certified_reviewers": cert_summary,
+            "watchlist_counts": wl_counts,
+            "conveyor": summarize_conveyor(state_dir),
+            "reconstruct_runs": rec_sum["total_runs"],
+            "latest_reconstruct": rec_sum["latest"],
+            "turing_runs": tur_sum["total_runs"],
+            "latest_turing": tur_sum["latest"],
+            "recorded_runs": len(runs),
+            "latest_runs": runs[-5:],
+        }
+    )
+    return 0
+
+
+def cmd_measure(args: argparse.Namespace) -> int:
+    target, cfg_p = _require_target(args)
+    cfg = load_config(target, config_path=cfg_p)
+    rep = check_budget(target, cfg, diff_against=args.diff_against)
+    _print_json(
+        {
+            "skill_name": rep["skill_name"],
+            "passed": rep["passed"],
+            "entry": rep["entry"],
+            "leaf_count": rep["leaf_count"],
+            "avg_leaf_chars": rep["avg_leaf_chars"],
+            "total_chars": rep["total_chars"],
+            "violations": rep["violations"],
+            "diff": rep["diff"],
+            "top_leaves": rep["top_leaves"],
+        }
+    )
+    return 0
+
+
+def _load_history_runs(history_dir: Path | None, rubric_map: dict[str, dict[str, Any]], exclude_path: Path):
+    if history_dir is None or not history_dir.is_dir():
+        return []
+    out = []
+    ex_res = exclude_path.resolve()
+    for p in sorted(history_dir.glob("*/verdicts.jsonl")):
+        if p.resolve() == ex_res or "cal" in p.parent.name.lower():
+            continue
+        try:
+            rows = load_validated_verdicts(p, rubric_map)
+            if rows:
+                out.append((p.parent.name, rows))
+        except ValueError:
+            continue
+    return out
+
+
+def cmd_ledger(args: argparse.Namespace) -> int:
+    target, cfg_p = _require_target(args)
+    cfg = load_config(target, config_path=cfg_p)
+    state_dir = Path(cfg["_state_dir"])
+    rubric = load_rubric(target, cfg, Path(args.rubric) if args.rubric else None)
+    rmap = rubric_item_map(rubric)
+    jsonl_path = Path(args.jsonl).expanduser().resolve()
+    rows = load_validated_verdicts(jsonl_path, rmap)
+
+    if args.ledger_cmd == "validate":
+        _print_json({"valid": True, "records": len(rows), "file": str(jsonl_path)})
+        return 0
+    if args.ledger_cmd == "summarize":
+        wl = load_watchlist(state_dir / "watchlist.json")
+        hdir = Path(args.history_dir).expanduser().resolve() if args.history_dir else None
+        history = _load_history_runs(hdir, rmap, jsonl_path)
+        rep = summarize_verdicts(rows, rmap, watchlist=wl, history_run_rows=history, governance=cfg["governance"])
+        _print_json(rep)
+        return 0
+    if args.ledger_cmd == "calibrate":
+        gt_raw = args.ground_truth or (cfg.get("external_anchors") or {}).get("calibration_ground_truth")
+        if not gt_raw:
+            raise ValueError("Missing calibration ground truth path")
+        gt_path = resolve_state_path(target, state_dir, gt_raw)
+        gt_data = json.loads(gt_path.read_text(encoding="utf-8"))
+        rep = score_calibration(rows, gt_data, rmap, governance=cfg["governance"], split=args.split)
+        _print_json(rep)
+        return 0 if rep["all_reviewers_passed"] else 3
+    return 1
+
+
+def cmd_watchlist(args: argparse.Namespace) -> int:
+    target, cfg_p = _require_target(args)
+    cfg = load_config(target, config_path=cfg_p)
+    state_dir = Path(cfg["_state_dir"])
+    wl_path = state_dir / "watchlist.json"
+    wl = load_watchlist(wl_path)
+
+    if args.wl_cmd == "list":
+        items = list((wl.get("items") or {}).values())
+        if args.ready:
+            items = [i for i in items if i["status"] == "READY_TO_PROMOTE" or i.get("fast_track_l1_p0")]
+        elif args.status:
+            items = [i for i in items if i["status"] == args.status]
+        compact = [
+            {
+                "failure_mode_id": i["failure_mode_id"],
+                "status": i["status"],
+                "fast_track_l1_p0": i.get("fast_track_l1_p0", False),
+                "preferred_carrier": i.get("preferred_carrier"),
+                "genres": i["genres"],
+                "reviewer_families": i["reviewer_families"],
+                "sightings_count": len(i["sightings"]),
+                "promoted_carrier": i.get("promoted_carrier"),
+            }
+            for i in sorted(items, key=lambda x: (x["status"], -len(x["sightings"]), x["failure_mode_id"]))
+        ]
+        _print_json({"count": len(compact), "items": compact})
+        return 0
+
+    if args.wl_cmd == "ingest":
+        rubric = load_rubric(target, cfg)
+        rmap = rubric_item_map(rubric)
+        rows = load_validated_verdicts(Path(args.jsonl).expanduser().resolve(), rmap)
+        rep = ingest_verdicts(wl, rows, governance=cfg["governance"])
+        save_watchlist(wl_path, wl)
+        _print_json(rep)
+        return 0
+
+    if args.wl_cmd == "promote":
+        entry = promote_item(wl, args.failure_mode_id, carrier=args.carrier, note=args.note, force=args.force)
+        save_watchlist(wl_path, wl)
+        _print_json({"promoted": entry["failure_mode_id"], "carrier": entry["promoted_carrier"], "at": entry["promoted_at"]})
+        return 0
+
+    if args.wl_cmd == "retire":
+        entry = retire_item(wl, args.failure_mode_id, note=args.note)
+        save_watchlist(wl_path, wl)
+        _print_json({"retired": entry["failure_mode_id"], "note": entry["promoted_note"]})
+        return 0
+    return 1
+
+
+def cmd_open_diff(args: argparse.Namespace) -> int:
+    target, cfg_p = _require_target(args)
+    cfg = load_config(target, config_path=cfg_p)
+    rubric = load_rubric(target, cfg)
+    rmap = rubric_item_map(rubric)
+    chk_rows = load_validated_verdicts(Path(args.checklist_jsonl).expanduser().resolve(), rmap)
+    opn_rows = load_validated_verdicts(Path(args.open_jsonl).expanduser().resolve(), rmap)
+    _print_json(compare_checklist_vs_open(chk_rows, opn_rows, rmap))
+    return 0
+
+
+def cmd_anchor_diff(args: argparse.Namespace) -> int:
+    target, cfg_p = _require_target(args)
+    cfg = load_config(target, config_path=cfg_p)
+    state_dir = Path(cfg["_state_dir"])
+    ledger_rel = (cfg.get("external_anchors") or {}).get("human_edits_ledger") or ".truegauge/anchors/human_edits.jsonl"
+    ledger_path = resolve_state_path(target, state_dir, ledger_rel)
+
+    if args.ad_cmd == "extract":
+        d_txt = Path(args.draft).expanduser().read_text(encoding="utf-8")
+        f_txt = Path(args.final).expanduser().read_text(encoding="utf-8")
+        _print_json(extract_human_diff(d_txt, f_txt, case_id=args.case_id))
+        return 0
+    if args.ad_cmd == "record":
+        edits = json.loads(args.edits_json)
+        untouched = [x.strip() for x in (args.untouched or "").split(",") if x.strip()]
+        _print_json(
+            record_human_edits(
+                ledger_path,
+                case_id=args.case_id,
+                genre=args.genre,
+                edits=edits,
+                untouched_checklist_flags=untouched,
+                note=args.note or "",
+            )
+        )
+        return 0
+    if args.ad_cmd == "summarize":
+        rubric = load_rubric(target, cfg)
+        _print_json(summarize_human_edits(ledger_path, rubric_item_map(rubric)))
+        return 0
+    return 1
+
+
+def cmd_reconstruct(args: argparse.Namespace) -> int:
+    target, cfg_p = _require_target(args)
+    cfg = load_config(target, config_path=cfg_p)
+    state_dir = Path(cfg["_state_dir"])
+    ledger_rel = (cfg.get("external_anchors") or {}).get("reconstruct_ledger") or ".truegauge/anchors/reconstruct_runs.jsonl"
+    ledger_path = resolve_state_path(target, state_dir, ledger_rel)
+
+    if args.rec_cmd == "extract":
+        specs = []
+        for idx, raw in enumerate(args.doc, 1):
+            if ":" in raw and not Path(raw).exists():
+                genre, path = raw.split(":", 1)
+            else:
+                genre, path = args.default_genre, raw
+            specs.append({"case_id": f"REC_{idx:02d}", "genre": genre, "text_file": path})
+        out_p = Path(args.out).expanduser().resolve()
+        _print_json(
+            extract_dirty_briefs(
+                specs, extractor_model=args.extractor, out_path=out_p, workers=args.workers, timeout=args.timeout
+            )
+        )
+        return 0
+
+    if args.rec_cmd == "eval":
+        run_id = args.run_id or f"rec-{utc_now_iso()[:10]}"
+        rep = run_reconstruct_eval(
+            dataset_path=Path(args.dataset).expanduser().resolve(),
+            arm_a=args.arm_a,
+            arm_b=args.arm_b,
+            writer_model=args.writer_model,
+            judges=[x.strip() for x in args.judges.split(",") if x.strip()],
+            shadow_judge=args.shadow_judge or "",
+            writer_cmd=args.writer_cmd or "",
+            run_dir=state_dir / "runs" / run_id,
+            run_id=run_id,
+            ledger_path=ledger_path,
+            build_commit=args.build_commit or git_head_short(target),
+            baseline_ref=args.baseline_ref,
+            workers=args.workers,
+            timeout=args.timeout,
+        )
+        _print_json(_redact_for_writer("reconstruct", rep) if args.writer_view else rep)
+        return 0 if rep["passed"] else 3
+
+    if args.rec_cmd == "turing":
+        run_id = args.run_id or f"turing-{utc_now_iso()[:10]}"
+        tur_rel = (cfg.get("external_anchors") or {}).get("turing_ledger") or ".truegauge/anchors/turing_runs.jsonl"
+        tur_ledger = resolve_state_path(target, state_dir, tur_rel)
+        rep = run_turing_eval(
+            dataset_path=Path(args.dataset).expanduser().resolve(),
+            drafts_path=Path(args.drafts_json).expanduser().resolve(),
+            arm=args.arm,
+            judges=[x.strip() for x in args.judges.split(",") if x.strip()],
+            shadow_judge=args.shadow_judge or "",
+            run_dir=state_dir / "runs" / run_id,
+            run_id=run_id,
+            ledger_path=tur_ledger,
+            watchlist_path=state_dir / "watchlist.json",
+            governance=cfg.get("governance"),
+            domain=str(cfg.get("domain") or ""),
+            run_kind=args.run_kind,
+            max_premium_calls=args.max_premium_calls,
+            build_commit=args.build_commit or git_head_short(target),
+            workers=args.workers,
+            timeout=args.timeout,
+        )
+        _print_json(_redact_for_writer("turing", rep) if args.writer_view else rep)
+        return 0
+
+    if args.rec_cmd == "turing-export":
+        rep = export_turing_blind_packet(
+            dataset_path=Path(args.dataset).expanduser().resolve(),
+            drafts_path=Path(args.drafts_json).expanduser().resolve(),
+            arm=args.arm,
+            out_dir=Path(args.out_dir).expanduser().resolve(),
+            domain=str(cfg.get("domain") or ""),
+            max_pairs=args.max_pairs,
+        )
+        _print_json(rep)
+        return 0
+
+    if args.rec_cmd == "turing-import":
+        run_id = args.run_id or f"turing-ext-{utc_now_iso()[:10]}"
+        tur_rel = (cfg.get("external_anchors") or {}).get("turing_ledger") or ".truegauge/anchors/turing_runs.jsonl"
+        tur_ledger = resolve_state_path(target, state_dir, tur_rel)
+        rep = import_turing_verdicts(
+            packet_dir=Path(args.packet_dir).expanduser().resolve(),
+            verdicts_json=Path(args.verdicts_json).expanduser().resolve(),
+            judge_id=args.judge_id,
+            judge_family=args.judge_family,
+            run_dir=state_dir / "runs" / run_id,
+            run_id=run_id,
+            ledger_path=tur_ledger,
+            watchlist_path=state_dir / "watchlist.json",
+            governance=cfg.get("governance"),
+            build_commit=args.build_commit or git_head_short(target),
+            run_kind=args.run_kind,
+        )
+        _print_json(_redact_for_writer("turing", rep) if args.writer_view else rep)
+        return 0
+
+    if args.rec_cmd == "turing-gold-vs-gold":
+        run_id = args.run_id or f"gvg-{utc_now_iso()[:10]}"
+        pairs = export_gold_vs_gold_pairs(
+            state_dir,
+            pools=tuple(p.strip() for p in args.pools.split(",") if p.strip()),
+            tiers=tuple(t.strip() for t in args.tiers.split(",") if t.strip()),
+            max_pairs=args.max_pairs,
+        )
+        rep = run_turing_gold_vs_gold(
+            pairs=pairs,
+            judges=[x.strip() for x in args.judges.split(",") if x.strip()],
+            run_dir=state_dir / "runs" / run_id,
+            run_id=run_id,
+            domain=str(cfg.get("domain") or ""),
+            max_premium_calls=args.max_premium_calls,
+            workers=args.workers,
+            timeout=args.timeout,
+        )
+        _print_json(rep)
+        return 0 if rep["all_judges_passed"] else 3
+
+    if args.rec_cmd == "gvg-export":
+        pairs = export_gold_vs_gold_pairs(
+            state_dir,
+            pools=tuple(p.strip() for p in args.pools.split(",") if p.strip()),
+            tiers=tuple(t.strip() for t in args.tiers.split(",") if t.strip()),
+            max_pairs=args.max_pairs,
+        )
+        rep = export_gold_vs_gold_packet(
+            pairs=pairs,
+            out_dir=Path(args.out_dir).expanduser().resolve(),
+            domain=str(cfg.get("domain") or ""),
+        )
+        _print_json(rep)
+        return 0
+
+    if args.rec_cmd == "gvg-import":
+        run_id = args.run_id or f"gvg-ext-{utc_now_iso()[:10]}"
+        rep = import_gold_vs_gold_verdicts(
+            packet_dir=Path(args.packet_dir).expanduser().resolve(),
+            verdicts_json=Path(args.verdicts_json).expanduser().resolve(),
+            judge_id=args.judge_id,
+            run_dir=state_dir / "runs" / run_id,
+            run_id=run_id,
+        )
+        _print_json(rep)
+        return 0 if rep["all_judges_passed"] else 3
+
+    if args.rec_cmd == "record":
+        rec = record_reconstruct_run(
+            ledger_path,
+            run_id=args.run_id,
+            build_commit=args.build_commit or git_head_short(target),
+            baseline_ref=args.baseline_ref,
+            doc_count=args.doc_count,
+            win_rate=args.win_rate,
+            ci95_low=args.ci95_low,
+            ci95_high=args.ci95_high,
+            judges=[x.strip() for x in args.judges.split(",") if x.strip()],
+            writer_models=[x.strip() for x in args.writer_models.split(",") if x.strip()],
+            passed=args.passed,
+            notes=args.notes or "",
+        )
+        _print_json(rec)
+        return 0
+
+    if args.rec_cmd == "summarize":
+        _print_json(summarize_reconstruct_runs(ledger_path))
+        return 0
+    return 1
+
+
+def cmd_calibrate(args: argparse.Namespace) -> int:
+    target, cfg_p = _require_target(args)
+    cfg = load_config(target, config_path=cfg_p)
+    state_dir = Path(cfg["_state_dir"])
+    rubric = load_rubric(target, cfg, Path(args.rubric) if args.rubric else None)
+    gt_raw = args.ground_truth or (cfg.get("external_anchors") or {}).get("calibration_ground_truth")
+    if not gt_raw:
+        raise ValueError("Missing calibration ground truth path")
+    gt_data = json.loads(resolve_state_path(target, state_dir, gt_raw).read_text(encoding="utf-8"))
+
+    if args.cal_cmd == "export":
+        _print_json(
+            export_blind_packets(
+                target,
+                cfg,
+                rubric,
+                gt_data,
+                out_dir=Path(args.out_dir).expanduser().resolve(),
+                seed=args.seed,
+                split=args.split,
+            )
+        )
+        return 0
+
+    if args.cal_cmd == "run":
+        models = [m.strip() for m in args.models.split(",") if m.strip()]
+        run_id = args.run_id or f"cal-{utc_now_iso()[:10]}-{args.split}-{args.mode}"
+        rep = run_calibration_models(
+            target,
+            cfg,
+            rubric,
+            gt_data,
+            models=models,
+            run_id=run_id,
+            mode=args.mode,
+            workers=args.workers,
+            timeout=args.timeout,
+            seed=args.seed,
+            split=args.split,
+            open_persona=args.open_persona,
+            max_premium_calls=args.max_premium_calls,
+        )
+        _print_json(rep)
+        return 0 if rep["calibration_report"]["all_reviewers_passed"] else 3
+    return 1
+
+
+def cmd_audit_drafts(args: argparse.Namespace) -> int:
+    target, cfg_p = _require_target(args)
+    cfg = load_config(target, config_path=cfg_p)
+    rubric = load_rubric(target, cfg, Path(args.rubric) if args.rubric else None)
+    drafts_path = Path(args.drafts_json).expanduser().resolve()
+    drafts_raw = json.loads(drafts_path.read_text(encoding="utf-8"))
+    tel_raw = None
+    if args.telemetry:
+        tel_raw = json.loads(Path(args.telemetry).expanduser().resolve().read_text(encoding="utf-8"))
+    elif (drafts_path.parent / "telemetry.json").is_file():
+        tel_raw = json.loads((drafts_path.parent / "telemetry.json").read_text(encoding="utf-8"))
+    lat_recs = extract_latency_records(drafts_raw=drafts_raw, telemetry_raw=tel_raw, arm=args.arm)
+    ds_map: dict[str, dict[str, Any]] = {}
+    if args.dataset:
+        ds = json.loads(Path(args.dataset).expanduser().resolve().read_text(encoding="utf-8"))
+        ds_map = {d["case_id"]: d for d in (ds.get("docs") or [])}
+
+    items: list[dict[str, str]] = []
+    positive_meta: dict[str, dict[str, Any]] = {}
+    for cid, val in sorted(drafts_raw.items()):
+        txt = val[args.arm] if isinstance(val, dict) else str(val)
+        meta = ds_map.get(cid) or {}
+        t_entry = (tel_raw or {}).get(cid) if isinstance(tel_raw, dict) else None
+        t_arm = t_entry.get(args.arm) if isinstance(t_entry, dict) and isinstance(t_entry.get(args.arm), dict) else (t_entry if isinstance(t_entry, dict) else {})
+        positive_meta[cid] = {
+            "must_preserve_facts": meta.get("must_preserve_facts") or [],
+            "reference_chars": meta.get("reference_chars"),
+            "skill_triggered": t_arm.get("skill_triggered") if isinstance(t_arm, dict) else None,
+            "ref_reads_count": len(t_arm["ref_reads"]) if isinstance(t_arm, dict) and isinstance(t_arm.get("ref_reads"), list) else None,
+        }
+        items.append(
+            {
+                "case_id": cid,
+                "genre": str(meta.get("genre") or "document"),
+                "text": txt,
+                "source_brief": (str(meta.get("user_prompt", "")) + "\n" + str(meta.get("dirty_brief", ""))).strip(),
+            }
+        )
+    run_id = args.run_id or f"audit-{utc_now_iso()[:10]}"
+    open_models_raw = args.open_models if getattr(args, "open_models", "") else (args.open_model or "")
+    rep = run_drafts_audit(
+        target,
+        cfg,
+        rubric,
+        drafts_items=items,
+        checklist_models=[m.strip() for m in args.models.split(",") if m.strip()],
+        open_models=[m.strip() for m in open_models_raw.split(",") if m.strip()],
+        open_persona=args.open_persona,
+        latency_records=lat_recs,
+        positive_meta=positive_meta,
+        run_id=run_id,
+        run_kind=args.run_kind,
+        min_progress_batch=args.min_progress_batch,
+        require_certified=args.require_certified,
+        max_premium_calls=args.max_premium_calls,
+        workers=args.workers,
+        timeout=args.timeout,
+    )
+    _print_json(_redact_for_writer("audit", rep) if args.writer_view else rep)
+    return 4 if rep.get("dual_review_degraded") else 0
+
+
+def cmd_visual(args: argparse.Namespace) -> int:
+    target, cfg_p = _require_target(args)
+    if args.vis_cmd == "inspect":
+        art = Path(args.artifact).expanduser().resolve()
+        suf = art.suffix.lower()
+        if suf == ".xlsx":
+            rep = inspect_xlsx_artifact(art)
+            _print_json(rep)
+            return 0 if rep["passed_structural"] else 2
+        if suf == ".docx":
+            out_d = Path(args.out_dir).expanduser().resolve() if args.out_dir else art.parent / f"{art.stem}_inspect"
+            struct_cmd = ""
+            try:
+                cfg_opt = load_config(target, config_path=cfg_p)
+                struct_cmd = str((cfg_opt.get("visual") or {}).get("structural_audit_cmd") or "")
+            except FileNotFoundError:
+                pass
+            rep = inspect_docx_artifact(
+                art,
+                target_repo=target,
+                out_dir=out_d,
+                render_pages=not args.no_render,
+                structural_audit_cmd=struct_cmd,
+            )
+            _print_json(rep)
+            return 0
+        raise ValueError(f"Unsupported artifact type for visual inspect: {art.suffix} (expected .docx or .xlsx)")
+
+    cfg = load_config(target, config_path=cfg_p)
+    vis_cfg = cfg.get("visual") or {}
+    vrub_raw = args.visual_rubric or vis_cfg.get("rubric_path")
+    if not vrub_raw:
+        raise ValueError("Missing --visual-rubric or visual.rubric_path in config.json")
+    vrmap = load_visual_rubric_map(resolve_path(target, vrub_raw))
+
+    if args.vis_cmd == "merge":
+        rubric = load_rubric(target, cfg)
+        rmap = rubric_item_map(rubric)
+        t_rows = load_validated_verdicts(Path(args.text_jsonl).expanduser().resolve(), rmap)
+        v_rows = load_validated_visual_verdicts(
+            Path(args.visual_jsonl).expanduser().resolve(), vrmap, require_provenance=not args.allow_legacy
+        )
+        wl = load_watchlist(Path(cfg["_state_dir"]) / "watchlist.json")
+        t_sum = summarize_verdicts(t_rows, rmap, watchlist=wl, governance=cfg["governance"])
+        v_sum = summarize_visual_verdicts(v_rows, vrmap)
+        _print_json(merge_text_and_visual_summaries(t_sum, v_sum))
+        return 0
+
+    rows = load_validated_visual_verdicts(
+        Path(args.jsonl).expanduser().resolve(), vrmap, require_provenance=not args.allow_legacy
+    )
+    if args.vis_cmd == "validate":
+        _print_json({"valid": True, "records": len(rows)})
+        return 0
+    if args.vis_cmd == "summarize":
+        _print_json(summarize_visual_verdicts(rows, vrmap))
+        return 0
+    if args.vis_cmd == "calibrate":
+        gt_raw = args.ground_truth or vis_cfg.get("calibration_ground_truth")
+        if not gt_raw:
+            raise ValueError("Missing --ground-truth or visual.calibration_ground_truth in config.json")
+        gt = json.loads(resolve_path(target, gt_raw).read_text(encoding="utf-8"))
+        rep = score_visual_calibration(rows, gt, vrmap)
+        _print_json(rep)
+        return 0 if rep["all_reviewers_passed"] else 3
+    return 1
+
+
+def cmd_corpus_gate(args: argparse.Namespace) -> int:
+    target, cfg_p = _require_target(args)
+    cfg = load_config(target, config_path=cfg_p)
+    linter_raw = args.linter or (cfg.get("deterministic") or {}).get("linter_script")
+    if not linter_raw:
+        raise ValueError("Missing --linter or deterministic.linter_script in config.json")
+    linter_p = resolve_path(target, linter_raw)
+    extra = [x for x in (args.linter_args or "").split() if x]
+    if args.bench_dataset:
+        rep = run_script_audit_bench(
+            linter_script=linter_p,
+            dataset_path=Path(args.bench_dataset).expanduser().resolve(),
+            extra_args=extra,
+        )
+    else:
+        cdir_raw = args.corpus_dir or (cfg.get("external_anchors") or {}).get("authoritative_corpus_dir")
+        if not cdir_raw:
+            raise ValueError("Missing --corpus-dir or external_anchors.authoritative_corpus_dir in config.json")
+        rep = run_corpus_gate(linter_script=linter_p, corpus_dir=Path(cdir_raw), extra_args=extra)
+    _print_json(rep)
+    return 0 if rep["passed"] else 2
+
+
+def cmd_conveyor(args: argparse.Namespace) -> int:
+    target, cfg_p = _require_target(args)
+    cfg = load_config(target, config_path=cfg_p)
+    state_dir = Path(cfg["_state_dir"])
+
+    if args.conv_cmd == "ingest":
+        raw_text = Path(args.file).expanduser().read_text(encoding="utf-8")
+        errata_spec = json.loads(args.errata_json) if args.errata_json else None
+        rep = ingest_document(
+            state_dir,
+            doc_id=args.doc_id,
+            title=args.title,
+            raw_text=raw_text,
+            pool=args.pool,
+            genre=args.genre,
+            purpose=args.purpose,
+            issuer_name=args.issuer,
+            quality_tier=args.tier,
+            source_kind=args.source_kind,
+            strict_screen=not args.no_screen,
+            errata_spec=errata_spec,
+            notes=args.notes,
+        )
+        _print_json(rep)
+        return 0 if rep["status"] in ("INGESTED", "DUPLICATE_SKIPPED") else 2
+    if args.conv_cmd == "stats":
+        _print_json(summarize_conveyor(state_dir))
+        return 0
+    if args.conv_cmd == "promote":
+        ids = [x.strip() for x in args.doc_ids.split(",") if x.strip()]
+        _print_json(promote_pool(state_dir, ids, target_pool=args.to_pool, note=args.note))
+        return 0
+    if args.conv_cmd == "export-calibration":
+        limits = {}
+        if args.high > 0:
+            limits["high"] = args.high
+        if args.medium > 0:
+            limits["medium"] = args.medium
+        if args.low > 0:
+            limits["low"] = args.low
+        rep = export_calibration_ground_truth(
+            state_dir,
+            out_path=Path(args.out).expanduser().resolve(),
+            pools=tuple(p.strip() for p in args.pools.split(",") if p.strip()),
+            split=args.split,
+            max_per_tier=limits or None,
+        )
+        _print_json(rep)
+        return 0
+    return 1
+
+
+def cmd_caliper_health(args: argparse.Namespace) -> int:
+    target, cfg_p = _require_target(args)
+    cfg = load_config(target, config_path=cfg_p)
+    state_dir = Path(cfg["_state_dir"])
+    out_dir = Path(args.out_dir).expanduser().resolve() if args.out_dir else (state_dir / "health")
+    rep = build_caliper_health_report(state_dir, out_dir=out_dir)
+    if args.markdown:
+        print(rep["markdown"])
+    else:
+        _print_json({k: v for k, v in rep.items() if k != "markdown"})
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        description="TrueGauge — Double-loop calibration and adversarial evaluation engine for non-deterministic writing skills"
+    )
+    p.add_argument("--target", required=True, help="Path to target writing skill repository")
+    p.add_argument("--config", default="", help="Optional explicit config.json path (overrides .truegauge/ and sidecar)")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    p_init = sub.add_parser("init", help="Initialize TrueGauge profile (isolated external sidecar by default)")
+    p_init.add_argument("--skill-name", default="")
+    p_init.add_argument("--domain", default="general_writing")
+    p_init.add_argument("--rules-root", default=".")
+    p_init.add_argument("--entry-file", default="SKILL.md")
+    p_init.add_argument("--leaf-glob", default="references/*.md")
+    p_init.add_argument("--exclude-file", action="append", default=[])
+    p_init.add_argument("--core-file", action="append", default=[])
+    p_init.add_argument("--entry-max-chars", type=int, default=6000)
+    p_init.add_argument("--leaf-max-chars", type=int, default=5500)
+    p_init.add_argument("--total-max-chars", type=int, default=120000)
+    p_init.add_argument("--corpus-dir", default="")
+    p_init.add_argument("--sidecar", action="store_true", help="Store exam state in external sidecar (default)")
+    p_init.add_argument("--in-repo", action="store_true", help="Store state inside <target>/.truegauge/ instead of sidecar")
+    p_init.add_argument("--open-persona", default="")
+    p_init.add_argument("--force", action="store_true")
+    p_init.set_defaults(func=cmd_init)
+
+    p_st = sub.add_parser("status", help="Show calibration, conveyor, reconstruct & watchlist status")
+    p_st.set_defaults(func=cmd_status)
+
+    p_ms = sub.add_parser("measure", help="Observational rule char-count telemetry & git diff delta")
+    p_ms.add_argument("--diff-against", default=None)
+    p_ms.set_defaults(func=cmd_measure)
+
+    p_led = sub.add_parser("ledger", help="Validate, summarize, or score calibration on cold-review JSONL")
+    lsub = p_led.add_subparsers(dest="ledger_cmd", required=True)
+    for name in ("validate", "summarize", "calibrate"):
+        sp = lsub.add_parser(name)
+        sp.add_argument("jsonl")
+        sp.add_argument("--rubric", default=None)
+        if name == "summarize":
+            sp.add_argument("--history-dir", default=None)
+        if name == "calibrate":
+            sp.add_argument("--ground-truth", default=None)
+            sp.add_argument("--split", default="all", choices=["dev", "val", "all"])
+        sp.set_defaults(func=cmd_ledger)
+
+    p_wl = sub.add_parser("watchlist", help="Manage two-strike / cross-family promotion watchlist")
+    wsub = p_wl.add_subparsers(dest="wl_cmd", required=True)
+    pw_list = wsub.add_parser("list")
+    pw_list.add_argument("--ready", action="store_true")
+    pw_list.add_argument("--status", default=None)
+    pw_list.set_defaults(func=cmd_watchlist)
+
+    pw_ing = wsub.add_parser("ingest")
+    pw_ing.add_argument("jsonl")
+    pw_ing.set_defaults(func=cmd_watchlist)
+
+    pw_pro = wsub.add_parser("promote")
+    pw_pro.add_argument("failure_mode_id")
+    pw_pro.add_argument("--carrier", required=True, choices=["L1_engine_or_script", "L2_domain_leaf", "L3_core_rule"])
+    pw_pro.add_argument("--note", default="")
+    pw_pro.add_argument("--force", action="store_true")
+    pw_pro.set_defaults(func=cmd_watchlist)
+
+    pw_ret = wsub.add_parser("retire")
+    pw_ret.add_argument("failure_mode_id")
+    pw_ret.add_argument("--note", default="")
+    pw_ret.set_defaults(func=cmd_watchlist)
+
+    p_od = sub.add_parser("open-diff", help="Compare frozen-checklist verdicts vs checklist-free adversarial verdicts")
+    p_od.add_argument("checklist_jsonl")
+    p_od.add_argument("open_jsonl")
+    p_od.set_defaults(func=cmd_open_diff)
+
+    p_ad = sub.add_parser("anchor-diff", help="Extract & summarize human edit diffs (draft -> human final)")
+    asub = p_ad.add_subparsers(dest="ad_cmd", required=True)
+    pa_ext = asub.add_parser("extract")
+    pa_ext.add_argument("--draft", required=True)
+    pa_ext.add_argument("--final", required=True)
+    pa_ext.add_argument("--case-id", required=True)
+    pa_ext.set_defaults(func=cmd_anchor_diff)
+
+    pa_rec = asub.add_parser("record")
+    pa_rec.add_argument("--case-id", required=True)
+    pa_rec.add_argument("--genre", required=True)
+    pa_rec.add_argument("--edits-json", required=True)
+    pa_rec.add_argument("--untouched", default="")
+    pa_rec.add_argument("--note", default="")
+    pa_rec.set_defaults(func=cmd_anchor_diff)
+
+    pa_sum = asub.add_parser("summarize")
+    pa_sum.set_defaults(func=cmd_anchor_diff)
+
+    p_rc = sub.add_parser("reconstruct", help="Real-doc dirty brief extraction, AB/BA blind eval, Paired Turing & Gold-vs-Gold checks")
+    rsub = p_rc.add_subparsers(dest="rec_cmd", required=True)
+    pr_ext = rsub.add_parser("extract")
+    pr_ext.add_argument("--doc", action="append", required=True)
+    pr_ext.add_argument("--default-genre", default="document")
+    pr_ext.add_argument("--out", required=True)
+    pr_ext.add_argument("--extractor", default="openai:gpt-4.1-mini")
+    pr_ext.add_argument("--workers", type=int, default=4)
+    pr_ext.add_argument("--timeout", type=int, default=120)
+    pr_ext.set_defaults(func=cmd_reconstruct)
+
+    pr_eval = rsub.add_parser("eval")
+    pr_eval.add_argument("--dataset", required=True)
+    pr_eval.add_argument("--arm-a", default="bare")
+    pr_eval.add_argument("--arm-b", required=True)
+    pr_eval.add_argument("--writer-model", default="openai:gpt-4.1-mini")
+    pr_eval.add_argument("--writer-cmd", default="", help="Optional custom CLI writer command template (supports {skill_dir} and {model})")
+    pr_eval.add_argument("--judges", required=True, help="Comma-separated judge models (e.g. openai:gpt-4.1,anthropic:claude-sonnet-4-5)")
+    pr_eval.add_argument("--shadow-judge", default="", help="Optional 3rd-family holdout judge for anti-overfitting check")
+    pr_eval.add_argument("--run-id", default="")
+    pr_eval.add_argument("--build-commit", default="")
+    pr_eval.add_argument("--baseline-ref", default="bare")
+    pr_eval.add_argument("--workers", type=int, default=4)
+    pr_eval.add_argument("--timeout", type=int, default=220)
+    pr_eval.add_argument("--writer-view", action="store_true")
+    pr_eval.set_defaults(func=cmd_reconstruct)
+
+    pr_tur = rsub.add_parser("turing", help="Paired Real-vs-AI Turing discrimination (AB/BA swapped, symmetrically de-artifacted)")
+    pr_tur.add_argument("--dataset", required=True)
+    pr_tur.add_argument("--drafts-json", required=True)
+    pr_tur.add_argument("--arm", default="arm_b")
+    pr_tur.add_argument("--judges", required=True)
+    pr_tur.add_argument("--shadow-judge", default="")
+    pr_tur.add_argument("--run-id", default="")
+    pr_tur.add_argument("--run-kind", default="auto", choices=["auto", "progress", "retest"])
+    pr_tur.add_argument("--max-premium-calls", type=int, default=48)
+    pr_tur.add_argument("--build-commit", default="")
+    pr_tur.add_argument("--workers", type=int, default=4)
+    pr_tur.add_argument("--timeout", type=int, default=180)
+    pr_tur.add_argument("--writer-view", action="store_true")
+    pr_tur.set_defaults(func=cmd_reconstruct)
+
+    pr_texp = rsub.add_parser("turing-export", help="Export compact blind AB/BA packet for external/frontier judging")
+    pr_texp.add_argument("--dataset", required=True)
+    pr_texp.add_argument("--drafts-json", required=True)
+    pr_texp.add_argument("--arm", default="arm_b")
+    pr_texp.add_argument("--out-dir", required=True)
+    pr_texp.add_argument("--max-pairs", type=int, default=0)
+    pr_texp.set_defaults(func=cmd_reconstruct)
+
+    pr_timp = rsub.add_parser("turing-import", help="Import external blind AB/BA Turing verdicts and harvest clues")
+    pr_timp.add_argument("--packet-dir", required=True)
+    pr_timp.add_argument("--verdicts-json", required=True)
+    pr_timp.add_argument("--judge-id", required=True)
+    pr_timp.add_argument("--judge-family", required=True)
+    pr_timp.add_argument("--run-id", default="")
+    pr_timp.add_argument("--run-kind", default="auto", choices=["auto", "progress", "retest"])
+    pr_timp.add_argument("--build-commit", default="")
+    pr_timp.add_argument("--writer-view", action="store_true")
+    pr_timp.set_defaults(func=cmd_reconstruct)
+
+    pr_gvg = rsub.add_parser("turing-gold-vs-gold", help="Real-vs-Real (Gold-vs-Gold) Turing bias & carrier-shortcut audit")
+    pr_gvg.add_argument("--judges", required=True)
+    pr_gvg.add_argument("--pools", default="calibrate,retired")
+    pr_gvg.add_argument("--tiers", default="high,medium")
+    pr_gvg.add_argument("--max-pairs", type=int, default=6)
+    pr_gvg.add_argument("--run-id", default="")
+    pr_gvg.add_argument("--max-premium-calls", type=int, default=24)
+    pr_gvg.add_argument("--workers", type=int, default=4)
+    pr_gvg.add_argument("--timeout", type=int, default=180)
+    pr_gvg.set_defaults(func=cmd_reconstruct)
+
+    pr_gvge = rsub.add_parser("gvg-export", help="Export blind Real-vs-Real packet for external judge audit")
+    pr_gvge.add_argument("--out-dir", required=True)
+    pr_gvge.add_argument("--pools", default="calibrate,retired")
+    pr_gvge.add_argument("--tiers", default="high,medium")
+    pr_gvge.add_argument("--max-pairs", type=int, default=6)
+    pr_gvge.set_defaults(func=cmd_reconstruct)
+
+    pr_gvgi = rsub.add_parser("gvg-import", help="Import Real-vs-Real Turing verdicts from an external judge")
+    pr_gvgi.add_argument("--packet-dir", required=True)
+    pr_gvgi.add_argument("--verdicts-json", required=True)
+    pr_gvgi.add_argument("--judge-id", required=True)
+    pr_gvgi.add_argument("--run-id", default="")
+    pr_gvgi.set_defaults(func=cmd_reconstruct)
+
+    pr_rec = rsub.add_parser("record")
+    pr_rec.add_argument("--run-id", required=True)
+    pr_rec.add_argument("--build-commit", default="")
+    pr_rec.add_argument("--baseline-ref", required=True)
+    pr_rec.add_argument("--doc-count", type=int, required=True)
+    pr_rec.add_argument("--win-rate", type=float, required=True)
+    pr_rec.add_argument("--ci95-low", type=float, required=True)
+    pr_rec.add_argument("--ci95-high", type=float, required=True)
+    pr_rec.add_argument("--judges", required=True)
+    pr_rec.add_argument("--writer-models", required=True)
+    pr_rec.add_argument("--passed", action="store_true")
+    pr_rec.add_argument("--notes", default="")
+    pr_rec.set_defaults(func=cmd_reconstruct)
+
+    pr_sum = rsub.add_parser("summarize")
+    pr_sum.set_defaults(func=cmd_reconstruct)
+
+    p_cal = sub.add_parser("calibrate", help="Export blind packets or run cross-family caliper calibration")
+    csub = p_cal.add_subparsers(dest="cal_cmd", required=True)
+    pc_exp = csub.add_parser("export")
+    pc_exp.add_argument("--out-dir", required=True)
+    pc_exp.add_argument("--rubric", default=None)
+    pc_exp.add_argument("--ground-truth", default=None)
+    pc_exp.add_argument("--split", default="all", choices=["dev", "val", "all"])
+    pc_exp.add_argument("--seed", type=int, default=42)
+    pc_exp.set_defaults(func=cmd_calibrate)
+
+    pc_run = csub.add_parser("run")
+    pc_run.add_argument("--models", required=True)
+    pc_run.add_argument("--mode", default="checklist", choices=["checklist", "open"])
+    pc_run.add_argument("--split", default="all", choices=["dev", "val", "all"])
+    pc_run.add_argument("--run-id", default="")
+    pc_run.add_argument("--workers", type=int, default=4)
+    pc_run.add_argument("--timeout", type=int, default=120)
+    pc_run.add_argument("--rubric", default=None)
+    pc_run.add_argument("--ground-truth", default=None)
+    pc_run.add_argument("--open-persona", default="", choices=["", "strict_recipient", "strict_academic", "strict_editor"])
+    pc_run.add_argument("--max-premium-calls", type=int, default=40)
+    pc_run.add_argument("--seed", type=int, default=42)
+    pc_run.set_defaults(func=cmd_calibrate)
+
+    p_aud = sub.add_parser("audit-drafts", help="Run blind checklist + checklist-free adversarial review with floor, freshness & Goodhart guards")
+    p_aud.add_argument("--drafts-json", required=True)
+    p_aud.add_argument("--telemetry", default="")
+    p_aud.add_argument("--arm", default="arm_b")
+    p_aud.add_argument("--dataset", default="")
+    p_aud.add_argument("--models", required=True)
+    p_aud.add_argument("--open-model", default="")
+    p_aud.add_argument("--open-models", default="")
+    p_aud.add_argument("--open-persona", default="", choices=["", "strict_recipient", "strict_academic", "strict_editor"])
+    p_aud.add_argument("--run-id", default="")
+    p_aud.add_argument("--run-kind", default="auto", choices=["auto", "progress", "retest"])
+    p_aud.add_argument("--min-progress-batch", type=int, default=12)
+    p_aud.add_argument("--require-certified", action="store_true")
+    p_aud.add_argument("--max-premium-calls", type=int, default=48)
+    p_aud.add_argument("--rubric", default=None)
+    p_aud.add_argument("--workers", type=int, default=4)
+    p_aud.add_argument("--timeout", type=int, default=150)
+    p_aud.add_argument("--writer-view", action="store_true")
+    p_aud.set_defaults(func=cmd_audit_drafts)
+
+    p_vis = sub.add_parser("visual", help="Multimodal artifact inspection (DOCX/XLSX), visual ledger validation & merger")
+    vsub = p_vis.add_subparsers(dest="vis_cmd", required=True)
+    for name in ("validate", "summarize", "calibrate"):
+        sp = vsub.add_parser(name)
+        sp.add_argument("jsonl")
+        sp.add_argument("--visual-rubric", default="")
+        sp.add_argument("--allow-legacy", action="store_true")
+        if name == "calibrate":
+            sp.add_argument("--ground-truth", default="")
+        sp.set_defaults(func=cmd_visual)
+    pv_m = vsub.add_parser("merge", help="Merge text ledger and visual ledger into unified release readiness report")
+    pv_m.add_argument("text_jsonl")
+    pv_m.add_argument("visual_jsonl")
+    pv_m.add_argument("--visual-rubric", default="")
+    pv_m.add_argument("--allow-legacy", action="store_true")
+    pv_m.set_defaults(func=cmd_visual)
+
+    pv_i = vsub.add_parser("inspect", help="Inspect DOCX (SHA256, embedded media, date check, 150-DPI PNG) or XLSX (formulas & errors)")
+    pv_i.add_argument("artifact")
+    pv_i.add_argument("--out-dir", default="")
+    pv_i.add_argument("--no-render", action="store_true")
+    pv_i.set_defaults(func=cmd_visual)
+
+    p_cg = sub.add_parser("corpus-gate", help="Deterministic zero-judge corpus FP gate or error-injection script benchmark")
+    p_cg.add_argument("--linter", default="")
+    p_cg.add_argument("--linter-args", default="")
+    p_cg.add_argument("--corpus-dir", default="")
+    p_cg.add_argument("--bench-dataset", default="")
+    p_cg.set_defaults(func=cmd_corpus_gate)
+
+    p_cv = sub.add_parser("conveyor", help="Outer-loop 4-pool one-way real-document conveyor belt (3-tier quality weighted)")
+    cvsub = p_cv.add_subparsers(dest="conv_cmd", required=True)
+    pcv_i = cvsub.add_parser("ingest", help="Ingest a real document into the conveyor with cleanliness screening & SHA256 dedup")
+    pcv_i.add_argument("--doc-id", required=True)
+    pcv_i.add_argument("--title", required=True)
+    pcv_i.add_argument("--file", required=True)
+    pcv_i.add_argument("--pool", default="sealed", choices=["sealed", "eval", "calibrate", "retired"])
+    pcv_i.add_argument("--genre", default="")
+    pcv_i.add_argument("--purpose", default="")
+    pcv_i.add_argument("--issuer", default="")
+    pcv_i.add_argument("--tier", default="", choices=["", "high", "medium", "low"])
+    pcv_i.add_argument("--source-kind", default="real_clean", choices=["real_clean", "official_errata"])
+    pcv_i.add_argument("--errata-json", default="")
+    pcv_i.add_argument("--no-screen", action="store_true")
+    pcv_i.add_argument("--notes", default="")
+    pcv_i.set_defaults(func=cmd_conveyor)
+
+    pcv_s = cvsub.add_parser("stats")
+    pcv_s.set_defaults(func=cmd_conveyor)
+
+    pcv_p = cvsub.add_parser("promote")
+    pcv_p.add_argument("--doc-ids", required=True)
+    pcv_p.add_argument("--to-pool", required=True, choices=["eval", "calibrate", "retired"])
+    pcv_p.add_argument("--note", default="")
+    pcv_p.set_defaults(func=cmd_conveyor)
+
+    pcv_e = cvsub.add_parser("export-calibration")
+    pcv_e.add_argument("--out", required=True)
+    pcv_e.add_argument("--pools", default="calibrate")
+    pcv_e.add_argument("--split", default="val", choices=["dev", "val"])
+    pcv_e.add_argument("--high", type=int, default=0)
+    pcv_e.add_argument("--medium", type=int, default=0)
+    pcv_e.add_argument("--low", type=int, default=0)
+    pcv_e.set_defaults(func=cmd_conveyor)
+
+    p_ch = sub.add_parser("caliper-health", help="Build unified outer-loop Caliper Health Scorecard (JSON + Markdown)")
+    p_ch.add_argument("--out-dir", default="")
+    p_ch.add_argument("--markdown", action="store_true")
+    p_ch.set_defaults(func=cmd_caliper_health)
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

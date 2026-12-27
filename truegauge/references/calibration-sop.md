@@ -1,0 +1,41 @@
+# Outer-Loop Calibration SOP
+
+Before trusting any LLM reviewer to grade a writing skill, calibrate the reviewer against external real-world ground truth.
+
+## 1. Four-Pool One-Way Conveyor
+
+Organize real-world reference documents into four strictly one-way pools:
+
+```
+sealed (release holdout) -> eval (skill evaluation) -> calibrate (caliper tuning) -> retired (FP floor)
+```
+
+- `sealed` and `eval` documents are blocked in code from being exported into calibration sets.
+- Every ingested document passes cleanliness screening (missing titles, mid-sentence truncation, ad spam, OCR garble, and inline PDF page footers) and SHA-256 deduplication.
+- Tag documents by source authority tier:
+  - `high` (weight `1.0`): flagship authoritative documents — strict zero-P0 false-positive floor.
+  - `medium` (weight `0.6`): standard professional documents.
+  - `low` (weight `0.25`): baseline or grassroots documents — used to verify tier monotonicity rather than as a zero-defect floor.
+- Add real published errata, corrigenda, or retraction notices (`source_kind: official_errata`) to test real-world defect recall instead of relying solely on synthetic error injection.
+
+## 2. Strict Dev/Val Calibration Split
+
+Split calibration cases into disjoint `--split dev` and `--split val` subsets:
+
+- Tune rubric wording and false-positive guards exclusively on `--split dev`.
+- Certify models exclusively on `--split val`:
+  - `defect_recall >= 0.80`
+  - `weighted_clean_fpr <= 0.10`
+  - `high_tier_p0 == 0`
+- If a rubric clause triggers repeated false positives on high-tier real documents, tighten or delete the rubric clause first — never weaken the skill to appease a broken rubric.
+
+## 3. Gold-vs-Gold Anti-Bias Audit & Length Distortion Check
+
+- Pair two unmodified real documents of the same genre and quality tier in `reconstruct turing-gold-vs-gold`. A trustworthy Turing judge should avoid high-confidence false AI claims, stay near 50% on shorter-vs-longer picks, and make zero carrier-artifact shortcuts.
+- Inspect the 5-bucket length distribution (`ultra_short`, `short`, `medium`, `long`, `extra_long`) in `caliper-health --markdown` to catch judges that unfairly penalize very short or very long documents.
+
+## 4. Human Edit Diff Weighting
+
+Compare delivered drafts against real human final revisions using `anchor-diff`:
+- Upweight rubric dimensions that humans repeatedly rewrite.
+- Downweight or prune rubric clauses that models frequently flag but humans leave untouched.

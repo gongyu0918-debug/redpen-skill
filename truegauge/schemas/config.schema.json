@@ -1,0 +1,65 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "TrueGaugeTargetConfig",
+  "type": "object",
+  "required": ["schema_version", "skill_name", "rules", "rubric", "governance"],
+  "properties": {
+    "schema_version": {"type": "string", "const": "1.0"},
+    "skill_name": {"type": "string", "minLength": 1},
+    "domain": {"type": "string"},
+    "rules": {
+      "type": "object",
+      "required": ["root", "entry_file", "leaf_glob", "budget"],
+      "properties": {
+        "root": {"type": "string"},
+        "entry_file": {"type": "string"},
+        "leaf_glob": {"type": "string"},
+        "exclude_files": {"type": "array", "items": {"type": "string"}},
+        "core_files": {"type": "array", "items": {"type": "string"}},
+        "domain_leaf_glob": {"type": "string"},
+        "script_dirs": {"type": "array", "items": {"type": "string"}},
+        "budget": {
+          "type": "object",
+          "required": ["entry_max_chars", "leaf_max_chars", "total_max_chars"],
+          "properties": {
+            "entry_max_chars": {"type": "integer", "minimum": 1},
+            "core_max_chars": {"type": "integer", "minimum": 1},
+            "leaf_max_chars": {"type": "integer", "minimum": 1},
+            "total_max_chars": {"type": "integer", "minimum": 1},
+            "target_total_chars": {"type": "integer", "minimum": 1}
+          }
+        }
+      }
+    },
+    "rubric": {
+      "type": "object",
+      "required": ["active_version", "path"],
+      "properties": {
+        "active_version": {"type": "string"},
+        "path": {"type": "string"},
+        "open_review_persona": {"type": "string"}
+      }
+    },
+    "external_anchors": {
+      "type": "object",
+      "properties": {
+        "calibration_ground_truth": {"type": "string"},
+        "authoritative_corpus_dir": {"type": "string"},
+        "human_edits_ledger": {"type": "string"},
+        "reconstruct_ledger": {"type": "string"}
+      }
+    },
+    "governance": {
+      "type": "object",
+      "properties": {
+        "calibration_min_recall": {"type": "number", "minimum": 0, "maximum": 1},
+        "calibration_max_fpr": {"type": "number", "minimum": 0, "maximum": 1},
+        "calibration_allow_clean_p0": {"type": "boolean"},
+        "watchlist_min_genres": {"type": "integer", "minimum": 1},
+        "watchlist_min_families": {"type": "integer", "minimum": 1},
+        "recurrence_alert_rounds": {"type": "integer", "minimum": 1},
+        "stop_signal_clean_rounds": {"type": "integer", "minimum": 1}
+      }
+    }
+  }
+}

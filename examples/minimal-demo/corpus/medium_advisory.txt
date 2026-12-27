@@ -1,0 +1,9 @@
+Scheduled Maintenance Advisory: Regional Read-Replica Upgrade
+
+We will upgrade the eu-west read-replica cluster on April 6, 2026 from 02:00 to 03:30 UTC. Primary write traffic will remain unaffected, and read queries will route automatically to secondary replicas in eu-central.
+
+Expected Impact
+Dashboard reporting exports may experience up to 4 seconds of additional latency during the 90-minute window. API authentication and webhook delivery will operate normally.
+
+Customer Preparation
+No client configuration changes are required. Teams running scheduled batch analytics jobs during this window should allow standard 10-second retry timeouts. Status updates will be posted on the status page at 02:00, 02:45, and 03:30 UTC.

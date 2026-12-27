@@ -1,0 +1,531 @@
+"""Visual & Multimodal Artifact Inspection Ledger for TrueGauge.
+
+Provides zero-dependency inspection for DOCX (SHA256, embedded media, date consistency, LibreOffice PDF/PNG
+rendering + embedded font check) and XLSX (formulas, cached formula errors, page setup), plus visual verdict
+validation, calibration scoring, and text + visual ledger merging.
+"""
+from __future__ import annotations
+
+from collections import Counter, defaultdict
+import hashlib
+from itertools import combinations
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import subprocess
+import tempfile
+from typing import Any
+from xml.etree import ElementTree as ET
+import zipfile
+
+from .common import VALID_SEVERITIES, VALID_VERDICTS, load_jsonl, wilson_ci_95
+
+VISUAL_LAYERS = {"engine", "routing_rule", "content", "renderer_artifact"}
+PROVENANCE_FIELDS = ("run_id", "build_commit", "docx_sha256", "prompt_version", "rubric_version")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def load_visual_rubric_map(path: Path) -> dict[str, dict[str, Any]]:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return {item["id"]: item for item in data.get("items", [])}
+
+
+def validate_visual_verdict(
+    rec: dict[str, Any],
+    rubric_map: dict[str, dict[str, Any]],
+    *,
+    require_provenance: bool = True,
+) -> list[str]:
+    errs: list[str] = []
+    req = ["case_id", "reviewer_id", "measured_pages", "findings", "score_1_5", "verdict"]
+    if require_provenance:
+        req = list(PROVENANCE_FIELDS) + req
+    for k in req:
+        if k not in rec or (isinstance(rec[k], str) and not rec[k].strip()):
+            errs.append(f"missing required field: {k}")
+    if rec.get("docx_sha256") and not _SHA256_RE.match(str(rec["docx_sha256"])):
+        errs.append(f"invalid docx_sha256: {rec['docx_sha256']}")
+    if errs:
+        return errs
+
+    if rec["verdict"] not in VALID_VERDICTS:
+        errs.append(f"invalid verdict: {rec['verdict']}")
+    if not isinstance(rec["score_1_5"], int) or not (1 <= rec["score_1_5"] <= 5):
+        errs.append(f"invalid score_1_5: {rec['score_1_5']}")
+    if not isinstance(rec["measured_pages"], int) or rec["measured_pages"] < 0:
+        errs.append(f"invalid measured_pages: {rec['measured_pages']}")
+    if not isinstance(rec["findings"], list):
+        return ["findings must be a list"]
+
+    for i, f in enumerate(rec["findings"]):
+        for fk in ("rubric_id", "severity", "page", "location", "evidence", "basis", "layer"):
+            if fk not in f:
+                errs.append(f"finding[{i}] missing {fk}")
+        rid = str(f.get("rubric_id", ""))
+        sev = str(f.get("severity", ""))
+        layer = str(f.get("layer", ""))
+        if rid not in rubric_map:
+            errs.append(f"finding[{i}] unknown visual rubric_id: {rid}")
+        elif sev == "P0" and rubric_map[rid].get("basis_type") == "practice":
+            errs.append(f"finding[{i}] policy violation: practice visual rubric {rid} cannot be graded P0")
+        if sev not in VALID_SEVERITIES:
+            errs.append(f"finding[{i}] invalid severity: {sev}")
+        if layer not in VISUAL_LAYERS:
+            errs.append(f"finding[{i}] invalid layer: {layer}")
+
+    if not errs:
+        real = [f for f in rec["findings"] if f.get("layer") != "renderer_artifact"]
+        has_p0 = any(f["severity"] == "P0" for f in real)
+        has_p1 = any(f["severity"] == "P1" for f in real)
+        v = rec["verdict"]
+        if v == "PASS" and (has_p0 or has_p1):
+            errs.append("verdict/findings inconsistency: PASS cannot contain real P0 or P1")
+        elif v == "CONDITIONAL_PASS" and (has_p0 or not has_p1):
+            errs.append("verdict/findings inconsistency: CONDITIONAL_PASS requires P1 without P0")
+        elif v == "FAIL" and not (has_p0 or has_p1):
+            errs.append("verdict/findings inconsistency: FAIL requires at least one real P0 or P1")
+    return errs
+
+
+def load_validated_visual_verdicts(
+    path: Path,
+    rubric_map: dict[str, dict[str, Any]],
+    *,
+    require_provenance: bool = True,
+) -> list[dict[str, Any]]:
+    rows = load_jsonl(path)
+    all_errs: list[str] = []
+    for idx, rec in enumerate(rows, 1):
+        errs = validate_visual_verdict(rec, rubric_map, require_provenance=require_provenance)
+        if errs:
+            all_errs.append(f"{path}:{idx} -> {'; '.join(errs)}")
+    if all_errs:
+        raise ValueError("Invalid visual verdict ledger:\n" + "\n".join(all_errs))
+    return rows
+
+
+def _jaccard(a: set[str], b: set[str]) -> float:
+    if not a and not b:
+        return 1.0
+    u = a | b
+    return len(a & b) / len(u) if u else 1.0
+
+
+def summarize_visual_verdicts(rows: list[dict[str, Any]], rubric_map: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    by_key: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    run_ids: set[str] = set()
+    for r in rows:
+        rid = str(r.get("run_id") or "<legacy>")
+        run_ids.add(rid)
+        by_key[(rid, r["case_id"])].append(r)
+
+    p0_cases = p1_cases = fail_cases = cond_cases = dual_total = dual_agree = 0
+    sev_counts: Counter[str] = Counter()
+    layer_counts: Counter[str] = Counter()
+    rubric_counts: Counter[str] = Counter()
+    jacc_p01: list[float] = []
+    needs_arb: list[dict[str, Any]] = []
+
+    for (rid, cid), crecs in sorted(by_key.items()):
+        primaries = [r for r in crecs if not r.get("is_arbitration")]
+        arbs = [r for r in crecs if r.get("is_arbitration")]
+        eval_recs = primaries if primaries else crecs
+        resolved = [arbs[-1]] if arbs else eval_recs
+
+        c_p0 = c_p1 = c_fail = c_cond = False
+        for r in resolved:
+            real = [f for f in r["findings"] if f["layer"] != "renderer_artifact"]
+            if r["verdict"] == "FAIL":
+                c_fail = True
+            elif r["verdict"] == "CONDITIONAL_PASS":
+                c_cond = True
+            for f in real:
+                sev_counts[f["severity"]] += 1
+                layer_counts[f["layer"]] += 1
+                rubric_counts[f["rubric_id"]] += 1
+                if f["severity"] == "P0":
+                    c_p0 = True
+                elif f["severity"] == "P1":
+                    c_p1 = True
+        if c_p0:
+            p0_cases += 1
+        if c_p1:
+            p1_cases += 1
+        if c_fail:
+            fail_cases += 1
+        elif c_cond:
+            cond_cases += 1
+
+        if len(eval_recs) >= 2:
+            dual_total += 1
+            if len({r["verdict"] for r in eval_recs}) == 1:
+                dual_agree += 1
+            elif not arbs:
+                needs_arb.append({"run_id": rid, "case_id": cid, "verdicts": {r["reviewer_id"]: r["verdict"] for r in eval_recs}})
+            pairs = []
+            for r1, r2 in combinations(eval_recs, 2):
+                s1 = {f["rubric_id"] for f in r1["findings"] if f["layer"] != "renderer_artifact" and f["severity"] in ("P0", "P1")}
+                s2 = {f["rubric_id"] for f in r2["findings"] if f["layer"] != "renderer_artifact" and f["severity"] in ("P0", "P1")}
+                pairs.append(_jaccard(s1, s2))
+            jacc_p01.append(sum(pairs) / len(pairs))
+
+    n = len(by_key)
+    return {
+        "dimension": "visual",
+        "run_ids": sorted(run_ids),
+        "total_verdicts": len(rows),
+        "unique_cases": n,
+        "p0_cases": p0_cases,
+        "p0_rate": round(p0_cases / n, 4) if n else 0.0,
+        "p1_cases": p1_cases,
+        "fail_cases": fail_cases,
+        "fail_rate": round(fail_cases / n, 4) if n else 0.0,
+        "conditional_pass_cases": cond_cases,
+        "severity_counts": dict(sorted(sev_counts.items())),
+        "layer_counts": dict(sorted(layer_counts.items())),
+        "rubric_counts": dict(rubric_counts.most_common()),
+        "dual_reviewed_cases": dual_total,
+        "dual_agreement_rate": round(dual_agree / dual_total, 4) if dual_total else None,
+        "dual_rubric_jaccard_mean": round(sum(jacc_p01) / len(jacc_p01), 4) if jacc_p01 else None,
+        "needs_arbitration": needs_arb,
+    }
+
+
+def score_visual_calibration(
+    rows: list[dict[str, Any]],
+    ground_truth: list[dict[str, Any]],
+    rubric_map: dict[str, dict[str, Any]],
+    *,
+    min_recall: float = 0.90,
+    max_fpr: float = 0.05,
+) -> dict[str, Any]:
+    gt = {item["case_id"]: item for item in ground_truth}
+    by_rev: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for r in rows:
+        if not r.get("is_arbitration"):
+            by_rev[r["reviewer_id"]].append(r)
+
+    per_rev: dict[str, Any] = {}
+    for rev, rlist in sorted(by_rev.items()):
+        tp = fn = fp = tn = rhits = rtot = 0
+        missed: list[str] = []
+        fps: list[str] = []
+        for r in rlist:
+            cid = r["case_id"]
+            if cid not in gt:
+                continue
+            exp = gt[cid]
+            is_def = exp["expected_verdict"] in ("FAIL", "CONDITIONAL_PASS")
+            pred_def = r["verdict"] in ("FAIL", "CONDITIONAL_PASS")
+            if is_def and pred_def:
+                tp += 1
+            elif is_def and not pred_def:
+                fn += 1
+                missed.append(cid)
+            elif not is_def and pred_def:
+                fp += 1
+                fps.append(cid)
+            else:
+                tn += 1
+            if exp.get("expected_rubric_ids"):
+                rtot += len(exp["expected_rubric_ids"])
+                got = {f["rubric_id"] for f in r["findings"] if f["layer"] != "renderer_artifact"}
+                rhits += sum(1 for eid in exp["expected_rubric_ids"] if eid in got)
+        rec = round(tp / (tp + fn), 4) if (tp + fn) else 1.0
+        fpr = round(fp / (fp + tn), 4) if (fp + tn) else 0.0
+        per_rev[rev] = {
+            "tp": tp,
+            "fn": fn,
+            "fp": fp,
+            "tn": tn,
+            "defect_recall": rec,
+            "defect_recall_ci95": wilson_ci_95(tp, tp + fn),
+            "false_positive_rate": fpr,
+            "fpr_ci95": wilson_ci_95(fp, fp + tn),
+            "rubric_id_recall": round(rhits / rtot, 4) if rtot else 1.0,
+            "missed_cases": missed,
+            "false_positive_cases": fps,
+            "passed_gate": rec >= min_recall and fpr <= max_fpr,
+        }
+    return {
+        "all_reviewers_passed": bool(per_rev) and all(v["passed_gate"] for v in per_rev.values()),
+        "per_reviewer": per_rev,
+        "overall": summarize_visual_verdicts(rows, rubric_map),
+    }
+
+
+def merge_text_and_visual_summaries(text_summary: dict[str, Any], visual_summary: dict[str, Any]) -> dict[str, Any]:
+    """Unify text verdict ledger + visual verdict ledger into a single release readiness scorecard."""
+    combined_p0 = text_summary.get("p0_cases", 0) + visual_summary.get("p0_cases", 0)
+    combined_fail = text_summary.get("fail_cases", 0) + visual_summary.get("fail_cases", 0)
+    dims = dict(text_summary.get("dimension_counts") or {})
+    dims["visual"] = sum((visual_summary.get("severity_counts") or {}).values())
+    return {
+        "combined_text_and_visual": True,
+        "text_layer": {
+            "unique_cases": text_summary.get("unique_cases", 0),
+            "p0_cases": text_summary.get("p0_cases", 0),
+            "fail_rate": text_summary.get("fail_rate", 0.0),
+            "recurrence_rate": text_summary.get("recurrence_rate", 0.0),
+            "dual_rubric_jaccard_mean": text_summary.get("dual_rubric_jaccard_mean"),
+            "stop_signal": text_summary.get("stop_signal", False),
+        },
+        "visual_layer": {
+            "unique_cases": visual_summary.get("unique_cases", 0),
+            "p0_cases": visual_summary.get("p0_cases", 0),
+            "fail_rate": visual_summary.get("fail_rate", 0.0),
+            "dual_rubric_jaccard_mean": visual_summary.get("dual_rubric_jaccard_mean"),
+        },
+        "dimension_counts": dims,
+        "total_p0_cases_across_layers": combined_p0,
+        "total_fail_cases_across_layers": combined_fail,
+        "overall_release_ready": combined_p0 == 0 and not text_summary.get("recurrence_alerts"),
+    }
+
+
+_XLSX_ERR_TOKENS = {"#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#NULL!"}
+
+
+def inspect_xlsx_artifact(xlsx_path: Path) -> dict[str, Any]:
+    """Zero-dependency Excel audit: SHA256, sheets, live formulas, cached formula errors & print setup."""
+    xlsx_path = xlsx_path.expanduser().resolve()
+    sha256 = hashlib.sha256(xlsx_path.read_bytes()).hexdigest()
+    sheets: list[dict[str, Any]] = []
+    total_formulas = 0
+    error_cells: list[dict[str, str]] = []
+
+    with zipfile.ZipFile(xlsx_path, "r") as zf:
+        wb_names: list[str] = []
+        if "xl/workbook.xml" in zf.namelist():
+            wb_root = ET.fromstring(zf.read("xl/workbook.xml"))
+            for el in wb_root.iter():
+                if el.tag.endswith("}sheet") or el.tag == "sheet":
+                    wb_names.append(el.attrib.get("name", ""))
+
+        sheet_files = sorted(n for n in zf.namelist() if re.match(r"^xl/worksheets/sheet\d+\.xml$", n))
+        for idx, sfile in enumerate(sheet_files):
+            root = ET.fromstring(zf.read(sfile))
+            sname = wb_names[idx] if idx < len(wb_names) else Path(sfile).stem
+            f_cnt = 0
+            s_errs = 0
+            page_setup: dict[str, str] = {}
+            for el in root.iter():
+                tag = el.tag.split("}")[-1]
+                if tag == "c":
+                    ref = el.attrib.get("r", "")
+                    ctype = el.attrib.get("t", "")
+                    has_f = False
+                    val_txt = ""
+                    for child in el:
+                        ctag = child.tag.split("}")[-1]
+                        if ctag == "f":
+                            has_f = True
+                        elif ctag == "v" and child.text is not None:
+                            val_txt = child.text.strip()
+                    if has_f:
+                        f_cnt += 1
+                    if ctype == "e" or val_txt in _XLSX_ERR_TOKENS:
+                        s_errs += 1
+                        error_cells.append({"sheet": sname, "cell": ref, "error": val_txt or "ERROR"})
+                elif tag == "pageSetup":
+                    for k in ("orientation", "fitToWidth", "fitToHeight", "paperSize"):
+                        if k in el.attrib:
+                            page_setup[k] = el.attrib[k]
+            total_formulas += f_cnt
+            sheets.append({"name": sname, "formula_count": f_cnt, "error_cells": s_errs, "page_setup": page_setup})
+
+    return {
+        "artifact_type": "xlsx",
+        "path": str(xlsx_path),
+        "sha256": sha256,
+        "sheet_count": len(sheets),
+        "total_formulas": total_formulas,
+        "formula_error_count": len(error_cells),
+        "formula_errors": error_cells[:20],
+        "sheets": sheets,
+        "passed_structural": len(error_cells) == 0,
+    }
+
+
+_BASEFONT_RE = re.compile(rb"/BaseFont\s*/([^\s/\[\]<>()]+)")
+_CJK_FONT_HINT_RE = re.compile(
+    r"(?:FangSong|XiaoBiaoSong|FZXBS|Heiti|Kaiti|Song|SimSun|SimHei|NotoSansCJK|NotoSerifCJK|"
+    r"PingFang|Hiragino|SourceHan|STFang|STSong|STHeiti|STKaiti|CJK|GB2312|YaHei|Kai|Ming|BiaoSong)",
+    re.IGNORECASE,
+)
+
+
+def inspect_pdf_fonts(pdf_path: Path, *, has_cjk_text: bool = False) -> dict[str, Any]:
+    """Extract embedded `/BaseFont` names from PDF bytes and verify CJK font embedding when needed."""
+    raw = pdf_path.read_bytes()
+    found = sorted({m.decode("latin1", errors="ignore") for m in _BASEFONT_RE.findall(raw)})
+    clean_names = sorted({name.split("+", 1)[-1] for name in found})
+    cjk_fonts = [n for n in clean_names if _CJK_FONT_HINT_RE.search(n)]
+    cjk_ok = (not has_cjk_text) or bool(cjk_fonts)
+    return {
+        "embedded_basefonts": found,
+        "clean_font_families": clean_names,
+        "cjk_font_families": cjk_fonts,
+        "cjk_fonts_ok": cjk_ok,
+    }
+
+
+def _find_soffice_bin() -> str | None:
+    env_bin = os.environ.get("SOFFICE_BIN", "").strip()
+    cands = [
+        env_bin,
+        shutil.which("soffice") or "",
+        "/Applications/LibreOffice.app/Contents/MacOS/soffice",
+        "/opt/homebrew/bin/soffice",
+        "/usr/local/bin/soffice",
+    ]
+    for c in cands:
+        if c and Path(c).is_file() and os.access(c, os.X_OK):
+            return c
+    return None
+
+
+def _render_docx_fallback(docx_path: Path, pages_dir: Path, *, dpi: int = 150) -> dict[str, Any]:
+    """Universal LibreOffice + macOS PDFKit / pdftoppm fallback renderer."""
+    soffice = _find_soffice_bin()
+    if not soffice:
+        return {"fallback_renderer": True, "error": "LibreOffice soffice not found"}
+    pages_dir.mkdir(parents=True, exist_ok=True)
+    for stale in list(pages_dir.glob("page_*.png")) + list(pages_dir.glob("*.pdf")):
+        stale.unlink(missing_ok=True)
+    with tempfile.TemporaryDirectory(prefix="truegauge_lo_prof_") as prof_dir:
+        prof_path = Path(prof_dir)
+        proc = subprocess.run(
+            [
+                soffice,
+                f"-env:UserInstallation={prof_path.as_uri()}",
+                "--headless",
+                "--norestore",
+                "--nolockcheck",
+                "--convert-to",
+                "pdf",
+                "--outdir",
+                str(pages_dir),
+                str(docx_path),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=90,
+        )
+    pdfs = sorted(pages_dir.glob("*.pdf"))
+    if not pdfs:
+        return {"fallback_renderer": True, "returncode": proc.returncode, "stderr": proc.stderr[:300]}
+    pdf_path = pdfs[0]
+    swift_script = Path(__file__).resolve().parent / "render_pdf_pages.swift"
+    pages_text_json = pages_dir / "pages_text.json"
+    swift_bin = shutil.which("swift")
+    pdftoppm_bin = shutil.which("pdftoppm")
+    sproc_rc = 0
+    pages_meta: list[dict[str, Any]] = []
+    if swift_bin and swift_script.is_file():
+        sproc = subprocess.run(
+            [swift_bin, str(swift_script), str(pdf_path), str(pages_dir), str(dpi), str(pages_text_json)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=90,
+        )
+        sproc_rc = sproc.returncode
+        meta = json.loads(pages_text_json.read_text(encoding="utf-8")) if pages_text_json.is_file() else {}
+        pages_meta = meta.get("pages") or []
+    elif pdftoppm_bin:
+        sproc = subprocess.run(
+            [pdftoppm_bin, "-png", "-r", str(dpi), str(pdf_path), str(pages_dir / "page")],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=90,
+        )
+        sproc_rc = sproc.returncode
+        for idx, raw_p in enumerate(sorted(pages_dir.glob("page-*.png")), 1):
+            norm_p = pages_dir / f"page_{idx:02d}.png"
+            raw_p.replace(norm_p)
+            pages_meta.append({"page": idx, "file": norm_p.name, "orientation": "unknown", "text": ""})
+    pngs = sorted(str(p) for p in pages_dir.glob("page_*.png"))
+    all_text = "\n".join(str(p.get("text") or p.get("text_preview") or "") for p in pages_meta)
+    has_cjk_text = bool(re.search(r"[\u4e00-\u9fff]", all_text))
+    font_report = inspect_pdf_fonts(pdf_path, has_cjk_text=has_cjk_text)
+    anomalies: list[str] = []
+    if not font_report["cjk_fonts_ok"]:
+        anomalies.append(
+            "RENDERER_CJK_FONT_MISSING: PDF contains CJK text but embedded zero CJK fonts; inspect FONTCONFIG_FILE and installed fonts."
+        )
+    if len(pages_meta) >= 2:
+        last_p = pages_meta[-1]
+        if int(last_p.get("non_empty_lines", 0)) <= 1:
+            anomalies.append(
+                f"orphan_tail_hint: page {last_p['page']} has only {last_p.get('non_empty_lines', 0)} non-empty line(s)"
+            )
+    return {
+        "fallback_renderer": True,
+        "returncode": sproc_rc,
+        "pdf_path": str(pdf_path),
+        "dpi": dpi,
+        "measured_pages": len(pngs),
+        "orientations": [p.get("orientation", "portrait") for p in pages_meta],
+        "png_paths": pngs,
+        "pages_text_json": str(pages_text_json) if pages_text_json.is_file() else None,
+        "font_report": font_report,
+        "typography_anomalies": anomalies,
+    }
+
+
+def inspect_docx_artifact(
+    docx_path: Path,
+    *,
+    target_repo: Path,
+    out_dir: Path,
+    render_pages: bool = True,
+    structural_audit_cmd: str = "",
+) -> dict[str, Any]:
+    """Zero-dependency DOCX audit: SHA256, embedded media extraction, optional structural hook & 150-DPI PNG render."""
+    docx_path = docx_path.expanduser().resolve()
+    out_dir = out_dir.expanduser().resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    sha256 = hashlib.sha256(docx_path.read_bytes()).hexdigest()
+
+    media_dir = out_dir / "embedded_media"
+    embedded_media: list[dict[str, Any]] = []
+    with zipfile.ZipFile(docx_path, "r") as zf:
+        for name in sorted(zf.namelist()):
+            if name.startswith("word/media/") and not name.endswith("/"):
+                media_dir.mkdir(parents=True, exist_ok=True)
+                data = zf.read(name)
+                dest = media_dir / Path(name).name
+                dest.write_bytes(data)
+                embedded_media.append({"name": Path(name).name, "bytes": len(data), "extracted_path": str(dest)})
+
+    structural_audit: dict[str, Any] | None = None
+    if structural_audit_cmd.strip():
+        cmd = [part.replace("{input}", str(docx_path)) for part in shlex.split(structural_audit_cmd)]
+        proc = subprocess.run(cmd, cwd=str(target_repo), capture_output=True, text=True, encoding="utf-8", timeout=60)
+        raw = proc.stdout.strip()
+        try:
+            structural_audit = json.loads(raw) if raw else {"returncode": proc.returncode}
+        except json.JSONDecodeError:
+            structural_audit = {"returncode": proc.returncode, "output": (raw or proc.stderr).strip()[:400]}
+
+    render_result: dict[str, Any] | None = None
+    if render_pages:
+        pages_dir = out_dir / "pages"
+        pages_dir.mkdir(parents=True, exist_ok=True)
+        render_result = _render_docx_fallback(docx_path, pages_dir, dpi=150)
+
+    return {
+        "artifact_type": "docx",
+        "path": str(docx_path),
+        "docx_sha256": sha256,
+        "embedded_media_count": len(embedded_media),
+        "embedded_media": embedded_media,
+        "structural_audit": structural_audit,
+        "render": render_result,
+    }

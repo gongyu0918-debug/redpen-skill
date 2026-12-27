@@ -1,0 +1,8 @@
+Quarterly Infrastructure Budget Revision Proposal
+
+Total requested expansion for Q3 infrastructure is $180,000, allocated across three workstreams:
+- Object storage expansion: $95,000
+- Cross-region network links: $50,000
+- Security audit tooling: $20,000
+
+All three allocations have been reviewed by Finance and will take effect upon approval. Implementation begins May 1, 2026, with completion targeted for June 15, 2026, prior to the April 20, 2026 kickoff milestone.

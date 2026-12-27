@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "TrueGaugeColdReviewVerdict",
+  "type": "object",
+  "required": [
+    "run_id",
+    "case_id",
+    "genre",
+    "review_mode",
+    "rubric_version",
+    "reviewer_id",
+    "reviewer_family",
+    "verdict",
+    "findings"
+  ],
+  "properties": {
+    "run_id": {"type": "string", "minLength": 1},
+    "build_commit": {"type": "string"},
+    "case_id": {"type": "string", "minLength": 1},
+    "genre": {"type": "string", "minLength": 1},
+    "review_mode": {"type": "string", "enum": ["checklist", "open"]},
+    "rubric_version": {"type": "string", "minLength": 1},
+    "reviewer_id": {"type": "string", "minLength": 1},
+    "reviewer_family": {"type": "string", "minLength": 1},
+    "is_arbitration": {"type": "boolean"},
+    "verdict": {"type": "string", "enum": ["PASS", "CONDITIONAL_PASS", "FAIL"]},
+    "summary": {"type": "string"},
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["rubric_id", "failure_mode_id", "severity", "evidence_quote", "reason", "recommended_carrier"],
+        "properties": {
+          "rubric_id": {"type": "string", "minLength": 1},
+          "failure_mode_id": {"type": "string", "pattern": "^[a-z][a-z0-9_]{2,63}$"},
+          "severity": {"type": "string", "enum": ["P0", "P1", "P2"]},
+          "evidence_quote": {"type": "string", "minLength": 1},
+          "reason": {"type": "string", "minLength": 1},
+          "basis": {"type": "string"},
+          "recommended_carrier": {
+            "type": "string",
+            "enum": ["L1_engine_or_script", "L2_domain_leaf", "L3_core_rule", "ignore", "renderer_artifact"]
+          }
+        }
+      }
+    }
+  }
+}

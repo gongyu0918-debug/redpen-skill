@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "TrueGaugeFrozenRubric",
+  "type": "object",
+  "required": ["rubric_version", "domain", "frozen_at", "items"],
+  "properties": {
+    "rubric_version": {"type": "string", "minLength": 1},
+    "domain": {"type": "string", "minLength": 1},
+    "frozen_at": {"type": "string", "minLength": 1},
+    "description": {"type": "string"},
+    "items": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["id", "dimension", "title", "basis_type", "max_severity", "criteria"],
+        "properties": {
+          "id": {"type": "string", "minLength": 1},
+          "dimension": {"type": "string", "minLength": 1},
+          "title": {"type": "string", "minLength": 1},
+          "basis_type": {"type": "string", "enum": ["fact", "statute", "logic", "security", "format_spec", "practice", "style"]},
+          "max_severity": {"type": "string", "enum": ["P0", "P1", "P2"]},
+          "default_carrier": {"type": "string", "enum": ["L1_engine_or_script", "L2_domain_leaf", "L3_core_rule"]},
+          "canonical_modes": {"type": "array", "items": {"type": "string"}},
+          "criteria": {"type": "string", "minLength": 1},
+          "false_positive_guard": {"type": "string"}
+        }
+      }
+    }
+  }
+}
