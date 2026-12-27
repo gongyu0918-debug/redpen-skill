@@ -1,9 +1,4 @@
 __pycache__/
 *.py[cod]
 .DS_Store
-.pytest_cache/
 .truegauge/
-dist/
-build/
-*.egg-info/
-examples/minimal-demo/state/

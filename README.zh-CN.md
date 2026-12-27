@@ -3,13 +3,13 @@
 **先校尺子，再评技能。**
 
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
-[![Python](https://img.shields.io/badge/python-3.10%2B-3776ab.svg)](pyproject.toml)
-[![Dependencies](https://img.shields.io/badge/dependencies-零第三方依赖-2f855a.svg)](pyproject.toml)
-[![Agent Skill](https://img.shields.io/badge/format-Agent%20Skill%20%2B%20CLI-7c3aed.svg)](truegauge/SKILL.md)
+[![Python](https://img.shields.io/badge/python-3.10%2B-3776ab.svg)](truegauge/scripts/truegauge.py)
+[![Dependencies](https://img.shields.io/badge/dependencies-零第三方依赖-2f855a.svg)](truegauge/scripts/truegauge.py)
+[![Format](https://img.shields.io/badge/format-专有%20Agent%20Skill-7c3aed.svg)](truegauge/SKILL.md)
 
 [English](README.md) | 简体中文
 
-TrueGauge 是一套轻量、零第三方依赖的参考实现引擎，面向**非确定性专业文本与文档生成类 Agent Skill**，用于执行双环校准与对抗评测。项目采用标准 Agent Skill 封装并附带独立 Python 命令行工具，原生对接标准 OpenAI 兼容接口、Anthropic 接口与通用命令行工具。
+TrueGauge 是一款专有的零依赖 Agent Skill，面向**非确定性专业文本与文档生成类 Agent Skill**，用于执行双环校准与对抗评测。引擎本身完全离线，**不需要输入任何外部 API 密钥**，所有盲审、对抗测试与成稿对比均直接复用你当前宿主订阅内的模型，通过干净子代理、独立新会话与临时隔离仓库完成全流程。
 
 ![TrueGauge 双环校准架构](assets/double-loop-zh.png)
 
@@ -20,12 +20,21 @@ TrueGauge 是一套轻量、零第三方依赖的参考实现引擎，面向**�
 - **适用场景**：各类非确定性专业文本与文档生成类 Skill，包括政务公文、学术论文、合规与法律文书、事故复盘、技术方案、审计整改报告、商业研报与对外公告，不限语言。
 - **不适用场景**：不替代代码类 Skill 的编译与单元测试，不评价纯主观审美的小说或诗歌创作，也不覆盖音视频生成或长程界面操作类 Agent。
 
+## 纯宿主原生运行：零外部 API，双向隔离上下文
+
+既然用户已经订阅了 AI 助手宿主，就不应该为了评测写作技能再去额外购买按量付费 API。TrueGauge 以标准专有 Skill 形式交付，直接调度宿主已有的模型能力，兼容 Antigravity、Codex、OpenCode、DeepSeek Harness、WorkBuddy、Claude Code、Cursor 以及任意支持 `SKILL.md` 的宿主环境：
+
+- **直接复用宿主订阅模型**：如果你的宿主提供多个可选模型，例如在 Antigravity 中分别选用 Carbon 与 Neon 作为两路冷审模型，或在 WorkBuddy、OpenCode、Claude Code 中指定不同模型，TrueGauge 支持将多路盲审结果一次性导入并自动计算跨家族共识；单模型宿主同样可以开箱即用。
+- **盲审输入与答案物理分目录隔离**：每次导出盲评包时，引擎仅将去标签文本与审稿提示放入 `blind/` 目录，双通道审稿时还会把清单评审 `blind_checklist/` 与对抗评审 `blind_open/` 拆成两个互不可见的文件夹，答案与真值单独锁在 `private/` 中。宿主新开独立子代理或干净新会话时只读取 `blind/` 且关闭联网，彻底隔绝上下文污染。
+- **临时隔离仓库验证技能改动**：执行 `sandbox create` 可在临时目录生成冻结基线 `arm_a_baseline/` 与独立可编辑副本 `arm_b_candidate/`。写手会话只看脱敏汇总指标并在临时副本中改写规则，待新旧两臂盲评、配对图灵与双通道审计全部过线后，再通过 `sandbox promote` 将验证通过的改动回写到正式技能仓库；若改动回退则一键清理，零污染主仓。
+- **引擎纯本地零联网**：核心脚本仅依赖 Python 3.10 及以上标准库，不发起任何外部网络请求，并内置宽容 JSON 提取器，可直接解析任意宿主输出的纯 JSON、Markdown 代码块、命令行信封格式或流式日志。
+
 ## 为什么常规模型自审在写作类 Skill 上会失效
 
 TrueGauge 诞生于两款真实写作类 Skill 的长期迭代与盲审实践中：[中文公文写作 Skill](https://github.com/gongyu0918-debug/chinese-official-writing-skill) 与 [中文论文写作 Skill](https://github.com/gongyu0918-debug/chinese-academic-writing-skill)。在实测过程中，我们踩出了四个极具代表性的误区：
 
 1. **单篇绝对 AI 味打分失灵**。让模型单独给一篇稿件打人味分或质量分，往往非常宽松。实测中，一批单篇严审全部放行的成稿，经对称去除排版和网页外壳后送入配对图灵测试，与真实原稿同场盲辨时的混淆率依然只有 **0% 到 10%**，而且篇幅普遍比真稿膨胀 **20% 到 32%**。
-2. **盲审模型暗中联网泄题**。部分带命令行工具的前沿模型在审稿时会悄悄联网搜索原文出处，导致盲审彻底失真。TrueGauge 对命令行裁判强制关闭联网，并将全部考卷与评测记录隔离存放在写手仓库之外的独立目录中。
+2. **盲审模型暗中联网或串话泄题**。在同一对话里让模型既写稿又审稿，或者审稿时悄悄联网搜索原文出处，都会让盲审彻底失真。TrueGauge 将盲评包与答案物理隔离在写手仓库之外，并要求盲审在干净离线会话中完成。
 3. **未经校准的裁判会误杀真实好稿**。把一字未改的高质量真稿直接送进未校准的大模型评审，模型经常给出误报甚至阻断级否定。拿一把不准的尺子去指导规则修改，只会越改越偏。
 4. **只算扣分会诱发规则寒蝉效应**。如果评测只看违规条数下降，Skill 很快会学会少写少错，把扎实论述压缩成干瘪、空洞的防御性骨架。
 
@@ -44,7 +53,7 @@ TrueGauge 诞生于两款真实写作类 Skill 的长期迭代与盲审实践中
 ### 内环：表内防回退，表外找方向
 
 - **冻结清单与无清单对抗评审并行**：已经写明的行业规范放进冻结清单，称为**表内**，主要用来守底线、防回退；同时设立不读任何清单的对抗测试器——**严格收稿员**，其目标与写稿 Skill 完全相反，采取有罪推定，默认稿件是 AI 写的，专门在字里行间寻找机器平滑腔、权责错位、空泛套话或逻辑断链的证据。这些尚未写入规则、藏在真实语感与潜空间里的盲区称为**表外**，表外线索才是技能跃升的真正方向。
-- **真稿抽料重建与配对图灵测试**：从真实原稿中剥离结构与措辞，只抽取打乱顺序的原始事实素材，让新旧两版 Skill 在隔离环境下重建成稿，通过换序盲评和配对图灵混淆率直接检验改动是否真正变好。
+- **真稿抽料重建与配对图灵测试**：从真实原稿中剥离结构与措辞，只抽取打乱顺序的原始事实素材，让新旧两版 Skill 在临时隔离沙箱中重建成稿，通过换序盲评和配对图灵混淆率直接检验改动是否真正变好。
 - **正向效用与防钻空子报警**：同步跟踪关键事实保留率、实用可拍板评分与分领域合理篇幅区间。当某轮扣分变少却伴随篇幅骤缩、事实漏失、实用分下滑，或出现短稿被强行扩写而长稿被过度压缩的向中庸坍缩现象时，引擎自动触发报警。
 - **两击观察名单与修复载体排序**：客观硬错直接下沉为确定性校验脚本；软性写作问题与图灵线索先进入观察名单，必须跨至少两个不同体裁或获至少两个不同模型家族独立确认后，才允许升级为规则。修复优先级严格遵守：**确定性脚本优先于垂类参考页，垂类参考页优先于核心总纲**。
 - **真人终稿修订轨迹定权**：对比交付初稿与真人终稿的差异，真人高频改动的维度加权，模型爱挑但真人从不改动的条款降权或清理。
@@ -58,7 +67,7 @@ TrueGauge 已作为评测底座持续服务于两款真实写作类 Skill，具�
 
 ### 已跑通的外环卡尺健康表
 
-下面这组数据来自上述 **192 篇四池真实公开文档**的首轮完整外环体检，其中高权威档 109 篇、中等档 58 篇、基层档 25 篇，验证集为 **31 篇留出真稿与公开勘误真错**。为保持引擎与私有渠道解耦，下表对具体模型作了匿名化标注。
+下面这组数据来自上述 **192 篇四池真实公开文档**的首轮完整外环体检，其中高权威档 109 篇、中等档 58 篇、基层档 25 篇，验证集为 **31 篇留出真稿与公开勘误真错**。下表对具体模型作了匿名化标注。
 
 ### 一、审稿卡尺体检表
 
@@ -91,66 +100,57 @@ TrueGauge 已作为评测底座持续服务于两款真实写作类 Skill，具�
 
 即便开源模型 B 在整体加权误报率上过了线，五段长度扫描仍然抓出了它在超长原稿上的首尾失真：误报率升至 25%，实用评分从中稿的 4.25 跌至 3.50。
 
-## 本地隔离与轻量定位
-
-- **考卷与账本默认外置隔离**：TrueGauge 默认将清单、评测语料和逐篇裁判记录存放在写手仓库之外的 `~/.config/truegauge/profiles/` 目录中。这样做既能防止写手线程读取考题，也能避免私有留出集意外提交进公开仓库后被抓取进入训练集。
-- **零依赖参考引擎定位**：项目只依赖 Python 3.10 及以上标准库，通过标准 OpenAI 兼容接口、Anthropic 接口和通用命令行模板对接模型，不引入重型平台依赖，方便直接嵌入本地工作流或持续集成脚本。
-
 ## 安装与快速上手
 
-### 1. 零密钥运行离线最小示例
+仅需 Python 3.10 及以上版本，零第三方依赖，零外部 API 密钥。
 
-仅需 Python 3.10 及以上版本，无需安装任何第三方依赖：
+### 1. 安装到你的宿主技能目录
 
-```bash
-git clone https://github.com/gongyu0918-debug/truegauge.git
-cd truegauge
-python3 examples/minimal-demo/run_demo.py
-```
-
-该示例会自动将 4 篇合成脱敏文档纳入四池传送带，演示单向流转、三档加权验证集导出、真稿误报与勘误召回计分、表内清单与表外对抗分歧分析、两击观察名单更新，并输出完整的 Markdown 卡尺健康表。
-
-### 2. 作为 Agent Skill 安装
-
-将仓库内的 `truegauge/` 目录直接放入你的 AI 助手技能目录即可使用，兼容 Claude Code、Codex、Cursor、Antigravity、WorkBuddy 等主流支持 `SKILL.md` 的客户端，或直接把下面这句话发给你的 AI 助手：
+将仓库中的 `truegauge/` 文件夹放入 AI 助手的技能目录即可，兼容 Antigravity、Codex、OpenCode、DeepSeek Harness、WorkBuddy、Claude Code、Cursor 等任意支持 `SKILL.md` 的宿主；也可以直接对你的助手说：
 
 > 帮我把 https://github.com/gongyu0918-debug/truegauge 里的 truegauge 安装到技能目录
 
-### 3. 接入标准模型接口
+### 2. 全程使用宿主模型完成校准与隔离改稿
 
-引擎原生支持任何 OpenAI 兼容接口、Anthropic 接口、本地 Ollama、vLLM，以及离线命令行工具：
-
-```bash
-export OPENAI_API_KEY="你的密钥"
-# 可选：切换为 DeepSeek、Moonshot、OpenRouter、本地 Ollama 等兼容地址
-export OPENAI_BASE_URL="https://api.openai.com/v1"
-```
-
-如需配置多模型家族跨族互审，可将 `examples/minimal-demo/models.example.json` 复制到 `~/.config/truegauge/models.json` 后按需修改。
-
-### 4. 为你的写作 Skill 接入双环校准
+安装完成后，直接告诉你的宿主指定哪几个订阅内模型担任冷审员即可，例如在 Antigravity 里用 Carbon 与 Neon 并行盲审，或直接按下方命令流执行：
 
 ```bash
-# 1. 初始化外部隔离配置
+# 1. 初始化外置隔离配置，考卷与账本默认存放在 ~/.config/truegauge/profiles/
 python3 truegauge/scripts/truegauge.py --target /你的技能仓库路径 init --domain general_writing
 
-# 2. 导入真实公开语料到四池传送带
-python3 truegauge/scripts/truegauge.py --target /你的技能仓库路径 conveyor ingest \
-  --doc-id HIGH_01 --title "示例高质量真稿" --file ./real_doc.txt --tier high --pool sealed
+# 2. 导出盲评校准包，去标签材料在 blind/，答案锁在 private/
+python3 truegauge/scripts/truegauge.py --target /你的技能仓库路径 calibrate export \
+  --split val --mode open --open-persona strict_recipient --ground-truth cal_val.json --out-dir /tmp/tg_cal
 
-# 3. 单向流转并导出加权验证集，校准审员
-python3 truegauge/scripts/truegauge.py --target /你的技能仓库路径 conveyor promote --doc-ids HIGH_01 --to-pool eval
-python3 truegauge/scripts/truegauge.py --target /你的技能仓库路径 conveyor promote --doc-ids HIGH_01 --to-pool calibrate
-python3 truegauge/scripts/truegauge.py --target /你的技能仓库路径 conveyor export-calibration --out cal_val.json --split val
+# 3. 宿主新开干净子代理或独立会话，仅读取 /tmp/tg_cal/blind/ 输出 JSON 后回填计分
+python3 truegauge/scripts/truegauge.py --target /你的技能仓库路径 calibrate import \
+  --packet-dir /tmp/tg_cal \
+  --verdicts model_a@family_a=/tmp/tg_cal/verdicts_a.json \
+  --verdicts model_b@family_b=/tmp/tg_cal/verdicts_b.json
 
-python3 truegauge/scripts/truegauge.py --target /你的技能仓库路径 calibrate run \
-  --split val --models openai:gpt-4.1,openai:deepseek-chat --mode checklist
-
-# 4. 生成卡尺健康表
+# 4. 生成外环卡尺健康表
 python3 truegauge/scripts/truegauge.py --target /你的技能仓库路径 caliper-health --markdown
+
+# 5. 创建临时隔离仓库验证规则改动，全部过线后再回写主仓
+python3 truegauge/scripts/truegauge.py --target /你的技能仓库路径 sandbox create --baseline HEAD --out-dir /tmp/tg_sandbox
 ```
 
-完整方法论与命令说明见 [docs/methodology.md](docs/methodology.md) 与 [truegauge/SKILL.md](truegauge/SKILL.md)。
+完整命令手册见 [truegauge/SKILL.md](truegauge/SKILL.md) 与 `truegauge/references/`。
+
+## 仓库结构
+
+```text
+truegauge/
+├── LICENSE                        # Apache License 2.0
+├── README.md                      # 英文说明与实证卡尺健康表
+├── README.zh-CN.md                # 简体中文说明
+├── assets/                        # 双环校准架构图
+└── truegauge/                     # 可直接安装的专有 Agent Skill
+    ├── SKILL.md                   # 宿主原生技能说明与命令流
+    ├── references/                # 校准、对抗评审与晋升治理规范
+    ├── schemas/                   # 配置、清单、判词与观察名单 Schema
+    └── scripts/                   # 零依赖离线 Python 引擎
+```
 
 ## 开源协议与实践项目
 

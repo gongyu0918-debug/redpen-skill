@@ -1,3 +1,0 @@
-Weekly Team Sync Note: Cache Cleanup Follow-Up
-
-This week we reviewed the cache eviction scripts and noticed a few slow queries on Tuesday afternoon. Someone on the backend side will look into the memory settings soon and make sure everything runs smoothly before the end of the quarter. We also discussed cleaning up old dashboards when time permits and continuing to strengthen monitoring across the board.

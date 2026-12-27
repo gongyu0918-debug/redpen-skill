@@ -31,7 +31,7 @@ Split calibration cases into disjoint `--split dev` and `--split val` subsets:
 
 ## 3. Gold-vs-Gold Anti-Bias Audit & Length Distortion Check
 
-- Pair two unmodified real documents of the same genre and quality tier in `reconstruct turing-gold-vs-gold`. A trustworthy Turing judge should avoid high-confidence false AI claims, stay near 50% on shorter-vs-longer picks, and make zero carrier-artifact shortcuts.
+- Pair two unmodified real documents of the same genre and quality tier using `reconstruct gvg-export` and `reconstruct gvg-import` in a fresh isolated host session. A trustworthy Turing judge should avoid high-confidence false AI claims, stay near 50% on shorter-vs-longer picks, and make zero carrier-artifact shortcuts.
 - Inspect the 5-bucket length distribution (`ultra_short`, `short`, `medium`, `long`, `extra_long`) in `caliper-health --markdown` to catch judges that unfairly penalize very short or very long documents.
 
 ## 4. Human Edit Diff Weighting

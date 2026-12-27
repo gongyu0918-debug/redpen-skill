@@ -4,10 +4,9 @@ TrueGauge splits evaluation into two complementary channels that operate under s
 
 ## 1. Writer-Reviewer Isolation
 
-- Store rubrics, calibration sets, holdout corpora, and per-case verdicts in an external sidecar directory (`~/.config/truegauge/profiles/<skill>/`).
-- Reviewers never read the target skill's `SKILL.md`, rule files, or writer reasoning traces.
-- Offline CLI judges disable web search so they cannot look up original public documents during blind evaluation.
-- Pass `--writer-view` when returning results to the skill-editing agent so it sees aggregate metrics, failure clusters, and alarms without memorizing specific exam cases.
+- Store rubrics, calibration sets, holdout corpora, and per-case verdicts in an external sidecar directory (`~/.config/truegauge/profiles/<skill>/`), and isolate candidate edits inside a temporary `sandbox` workspace (`arm_a_baseline/` vs `arm_b_candidate/`) until verified.
+- Every packet export separates label-free review files (`blind/`, `blind_checklist/`, `blind_open/`) from answer keys (`private/`). Run each blind reviewer in a fresh isolated host subagent or clean session with web search disabled and zero access to `private/`, `SKILL.md`, rule files, or writer reasoning traces.
+- Pass `--writer-view` when returning results to the skill-editing thread so it sees aggregate metrics, failure clusters, and alarms without memorizing specific exam cases.
 
 ## 2. In-Rubric Floor vs. Out-of-Rubric Discovery
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unified CLI for TrueGauge — double-loop calibration and adversarial evaluation for non-deterministic writing skills."""
+"""TrueGauge — 100% offline, zero-API-key double-loop calibration & adversarial evaluation engine for Agent Skills."""
 from __future__ import annotations
 
 import argparse
@@ -15,16 +15,18 @@ if str(_SCRIPT_DIR) not in sys.path:
 from engine.anchor_diff import extract_human_diff, record_human_edits, summarize_human_edits  # noqa: E402
 from engine.budget import check_budget  # noqa: E402
 from engine.calibrator import (  # noqa: E402
+    export_audit_packets,
     export_blind_packets,
+    import_audit_verdicts,
+    import_calibration_verdicts,
     load_certified_reviewers,
-    run_calibration_models,
-    run_drafts_audit,
 )
 from engine.caliper_health import build_caliper_health_report  # noqa: E402
 from engine.common import (  # noqa: E402
     git_head_short,
     load_config,
     load_rubric,
+    parse_verdict_specs,
     resolve_path,
     resolve_state_path,
     rubric_item_map,
@@ -44,18 +46,21 @@ from engine.latency_ux import extract_latency_records  # noqa: E402
 from engine.ledger import load_validated_verdicts, score_calibration, summarize_verdicts  # noqa: E402
 from engine.open_diff import compare_checklist_vs_open  # noqa: E402
 from engine.reconstruct import (  # noqa: E402
+    export_ab_blind_packet,
+    export_draft_packet,
+    export_extract_packet,
     export_gold_vs_gold_packet,
     export_turing_blind_packet,
-    extract_dirty_briefs,
+    import_ab_verdicts,
+    import_drafts_bundle,
+    import_extracted_briefs,
     import_gold_vs_gold_verdicts,
     import_turing_verdicts,
     record_reconstruct_run,
-    run_reconstruct_eval,
-    run_turing_eval,
-    run_turing_gold_vs_gold,
     summarize_reconstruct_runs,
     summarize_turing_runs,
 )
+from engine.sandbox import clean_sandbox, create_sandbox, diff_sandbox, promote_sandbox  # noqa: E402
 from engine.visual_ledger import (  # noqa: E402
     inspect_docx_artifact,
     inspect_xlsx_artifact,
@@ -80,13 +85,14 @@ def _redact_for_writer(kind: str, rep: dict[str, Any]) -> dict[str, Any]:
             "progress_validity": rep.get("progress_validity"),
             "floor_gate": rep.get("floor_gate"),
             "uncalibrated_reviewer_warnings": rep.get("uncalibrated_reviewer_warnings"),
-            "quota_report": rep.get("quota_report"),
             "dual_review_degraded": rep.get("dual_review_degraded"),
+            "checklist_models": rep.get("checklist_models"),
+            "open_models": rep.get("open_models"),
             "p0_rate": led.get("p0_rate"),
             "fail_rate": led.get("fail_rate"),
             "recurrence_rate": led.get("recurrence_rate"),
+            "cross_family_cases": led.get("cross_family_cases"),
             "dimension_counts": led.get("dimension_counts"),
-            "open_models": rep.get("open_models"),
             "open_p01_findings": rep.get("open_p01_findings"),
             "stop_signal": led.get("stop_signal"),
             "stop_signal_blocked_by_open": rep.get("stop_signal_blocked_by_open"),
@@ -110,13 +116,12 @@ def _redact_for_writer(kind: str, rep: dict[str, Any]) -> dict[str, Any]:
             "writer_view": True,
             "run_id": rep.get("run_id"),
             "telemetry_valid": rep.get("telemetry_valid"),
+            "judges": rep.get("judges"),
             "arm_b_win_rate": rep.get("arm_b_win_rate"),
             "ci95": rep.get("ci95"),
             "swap_consistency": rep.get("swap_consistency"),
             "arm_b_avg_fact_token_recall": rep.get("arm_b_avg_fact_token_recall"),
             "arm_b_vs_gold_length_ratio": rep.get("arm_b_vs_gold_length_ratio"),
-            "arm_b_avg_ref_reads": rep.get("arm_b_avg_ref_reads"),
-            "latency_delta_sec": rep.get("latency_delta_sec"),
             "gaming_alarm": rep.get("gaming_alarm"),
             "shadow_overfit_warning": sh.get("overfit_warning") if sh else None,
             "passed": rep.get("passed"),
@@ -142,6 +147,7 @@ def _redact_for_writer(kind: str, rep: dict[str, Any]) -> dict[str, Any]:
             "counts_as_progress": rep.get("counts_as_progress"),
             "pair_count": rep.get("pair_count"),
             "north_star": rep.get("north_star"),
+            "judges": pr.get("judges"),
             "turing_fool_rate": pr.get("turing_fool_rate"),
             "turing_fool_ci95": pr.get("turing_fool_ci95"),
             "swap_consistency": pr.get("swap_consistency"),
@@ -153,7 +159,6 @@ def _redact_for_writer(kind: str, rep: dict[str, Any]) -> dict[str, Any]:
             "clue_clusters": clusters,
             "filtered_carrier_artifacts": rep.get("filtered_carrier_artifacts"),
             "turing_watchlist_ingest": rep.get("turing_watchlist_ingest"),
-            "quota_report": rep.get("quota_report"),
             "note": "Full per-pair transcripts are isolated in external sidecar state; non-carrier clues are clustered into the watchlist.",
         }
     return rep
@@ -507,7 +512,7 @@ def cmd_reconstruct(args: argparse.Namespace) -> int:
     ledger_rel = (cfg.get("external_anchors") or {}).get("reconstruct_ledger") or ".truegauge/anchors/reconstruct_runs.jsonl"
     ledger_path = resolve_state_path(target, state_dir, ledger_rel)
 
-    if args.rec_cmd == "extract":
+    if args.rec_cmd == "extract-export":
         specs = []
         for idx, raw in enumerate(args.doc, 1):
             if ":" in raw and not Path(raw).exists():
@@ -515,81 +520,100 @@ def cmd_reconstruct(args: argparse.Namespace) -> int:
             else:
                 genre, path = args.default_genre, raw
             specs.append({"case_id": f"REC_{idx:02d}", "genre": genre, "text_file": path})
-        out_p = Path(args.out).expanduser().resolve()
+        _print_json(export_extract_packet(specs, out_dir=Path(args.out_dir).expanduser().resolve()))
+        return 0
+
+    if args.rec_cmd == "extract-import":
         _print_json(
-            extract_dirty_briefs(
-                specs, extractor_model=args.extractor, out_path=out_p, workers=args.workers, timeout=args.timeout
+            import_extracted_briefs(
+                packet_dir=Path(args.packet_dir).expanduser().resolve(),
+                briefs_json=Path(args.briefs_json).expanduser().resolve(),
+                out_path=Path(args.out).expanduser().resolve(),
+                extractor_id=args.extractor_id,
             )
         )
         return 0
 
-    if args.rec_cmd == "eval":
-        run_id = args.run_id or f"rec-{utc_now_iso()[:10]}"
-        rep = run_reconstruct_eval(
-            dataset_path=Path(args.dataset).expanduser().resolve(),
-            arm_a=args.arm_a,
-            arm_b=args.arm_b,
-            writer_model=args.writer_model,
-            judges=[x.strip() for x in args.judges.split(",") if x.strip()],
-            shadow_judge=args.shadow_judge or "",
-            writer_cmd=args.writer_cmd or "",
+    if args.rec_cmd == "draft-export":
+        _print_json(
+            export_draft_packet(
+                dataset_path=Path(args.dataset).expanduser().resolve(),
+                out_dir=Path(args.out_dir).expanduser().resolve(),
+            )
+        )
+        return 0
+
+    if args.rec_cmd == "draft-import":
+        _print_json(
+            import_drafts_bundle(
+                arm_a_json=Path(args.arm_a_json).expanduser().resolve() if args.arm_a_json else None,
+                arm_b_json=Path(args.arm_b_json).expanduser().resolve(),
+                out_path=Path(args.out).expanduser().resolve(),
+            )
+        )
+        return 0
+
+    if args.rec_cmd == "ab-export":
+        _print_json(
+            export_ab_blind_packet(
+                dataset_path=Path(args.dataset).expanduser().resolve(),
+                drafts_path=Path(args.drafts_json).expanduser().resolve(),
+                out_dir=Path(args.out_dir).expanduser().resolve(),
+                max_pairs=args.max_pairs,
+            )
+        )
+        return 0
+
+    if args.rec_cmd == "ab-import":
+        run_id = args.run_id or f"rec-host-{utc_now_iso()[:10]}"
+        sources = parse_verdict_specs(
+            args.verdicts,
+            single_path=args.verdicts_json,
+            default_id=args.judge_id,
+            default_family=args.judge_family,
+        )
+        shadows = parse_verdict_specs(args.shadow_verdicts, default_id="shadow_judge")
+        rep = import_ab_verdicts(
+            packet_dir=Path(args.packet_dir).expanduser().resolve(),
+            verdict_sources=sources,
+            shadow_sources=shadows or None,
             run_dir=state_dir / "runs" / run_id,
             run_id=run_id,
             ledger_path=ledger_path,
             build_commit=args.build_commit or git_head_short(target),
             baseline_ref=args.baseline_ref,
-            workers=args.workers,
-            timeout=args.timeout,
         )
         _print_json(_redact_for_writer("reconstruct", rep) if args.writer_view else rep)
         return 0 if rep["passed"] else 3
 
-    if args.rec_cmd == "turing":
-        run_id = args.run_id or f"turing-{utc_now_iso()[:10]}"
-        tur_rel = (cfg.get("external_anchors") or {}).get("turing_ledger") or ".truegauge/anchors/turing_runs.jsonl"
-        tur_ledger = resolve_state_path(target, state_dir, tur_rel)
-        rep = run_turing_eval(
-            dataset_path=Path(args.dataset).expanduser().resolve(),
-            drafts_path=Path(args.drafts_json).expanduser().resolve(),
-            arm=args.arm,
-            judges=[x.strip() for x in args.judges.split(",") if x.strip()],
-            shadow_judge=args.shadow_judge or "",
-            run_dir=state_dir / "runs" / run_id,
-            run_id=run_id,
-            ledger_path=tur_ledger,
-            watchlist_path=state_dir / "watchlist.json",
-            governance=cfg.get("governance"),
-            domain=str(cfg.get("domain") or ""),
-            run_kind=args.run_kind,
-            max_premium_calls=args.max_premium_calls,
-            build_commit=args.build_commit or git_head_short(target),
-            workers=args.workers,
-            timeout=args.timeout,
-        )
-        _print_json(_redact_for_writer("turing", rep) if args.writer_view else rep)
-        return 0
-
     if args.rec_cmd == "turing-export":
-        rep = export_turing_blind_packet(
-            dataset_path=Path(args.dataset).expanduser().resolve(),
-            drafts_path=Path(args.drafts_json).expanduser().resolve(),
-            arm=args.arm,
-            out_dir=Path(args.out_dir).expanduser().resolve(),
-            domain=str(cfg.get("domain") or ""),
-            max_pairs=args.max_pairs,
+        _print_json(
+            export_turing_blind_packet(
+                dataset_path=Path(args.dataset).expanduser().resolve(),
+                drafts_path=Path(args.drafts_json).expanduser().resolve(),
+                arm=args.arm,
+                out_dir=Path(args.out_dir).expanduser().resolve(),
+                domain=str(cfg.get("domain") or ""),
+                max_pairs=args.max_pairs,
+            )
         )
-        _print_json(rep)
         return 0
 
     if args.rec_cmd == "turing-import":
-        run_id = args.run_id or f"turing-ext-{utc_now_iso()[:10]}"
+        run_id = args.run_id or f"turing-host-{utc_now_iso()[:10]}"
         tur_rel = (cfg.get("external_anchors") or {}).get("turing_ledger") or ".truegauge/anchors/turing_runs.jsonl"
         tur_ledger = resolve_state_path(target, state_dir, tur_rel)
+        sources = parse_verdict_specs(
+            args.verdicts,
+            single_path=args.verdicts_json,
+            default_id=args.judge_id,
+            default_family=args.judge_family,
+        )
+        shadows = parse_verdict_specs(args.shadow_verdicts, default_id="shadow_judge")
         rep = import_turing_verdicts(
             packet_dir=Path(args.packet_dir).expanduser().resolve(),
-            verdicts_json=Path(args.verdicts_json).expanduser().resolve(),
-            judge_id=args.judge_id,
-            judge_family=args.judge_family,
+            verdict_sources=sources,
+            shadow_sources=shadows or None,
             run_dir=state_dir / "runs" / run_id,
             run_id=run_id,
             ledger_path=tur_ledger,
@@ -600,27 +624,6 @@ def cmd_reconstruct(args: argparse.Namespace) -> int:
         )
         _print_json(_redact_for_writer("turing", rep) if args.writer_view else rep)
         return 0
-
-    if args.rec_cmd == "turing-gold-vs-gold":
-        run_id = args.run_id or f"gvg-{utc_now_iso()[:10]}"
-        pairs = export_gold_vs_gold_pairs(
-            state_dir,
-            pools=tuple(p.strip() for p in args.pools.split(",") if p.strip()),
-            tiers=tuple(t.strip() for t in args.tiers.split(",") if t.strip()),
-            max_pairs=args.max_pairs,
-        )
-        rep = run_turing_gold_vs_gold(
-            pairs=pairs,
-            judges=[x.strip() for x in args.judges.split(",") if x.strip()],
-            run_dir=state_dir / "runs" / run_id,
-            run_id=run_id,
-            domain=str(cfg.get("domain") or ""),
-            max_premium_calls=args.max_premium_calls,
-            workers=args.workers,
-            timeout=args.timeout,
-        )
-        _print_json(rep)
-        return 0 if rep["all_judges_passed"] else 3
 
     if args.rec_cmd == "gvg-export":
         pairs = export_gold_vs_gold_pairs(
@@ -629,20 +632,26 @@ def cmd_reconstruct(args: argparse.Namespace) -> int:
             tiers=tuple(t.strip() for t in args.tiers.split(",") if t.strip()),
             max_pairs=args.max_pairs,
         )
-        rep = export_gold_vs_gold_packet(
-            pairs=pairs,
-            out_dir=Path(args.out_dir).expanduser().resolve(),
-            domain=str(cfg.get("domain") or ""),
+        _print_json(
+            export_gold_vs_gold_packet(
+                pairs=pairs,
+                out_dir=Path(args.out_dir).expanduser().resolve(),
+                domain=str(cfg.get("domain") or ""),
+            )
         )
-        _print_json(rep)
         return 0
 
     if args.rec_cmd == "gvg-import":
-        run_id = args.run_id or f"gvg-ext-{utc_now_iso()[:10]}"
+        run_id = args.run_id or f"gvg-host-{utc_now_iso()[:10]}"
+        sources = parse_verdict_specs(
+            args.verdicts,
+            single_path=args.verdicts_json,
+            default_id=args.judge_id,
+            default_family=args.judge_family,
+        )
         rep = import_gold_vs_gold_verdicts(
             packet_dir=Path(args.packet_dir).expanduser().resolve(),
-            verdicts_json=Path(args.verdicts_json).expanduser().resolve(),
-            judge_id=args.judge_id,
+            verdict_sources=sources,
             run_dir=state_dir / "runs" / run_id,
             run_id=run_id,
         )
@@ -678,6 +687,26 @@ def cmd_calibrate(args: argparse.Namespace) -> int:
     cfg = load_config(target, config_path=cfg_p)
     state_dir = Path(cfg["_state_dir"])
     rubric = load_rubric(target, cfg, Path(args.rubric) if args.rubric else None)
+
+    if args.cal_cmd == "import":
+        run_id = args.run_id or f"cal-host-{utc_now_iso()[:10]}"
+        sources = parse_verdict_specs(
+            args.verdicts,
+            single_path=args.verdicts_json,
+            default_id=args.judge_id,
+            default_family=args.judge_family,
+        )
+        rep = import_calibration_verdicts(
+            target,
+            cfg,
+            rubric,
+            packet_dir=Path(args.packet_dir).expanduser().resolve(),
+            verdict_sources=sources,
+            run_id=run_id,
+        )
+        _print_json(rep)
+        return 0 if rep["calibration_report"]["all_reviewers_passed"] else 3
+
     gt_raw = args.ground_truth or (cfg.get("external_anchors") or {}).get("calibration_ground_truth")
     if not gt_raw:
         raise ValueError("Missing calibration ground truth path")
@@ -693,34 +722,15 @@ def cmd_calibrate(args: argparse.Namespace) -> int:
                 out_dir=Path(args.out_dir).expanduser().resolve(),
                 seed=args.seed,
                 split=args.split,
+                mode=args.mode,
+                open_persona=args.open_persona,
             )
         )
         return 0
-
-    if args.cal_cmd == "run":
-        models = [m.strip() for m in args.models.split(",") if m.strip()]
-        run_id = args.run_id or f"cal-{utc_now_iso()[:10]}-{args.split}-{args.mode}"
-        rep = run_calibration_models(
-            target,
-            cfg,
-            rubric,
-            gt_data,
-            models=models,
-            run_id=run_id,
-            mode=args.mode,
-            workers=args.workers,
-            timeout=args.timeout,
-            seed=args.seed,
-            split=args.split,
-            open_persona=args.open_persona,
-            max_premium_calls=args.max_premium_calls,
-        )
-        _print_json(rep)
-        return 0 if rep["calibration_report"]["all_reviewers_passed"] else 3
     return 1
 
 
-def cmd_audit_drafts(args: argparse.Namespace) -> int:
+def cmd_audit_export(args: argparse.Namespace) -> int:
     target, cfg_p = _require_target(args)
     cfg = load_config(target, config_path=cfg_p)
     rubric = load_rubric(target, cfg, Path(args.rubric) if args.rubric else None)
@@ -743,7 +753,11 @@ def cmd_audit_drafts(args: argparse.Namespace) -> int:
         txt = val[args.arm] if isinstance(val, dict) else str(val)
         meta = ds_map.get(cid) or {}
         t_entry = (tel_raw or {}).get(cid) if isinstance(tel_raw, dict) else None
-        t_arm = t_entry.get(args.arm) if isinstance(t_entry, dict) and isinstance(t_entry.get(args.arm), dict) else (t_entry if isinstance(t_entry, dict) else {})
+        t_arm = (
+            t_entry.get(args.arm)
+            if isinstance(t_entry, dict) and isinstance(t_entry.get(args.arm), dict)
+            else (t_entry if isinstance(t_entry, dict) else {})
+        )
         positive_meta[cid] = {
             "must_preserve_facts": meta.get("must_preserve_facts") or [],
             "reference_chars": meta.get("reference_chars"),
@@ -758,25 +772,46 @@ def cmd_audit_drafts(args: argparse.Namespace) -> int:
                 "source_brief": (str(meta.get("user_prompt", "")) + "\n" + str(meta.get("dirty_brief", ""))).strip(),
             }
         )
-    run_id = args.run_id or f"audit-{utc_now_iso()[:10]}"
-    open_models_raw = args.open_models if getattr(args, "open_models", "") else (args.open_model or "")
-    rep = run_drafts_audit(
+    rep = export_audit_packets(
         target,
         cfg,
         rubric,
         drafts_items=items,
-        checklist_models=[m.strip() for m in args.models.split(",") if m.strip()],
-        open_models=[m.strip() for m in open_models_raw.split(",") if m.strip()],
+        out_dir=Path(args.out_dir).expanduser().resolve(),
         open_persona=args.open_persona,
         latency_records=lat_recs,
         positive_meta=positive_meta,
+    )
+    _print_json(rep)
+    return 0
+
+
+def cmd_audit_import(args: argparse.Namespace) -> int:
+    target, cfg_p = _require_target(args)
+    cfg = load_config(target, config_path=cfg_p)
+    rubric = load_rubric(target, cfg, Path(args.rubric) if args.rubric else None)
+    run_id = args.run_id or f"audit-host-{utc_now_iso()[:10]}"
+    chk_sources = parse_verdict_specs(
+        args.checklist_verdicts,
+        default_id=args.judge_id,
+        default_family=args.judge_family,
+    )
+    opn_sources = parse_verdict_specs(
+        args.open_verdicts,
+        default_id=args.open_judge_id or args.judge_id,
+        default_family=args.open_judge_family or args.judge_family,
+    )
+    rep = import_audit_verdicts(
+        target,
+        cfg,
+        rubric,
+        packet_dir=Path(args.packet_dir).expanduser().resolve(),
+        checklist_sources=chk_sources,
+        open_sources=opn_sources or None,
         run_id=run_id,
         run_kind=args.run_kind,
         min_progress_batch=args.min_progress_batch,
         require_certified=args.require_certified,
-        max_premium_calls=args.max_premium_calls,
-        workers=args.workers,
-        timeout=args.timeout,
     )
     _print_json(_redact_for_writer("audit", rep) if args.writer_view else rep)
     return 4 if rep.get("dual_review_degraded") else 0
@@ -925,6 +960,40 @@ def cmd_conveyor(args: argparse.Namespace) -> int:
     return 1
 
 
+def cmd_sandbox(args: argparse.Namespace) -> int:
+    target, cfg_p = _require_target(args)
+    if args.sb_cmd == "create":
+        rep = create_sandbox(
+            target,
+            out_dir=Path(args.out_dir).expanduser().resolve(),
+            baseline_ref=args.baseline,
+            force=args.force,
+        )
+        _print_json(rep)
+        return 0
+    if args.sb_cmd == "diff":
+        cfg_opt = None
+        try:
+            cfg_opt = load_config(target, config_path=cfg_p)
+        except FileNotFoundError:
+            pass
+        _print_json(diff_sandbox(Path(args.sandbox).expanduser().resolve(), cfg=cfg_opt))
+        return 0
+    if args.sb_cmd == "promote":
+        _print_json(
+            promote_sandbox(
+                Path(args.sandbox).expanduser().resolve(),
+                dry_run=args.dry_run,
+                force=args.force,
+            )
+        )
+        return 0
+    if args.sb_cmd == "clean":
+        _print_json(clean_sandbox(Path(args.sandbox).expanduser().resolve()))
+        return 0
+    return 1
+
+
 def cmd_caliper_health(args: argparse.Namespace) -> int:
     target, cfg_p = _require_target(args)
     cfg = load_config(target, config_path=cfg_p)
@@ -940,7 +1009,7 @@ def cmd_caliper_health(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="TrueGauge — Double-loop calibration and adversarial evaluation engine for non-deterministic writing skills"
+        description="TrueGauge — Offline, zero-API-key double-loop calibration and adversarial evaluation engine for Agent Skills"
     )
     p.add_argument("--target", required=True, help="Path to target writing skill repository")
     p.add_argument("--config", default="", help="Optional explicit config.json path (overrides .truegauge/ and sidecar)")
@@ -1031,49 +1100,54 @@ def build_parser() -> argparse.ArgumentParser:
     pa_sum = asub.add_parser("summarize")
     pa_sum.set_defaults(func=cmd_anchor_diff)
 
-    p_rc = sub.add_parser("reconstruct", help="Real-doc dirty brief extraction, AB/BA blind eval, Paired Turing & Gold-vs-Gold checks")
+    p_rc = sub.add_parser("reconstruct", help="Host-native dirty brief extraction, drafting, AB/BA, Paired Turing & Gold-vs-Gold packets")
     rsub = p_rc.add_subparsers(dest="rec_cmd", required=True)
-    pr_ext = rsub.add_parser("extract")
-    pr_ext.add_argument("--doc", action="append", required=True)
-    pr_ext.add_argument("--default-genre", default="document")
-    pr_ext.add_argument("--out", required=True)
-    pr_ext.add_argument("--extractor", default="openai:gpt-4.1-mini")
-    pr_ext.add_argument("--workers", type=int, default=4)
-    pr_ext.add_argument("--timeout", type=int, default=120)
-    pr_ext.set_defaults(func=cmd_reconstruct)
 
-    pr_eval = rsub.add_parser("eval")
-    pr_eval.add_argument("--dataset", required=True)
-    pr_eval.add_argument("--arm-a", default="bare")
-    pr_eval.add_argument("--arm-b", required=True)
-    pr_eval.add_argument("--writer-model", default="openai:gpt-4.1-mini")
-    pr_eval.add_argument("--writer-cmd", default="", help="Optional custom CLI writer command template (supports {skill_dir} and {model})")
-    pr_eval.add_argument("--judges", required=True, help="Comma-separated judge models (e.g. openai:gpt-4.1,anthropic:claude-sonnet-4-5)")
-    pr_eval.add_argument("--shadow-judge", default="", help="Optional 3rd-family holdout judge for anti-overfitting check")
-    pr_eval.add_argument("--run-id", default="")
-    pr_eval.add_argument("--build-commit", default="")
-    pr_eval.add_argument("--baseline-ref", default="bare")
-    pr_eval.add_argument("--workers", type=int, default=4)
-    pr_eval.add_argument("--timeout", type=int, default=220)
-    pr_eval.add_argument("--writer-view", action="store_true")
-    pr_eval.set_defaults(func=cmd_reconstruct)
+    pr_eexp = rsub.add_parser("extract-export", help="Export source docs for host subagent dirty-brief extraction")
+    pr_eexp.add_argument("--doc", action="append", required=True, help="genre:path or path")
+    pr_eexp.add_argument("--default-genre", default="document")
+    pr_eexp.add_argument("--out-dir", required=True)
+    pr_eexp.set_defaults(func=cmd_reconstruct)
 
-    pr_tur = rsub.add_parser("turing", help="Paired Real-vs-AI Turing discrimination (AB/BA swapped, symmetrically de-artifacted)")
-    pr_tur.add_argument("--dataset", required=True)
-    pr_tur.add_argument("--drafts-json", required=True)
-    pr_tur.add_argument("--arm", default="arm_b")
-    pr_tur.add_argument("--judges", required=True)
-    pr_tur.add_argument("--shadow-judge", default="")
-    pr_tur.add_argument("--run-id", default="")
-    pr_tur.add_argument("--run-kind", default="auto", choices=["auto", "progress", "retest"])
-    pr_tur.add_argument("--max-premium-calls", type=int, default=48)
-    pr_tur.add_argument("--build-commit", default="")
-    pr_tur.add_argument("--workers", type=int, default=4)
-    pr_tur.add_argument("--timeout", type=int, default=180)
-    pr_tur.add_argument("--writer-view", action="store_true")
-    pr_tur.set_defaults(func=cmd_reconstruct)
+    pr_eimp = rsub.add_parser("extract-import", help="Assemble holdout dataset from host-extracted dirty briefs")
+    pr_eimp.add_argument("--packet-dir", required=True)
+    pr_eimp.add_argument("--briefs-json", required=True)
+    pr_eimp.add_argument("--out", required=True)
+    pr_eimp.add_argument("--extractor-id", default="host_model")
+    pr_eimp.set_defaults(func=cmd_reconstruct)
 
-    pr_texp = rsub.add_parser("turing-export", help="Export compact blind AB/BA packet for external/frontier judging")
+    pr_dexp = rsub.add_parser("draft-export", help="Export blind briefs packet for host writer subagents (arm_a / arm_b)")
+    pr_dexp.add_argument("--dataset", required=True)
+    pr_dexp.add_argument("--out-dir", required=True)
+    pr_dexp.set_defaults(func=cmd_reconstruct)
+
+    pr_dimp = rsub.add_parser("draft-import", help="Merge host-generated arm_a and arm_b drafts into drafts.json + telemetry.json")
+    pr_dimp.add_argument("--arm-a-json", default="")
+    pr_dimp.add_argument("--arm-b-json", required=True)
+    pr_dimp.add_argument("--out", required=True)
+    pr_dimp.set_defaults(func=cmd_reconstruct)
+
+    pr_abexp = rsub.add_parser("ab-export", help="Export AB/BA swapped pairwise packet for host-model judging")
+    pr_abexp.add_argument("--dataset", required=True)
+    pr_abexp.add_argument("--drafts-json", required=True)
+    pr_abexp.add_argument("--out-dir", required=True)
+    pr_abexp.add_argument("--max-pairs", type=int, default=0)
+    pr_abexp.set_defaults(func=cmd_reconstruct)
+
+    pr_abimp = rsub.add_parser("ab-import", help="Import AB/BA verdicts from 1+ host judges and compute win rate & 95%% CI")
+    pr_abimp.add_argument("--packet-dir", required=True)
+    pr_abimp.add_argument("--verdicts", action="append", default=[], help="Repeatable: judge@family=path or judge=path")
+    pr_abimp.add_argument("--verdicts-json", default="", help="Single-judge verdict JSON path")
+    pr_abimp.add_argument("--judge-id", default="host_judge")
+    pr_abimp.add_argument("--judge-family", default="")
+    pr_abimp.add_argument("--shadow-verdicts", action="append", default=[], help="Optional holdout shadow judge verdict(s)")
+    pr_abimp.add_argument("--run-id", default="")
+    pr_abimp.add_argument("--build-commit", default="")
+    pr_abimp.add_argument("--baseline-ref", default="arm_a")
+    pr_abimp.add_argument("--writer-view", action="store_true")
+    pr_abimp.set_defaults(func=cmd_reconstruct)
+
+    pr_texp = rsub.add_parser("turing-export", help="Export symmetrically de-artifacted blind AB/BA packet for host Turing judging")
     pr_texp.add_argument("--dataset", required=True)
     pr_texp.add_argument("--drafts-json", required=True)
     pr_texp.add_argument("--arm", default="arm_b")
@@ -1081,39 +1155,32 @@ def build_parser() -> argparse.ArgumentParser:
     pr_texp.add_argument("--max-pairs", type=int, default=0)
     pr_texp.set_defaults(func=cmd_reconstruct)
 
-    pr_timp = rsub.add_parser("turing-import", help="Import external blind AB/BA Turing verdicts and harvest clues")
+    pr_timp = rsub.add_parser("turing-import", help="Import host Turing verdicts (1+ judges) and harvest non-carrier clues")
     pr_timp.add_argument("--packet-dir", required=True)
-    pr_timp.add_argument("--verdicts-json", required=True)
-    pr_timp.add_argument("--judge-id", required=True)
-    pr_timp.add_argument("--judge-family", required=True)
+    pr_timp.add_argument("--verdicts", action="append", default=[], help="Repeatable: judge@family=path or judge=path")
+    pr_timp.add_argument("--verdicts-json", default="")
+    pr_timp.add_argument("--judge-id", default="host_judge")
+    pr_timp.add_argument("--judge-family", default="")
+    pr_timp.add_argument("--shadow-verdicts", action="append", default=[], help="Optional shadow judge verdict(s)")
     pr_timp.add_argument("--run-id", default="")
     pr_timp.add_argument("--run-kind", default="auto", choices=["auto", "progress", "retest"])
     pr_timp.add_argument("--build-commit", default="")
     pr_timp.add_argument("--writer-view", action="store_true")
     pr_timp.set_defaults(func=cmd_reconstruct)
 
-    pr_gvg = rsub.add_parser("turing-gold-vs-gold", help="Real-vs-Real (Gold-vs-Gold) Turing bias & carrier-shortcut audit")
-    pr_gvg.add_argument("--judges", required=True)
-    pr_gvg.add_argument("--pools", default="calibrate,retired")
-    pr_gvg.add_argument("--tiers", default="high,medium")
-    pr_gvg.add_argument("--max-pairs", type=int, default=6)
-    pr_gvg.add_argument("--run-id", default="")
-    pr_gvg.add_argument("--max-premium-calls", type=int, default=24)
-    pr_gvg.add_argument("--workers", type=int, default=4)
-    pr_gvg.add_argument("--timeout", type=int, default=180)
-    pr_gvg.set_defaults(func=cmd_reconstruct)
-
-    pr_gvge = rsub.add_parser("gvg-export", help="Export blind Real-vs-Real packet for external judge audit")
+    pr_gvge = rsub.add_parser("gvg-export", help="Export blind Real-vs-Real (Gold-vs-Gold) packet for host judge anti-bias audit")
     pr_gvge.add_argument("--out-dir", required=True)
     pr_gvge.add_argument("--pools", default="calibrate,retired")
     pr_gvge.add_argument("--tiers", default="high,medium")
     pr_gvge.add_argument("--max-pairs", type=int, default=6)
     pr_gvge.set_defaults(func=cmd_reconstruct)
 
-    pr_gvgi = rsub.add_parser("gvg-import", help="Import Real-vs-Real Turing verdicts from an external judge")
+    pr_gvgi = rsub.add_parser("gvg-import", help="Import Real-vs-Real Turing verdicts from 1+ host judges")
     pr_gvgi.add_argument("--packet-dir", required=True)
-    pr_gvgi.add_argument("--verdicts-json", required=True)
-    pr_gvgi.add_argument("--judge-id", required=True)
+    pr_gvgi.add_argument("--verdicts", action="append", default=[], help="Repeatable: judge@family=path or judge=path")
+    pr_gvgi.add_argument("--verdicts-json", default="")
+    pr_gvgi.add_argument("--judge-id", default="host_judge")
+    pr_gvgi.add_argument("--judge-family", default="")
     pr_gvgi.add_argument("--run-id", default="")
     pr_gvgi.set_defaults(func=cmd_reconstruct)
 
@@ -1134,49 +1201,53 @@ def build_parser() -> argparse.ArgumentParser:
     pr_sum = rsub.add_parser("summarize")
     pr_sum.set_defaults(func=cmd_reconstruct)
 
-    p_cal = sub.add_parser("calibrate", help="Export blind packets or run cross-family caliper calibration")
+    p_cal = sub.add_parser("calibrate", help="Export blind calibration packets and import 1+ host reviewer verdicts")
     csub = p_cal.add_subparsers(dest="cal_cmd", required=True)
-    pc_exp = csub.add_parser("export")
+    pc_exp = csub.add_parser("export", help="Export blind calibration packet + prompt for host subagent(s)")
     pc_exp.add_argument("--out-dir", required=True)
     pc_exp.add_argument("--rubric", default=None)
     pc_exp.add_argument("--ground-truth", default=None)
+    pc_exp.add_argument("--mode", default="checklist", choices=["checklist", "open"])
+    pc_exp.add_argument("--open-persona", default="", choices=["", "strict_recipient", "strict_academic", "strict_editor"])
     pc_exp.add_argument("--split", default="all", choices=["dev", "val", "all"])
     pc_exp.add_argument("--seed", type=int, default=42)
     pc_exp.set_defaults(func=cmd_calibrate)
 
-    pc_run = csub.add_parser("run")
-    pc_run.add_argument("--models", required=True)
-    pc_run.add_argument("--mode", default="checklist", choices=["checklist", "open"])
-    pc_run.add_argument("--split", default="all", choices=["dev", "val", "all"])
-    pc_run.add_argument("--run-id", default="")
-    pc_run.add_argument("--workers", type=int, default=4)
-    pc_run.add_argument("--timeout", type=int, default=120)
-    pc_run.add_argument("--rubric", default=None)
-    pc_run.add_argument("--ground-truth", default=None)
-    pc_run.add_argument("--open-persona", default="", choices=["", "strict_recipient", "strict_academic", "strict_editor"])
-    pc_run.add_argument("--max-premium-calls", type=int, default=40)
-    pc_run.add_argument("--seed", type=int, default=42)
-    pc_run.set_defaults(func=cmd_calibrate)
+    pc_imp = csub.add_parser("import", help="Import calibration verdicts from 1+ host models and score weighted FPR/Recall")
+    pc_imp.add_argument("--packet-dir", required=True)
+    pc_imp.add_argument("--verdicts", action="append", default=[], help="Repeatable: judge@family=path (e.g. carbon@gemini_carbon=v1.json)")
+    pc_imp.add_argument("--verdicts-json", default="", help="Single-judge verdict JSON path")
+    pc_imp.add_argument("--judge-id", default="host_judge")
+    pc_imp.add_argument("--judge-family", default="")
+    pc_imp.add_argument("--run-id", default="")
+    pc_imp.add_argument("--rubric", default=None)
+    pc_imp.set_defaults(func=cmd_calibrate)
 
-    p_aud = sub.add_parser("audit-drafts", help="Run blind checklist + checklist-free adversarial review with floor, freshness & Goodhart guards")
-    p_aud.add_argument("--drafts-json", required=True)
-    p_aud.add_argument("--telemetry", default="")
-    p_aud.add_argument("--arm", default="arm_b")
-    p_aud.add_argument("--dataset", default="")
-    p_aud.add_argument("--models", required=True)
-    p_aud.add_argument("--open-model", default="")
-    p_aud.add_argument("--open-models", default="")
-    p_aud.add_argument("--open-persona", default="", choices=["", "strict_recipient", "strict_academic", "strict_editor"])
-    p_aud.add_argument("--run-id", default="")
-    p_aud.add_argument("--run-kind", default="auto", choices=["auto", "progress", "retest"])
-    p_aud.add_argument("--min-progress-batch", type=int, default=12)
-    p_aud.add_argument("--require-certified", action="store_true")
-    p_aud.add_argument("--max-premium-calls", type=int, default=48)
-    p_aud.add_argument("--rubric", default=None)
-    p_aud.add_argument("--workers", type=int, default=4)
-    p_aud.add_argument("--timeout", type=int, default=150)
-    p_aud.add_argument("--writer-view", action="store_true")
-    p_aud.set_defaults(func=cmd_audit_drafts)
+    p_aexp = sub.add_parser("audit-export", help="Export isolated checklist + adversarial open packets for host subagents")
+    p_aexp.add_argument("--drafts-json", required=True)
+    p_aexp.add_argument("--telemetry", default="")
+    p_aexp.add_argument("--arm", default="arm_b")
+    p_aexp.add_argument("--dataset", default="")
+    p_aexp.add_argument("--open-persona", default="", choices=["", "strict_recipient", "strict_academic", "strict_editor"])
+    p_aexp.add_argument("--rubric", default=None)
+    p_aexp.add_argument("--out-dir", required=True)
+    p_aexp.set_defaults(func=cmd_audit_export)
+
+    p_aimp = sub.add_parser("audit-import", help="Import host checklist + adversarial verdicts (1+ models), update watchlist & Goodhart guards")
+    p_aimp.add_argument("--packet-dir", required=True)
+    p_aimp.add_argument("--checklist-verdicts", action="append", required=True, help="Repeatable: judge@family=path or plain path")
+    p_aimp.add_argument("--open-verdicts", action="append", default=[], help="Repeatable: judge@family=path or plain path")
+    p_aimp.add_argument("--judge-id", default="host_judge")
+    p_aimp.add_argument("--judge-family", default="")
+    p_aimp.add_argument("--open-judge-id", default="")
+    p_aimp.add_argument("--open-judge-family", default="")
+    p_aimp.add_argument("--run-id", default="")
+    p_aimp.add_argument("--run-kind", default="auto", choices=["auto", "progress", "retest"])
+    p_aimp.add_argument("--min-progress-batch", type=int, default=12)
+    p_aimp.add_argument("--require-certified", action="store_true")
+    p_aimp.add_argument("--rubric", default=None)
+    p_aimp.add_argument("--writer-view", action="store_true")
+    p_aimp.set_defaults(func=cmd_audit_import)
 
     p_vis = sub.add_parser("visual", help="Multimodal artifact inspection (DOCX/XLSX), visual ledger validation & merger")
     vsub = p_vis.add_subparsers(dest="vis_cmd", required=True)
@@ -1242,6 +1313,28 @@ def build_parser() -> argparse.ArgumentParser:
     pcv_e.add_argument("--medium", type=int, default=0)
     pcv_e.add_argument("--low", type=int, default=0)
     pcv_e.set_defaults(func=cmd_conveyor)
+
+    p_sb = sub.add_parser("sandbox", help="Manage isolated temporary skill repo for baseline vs candidate evolution")
+    sbsub = p_sb.add_subparsers(dest="sb_cmd", required=True)
+    psb_c = sbsub.add_parser("create", help="Create isolated arm_a_baseline and editable arm_b_candidate copies")
+    psb_c.add_argument("--out-dir", required=True)
+    psb_c.add_argument("--baseline", default="WORKING_TREE", help="Git ref (e.g. HEAD) or WORKING_TREE")
+    psb_c.add_argument("--force", action="store_true")
+    psb_c.set_defaults(func=cmd_sandbox)
+
+    psb_d = sbsub.add_parser("diff", help="Diff arm_a_baseline vs arm_b_candidate and check rule budget delta")
+    psb_d.add_argument("--sandbox", required=True)
+    psb_d.set_defaults(func=cmd_sandbox)
+
+    psb_p = sbsub.add_parser("promote", help="Promote verified candidate edits from sandbox back to target skill repo")
+    psb_p.add_argument("--sandbox", required=True)
+    psb_p.add_argument("--dry-run", action="store_true")
+    psb_p.add_argument("--force", action="store_true")
+    psb_p.set_defaults(func=cmd_sandbox)
+
+    psb_x = sbsub.add_parser("clean", help="Delete temporary sandbox workspace")
+    psb_x.add_argument("--sandbox", required=True)
+    psb_x.set_defaults(func=cmd_sandbox)
 
     p_ch = sub.add_parser("caliper-health", help="Build unified outer-loop Caliper Health Scorecard (JSON + Markdown)")
     p_ch.add_argument("--out-dir", default="")

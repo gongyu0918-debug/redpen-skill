@@ -1,4 +1,4 @@
-"""Shared utilities for TrueGauge (supports isolated external sidecar profiles and in-repo state)."""
+"""Shared offline utilities for TrueGauge (sidecar state isolation, tolerant host-output parsing, multi-judge specs)."""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -32,6 +32,17 @@ DEFAULT_GOVERNANCE: dict[str, Any] = {
     "stop_signal_clean_rounds": 2,
 }
 
+_ROW_SIGNAL_KEYS = {
+    "case_id",
+    "pair_id",
+    "item_id",
+    "verdict",
+    "human_pick",
+    "winner",
+    "dirty_brief",
+    "draft",
+}
+
 
 def get_user_state_home() -> Path:
     env_home = os.environ.get("TRUEGAUGE_HOME", "").strip()
@@ -51,6 +62,73 @@ def sha256_text(text: str) -> str:
 def slugify_name(raw: str) -> str:
     s = re.sub(r"[^a-zA-Z0-9_\-\u4e00-\u9fff]+", "-", raw.strip()).strip("-")
     return s or "skill"
+
+
+def infer_family_from_judge_id(judge_id: str) -> str:
+    """Derive a clean family identifier from a host judge label when @family is omitted."""
+    low = (judge_id or "").strip().lower()
+    if not low:
+        return "host"
+    for prefix, fam in (
+        ("carbon", "gemini_carbon"),
+        ("neon", "gemini_neon"),
+        ("helium", "gemini_helium"),
+        ("hydrogen", "gemini_hydrogen"),
+        ("gemini", "google"),
+        ("claude", "anthropic"),
+        ("opus", "anthropic"),
+        ("sonnet", "anthropic"),
+        ("haiku", "anthropic"),
+        ("codex", "openai"),
+        ("gpt", "openai"),
+        ("o3", "openai"),
+        ("o4", "openai"),
+        ("deepseek", "deepseek"),
+        ("dsh", "deepseek"),
+        ("glm", "zhipu"),
+        ("kimi", "moonshot"),
+        ("qwen", "qwen"),
+        ("minimax", "minimax"),
+    ):
+        if prefix in low:
+            return fam
+    return re.sub(r"[^a-z0-9_]+", "_", low).strip("_") or "host"
+
+
+def parse_verdict_specs(
+    specs: list[str] | None = None,
+    *,
+    single_path: str = "",
+    default_id: str = "host_judge",
+    default_family: str = "",
+) -> list[tuple[str, str, Path]]:
+    """Parse repeatable `judge@family=path` / `judge=path` / `path` specs plus optional legacy single-file flags."""
+    out: list[tuple[str, str, Path]] = []
+    raw_items: list[str] = []
+    for item in specs or []:
+        if item and item.strip():
+            raw_items.append(item.strip())
+    if single_path and single_path.strip():
+        raw_items.append(single_path.strip())
+
+    for idx, raw in enumerate(raw_items, 1):
+        if "=" in raw:
+            lhs, rhs = raw.split("=", 1)
+            lhs = lhs.strip()
+            path = Path(rhs.strip()).expanduser().resolve()
+            if "@" in lhs:
+                jid, fam = lhs.split("@", 1)
+                jid = jid.strip() or f"{default_id}_{idx}"
+                fam = fam.strip() or infer_family_from_judge_id(jid)
+            else:
+                jid = lhs or f"{default_id}_{idx}"
+                fam = infer_family_from_judge_id(jid)
+        else:
+            path = Path(raw).expanduser().resolve()
+            jid = default_id if len(raw_items) == 1 else f"{default_id}_{idx}"
+            fam = default_family.strip() if (default_family and default_family.strip()) else infer_family_from_judge_id(jid)
+        out.append((jid, fam, path))
+    return out
 
 
 def wilson_ci_95(successes: int, total: int) -> list[float]:
@@ -157,6 +235,135 @@ def load_jsonl(path: Path) -> list[dict[str, Any]]:
             raise ValueError(f"{path}:{idx} expected JSON object")
         rows.append(obj)
     return rows
+
+
+def _score_rows(rows: list[dict[str, Any]]) -> tuple[int, int]:
+    """Score candidate row lists so we prefer verdict/brief arrays over incidental metadata."""
+    if not rows:
+        return (0, 0)
+    signal_hits = sum(1 for r in rows if any(k in r for k in _ROW_SIGNAL_KEYS))
+    return (signal_hits, len(rows))
+
+
+def _extract_rows_from_obj(obj: Any, *, depth: int = 0) -> list[dict[str, Any]]:
+    if depth > 4:
+        return []
+    if isinstance(obj, list):
+        dicts = [x for x in obj if isinstance(x, dict)]
+        if dicts and _score_rows(dicts)[0] > 0:
+            return dicts
+        for x in reversed(obj):
+            if isinstance(x, dict):
+                sub = _extract_rows_from_obj(x, depth=depth + 1)
+                if sub and _score_rows(sub)[0] > 0:
+                    return sub
+        return dicts
+    if isinstance(obj, dict):
+        for k in ("verdicts", "items", "results", "briefs", "cases", "drafts"):
+            val = obj.get(k)
+            if isinstance(val, list):
+                dicts = [x for x in val if isinstance(x, dict)]
+                if dicts:
+                    return dicts
+        if any(k in obj for k in _ROW_SIGNAL_KEYS):
+            return [obj]
+        # Unwrap host CLI JSON envelopes (e.g. {"type":"result","result":"```json [...]```"})
+        for k in ("result", "content", "text", "output", "message", "part", "response"):
+            val = obj.get(k)
+            if isinstance(val, str) and val.strip():
+                sub = extract_json_rows_from_text(val, _depth=depth + 1)
+                if sub and _score_rows(sub)[0] > 0:
+                    return sub
+            elif isinstance(val, (dict, list)):
+                sub = _extract_rows_from_obj(val, depth=depth + 1)
+                if sub and _score_rows(sub)[0] > 0:
+                    return sub
+        return [obj]
+    return []
+
+
+def extract_json_rows_from_text(raw: str, *, _depth: int = 0) -> list[dict[str, Any]]:
+    """Tolerantly extract a list of verdict/brief dicts from any host agent output (raw JSON, fences, prose, or NDJSON)."""
+    text = (raw or "").strip()
+    if not text or _depth > 4:
+        return []
+
+    best: list[dict[str, Any]] = []
+    best_score = (-1, -1)
+
+    def _consider(rows: list[dict[str, Any]]) -> None:
+        nonlocal best, best_score
+        if not rows:
+            return
+        sc = _score_rows(rows)
+        if sc > best_score:
+            best = rows
+            best_score = sc
+
+    # 1. Whole-document JSON
+    try:
+        parsed = json.loads(text)
+        _consider(_extract_rows_from_obj(parsed, depth=_depth))
+        if best_score[0] > 0:
+            return best
+    except json.JSONDecodeError:
+        pass
+
+    # 2. Markdown code fences (prefer last matching fence)
+    for block in reversed(re.findall(r"```(?:json)?\s*([\s\S]*?)```", text, flags=re.I)):
+        b = block.strip()
+        if not b:
+            continue
+        try:
+            parsed = json.loads(b)
+            _consider(_extract_rows_from_obj(parsed, depth=_depth))
+        except json.JSONDecodeError:
+            continue
+    if best_score[0] > 0:
+        return best
+
+    # 3. NDJSON lines (e.g. CLI --format json event streams)
+    nd_lines = [ln.strip() for ln in text.splitlines() if ln.strip().startswith("{") and ln.strip().endswith("}")]
+    if nd_lines:
+        direct_rows: list[dict[str, Any]] = []
+        for ln in nd_lines:
+            try:
+                obj = json.loads(ln)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj, dict):
+                if any(k in obj for k in _ROW_SIGNAL_KEYS):
+                    direct_rows.append(obj)
+                else:
+                    _consider(_extract_rows_from_obj(obj, depth=_depth + 1))
+        if direct_rows:
+            _consider(direct_rows)
+        if best_score[0] > 0:
+            return best
+
+    # 4. Scan embedded JSON arrays / objects with raw_decode (survives [notes] in surrounding prose)
+    decoder = json.JSONDecoder()
+    for idx, ch in enumerate(text):
+        if ch not in "[{":
+            continue
+        try:
+            parsed, _ = decoder.raw_decode(text, idx)
+        except json.JSONDecodeError:
+            continue
+        _consider(_extract_rows_from_obj(parsed, depth=_depth))
+
+    return best
+
+
+def load_json_rows_tolerant(path: Path) -> list[dict[str, Any]]:
+    """Load a JSON array or wrapper from raw host-agent output (handles prose, markdown fences, envelopes & NDJSON)."""
+    raw = path.read_text(encoding="utf-8").strip()
+    if not raw:
+        return []
+    rows = extract_json_rows_from_text(raw)
+    if rows:
+        return rows
+    raise ValueError(f"Could not extract a JSON array or object from {path}")
 
 
 def write_json(path: Path, data: Any) -> None:
