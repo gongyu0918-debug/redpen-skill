@@ -46,13 +46,7 @@ Once your calipers are certified, open your writing skill repository (for exampl
 
 > Use `redpen-skill` to run iterative blind evaluation on the current version and feed the results back into rule improvements inside a sandbox until the pass rate and Turing targets are met.
 
-Your host agent will spin up an isolated sandbox (`arm_a_baseline/` vs. `arm_b_candidate/`), draft per-case reconstructions in fresh sessions, run sharded checklist + Strict Recipient blind audits and Paired Turing comparisons, feed redacted `--writer-view` diagnostics to a clean writer session, and promote edits only after all gates clear.
-
-At any point in a long workflow, run the read-only progress wizard to inspect stage, pending shards, blockers, and copy-paste next commands:
-
-```bash
-python3 <SKILL_DIR>/scripts/redpen.py --target /path/to/your-writing-skill status --markdown
-```
+Your host agent will spin up an isolated sandbox (`arm_a_baseline/` vs. `arm_b_candidate/`), draft per-case reconstructions in fresh sessions, run sharded checklist + Strict Recipient blind audits and Paired Turing comparisons, feed redacted diagnostics to a clean writer session, and promote edits only after all gates clear. At any point in a long workflow, simply ask your agent where calibration or iteration currently stands and it will inspect progress, pending shards, and next actions automatically.
 
 ## Why Naive Self-Review Breaks Writing Skills
 
@@ -136,6 +130,11 @@ The table below comes from the first complete outer-loop health check across 192
 2. **Every builder has a different standard for great writing**: Even within the same domain (news, research, official memos, or technical writing), teams disagree on editorial voice, density, tone, and restraint. Bundling a single fixed dataset would pull your skill toward someone else's taste.
 3. **Calibration exists to align the calipers and Strict Recipient to *your* standard**: Curating, cleaning, and tiering your own high-quality exemplars and dirty counter-examples trains the evaluator and Strict Recipient to mirror what *you* consider good writing — turning your taste into a reproducible ruler that drives every future rule update.
 
+### What are the known limitations of this skill?
+
+1. **Battle-tested in a narrow set of writing domains so far**: The author has only used RedPen to iterate and improve skills for **Chinese official writing, Chinese academic writing, and Weibo social-post writing**, where the pain points were sharpest. In the worst case, its proven effectiveness may be concentrated in those directions — treat other genres or languages as unverified until you validate on your own corpus.
+2. **Ruler accuracy depends directly on dataset quality and what the Strict Recipient pays attention to**: If your calibration corpus is noisy, mis-tiered, or stylistically mixed — or if the Strict Recipient focuses on the wrong dimensions for your domain — the calibrated ruler itself will drift and push subsequent rule edits in the wrong direction.
+
 ## Repository Layout
 
 ```text
@@ -145,12 +144,12 @@ redpen-skill/
 ├── README.en.md                   # English documentation
 ├── assets/                        # Double-loop architecture diagrams
 └── redpen-skill/                  # Installable Agent Skill (strict 2-level layout)
-    ├── SKILL.md                   # Calibration-first SOP, status wizard & double-loop commands
+    ├── SKILL.md                   # Agent-facing orchestration SOP & calibration rules
     ├── references/                # Calibration, adversarial, governance docs & JSON Schemas
     └── scripts/                   # Zero-dependency offline Python engine
 ```
 
-Full command reference: see [redpen-skill/SKILL.md](redpen-skill/SKILL.md) and `redpen-skill/references/`.
+Agent-facing orchestration instructions and references live in [redpen-skill/SKILL.md](redpen-skill/SKILL.md) and `redpen-skill/references/`.
 
 ## License & Production Skills
 

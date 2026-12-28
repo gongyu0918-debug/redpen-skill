@@ -46,13 +46,7 @@
 
 > 帮我用 redpen-skill 对当前版本进行迭代测试，并把测试结果反馈给规则改动，直到测试通过率达到预期目标。
 
-智能体会自动在临时隔离沙箱里拉出基线与候选副本，按单篇独立会话抽料重建成稿，调度干净离线盲审模型跑清单与严格收稿员双通道体检、换序 AB 对照与配对图灵验证，把脱敏汇总反馈交给洁净写手会话修改规则；全部指标过线后才回写正式仓库，若出现回退则一键清理。
-
-整个流程中随时运行下面这条只读向导命令，可以立即看到当前所处阶段、未回填分片、阻塞项和下一条可直接执行的命令：
-
-```bash
-python3 <技能目录>/scripts/redpen.py --target /你的写作Skill目录 status --markdown
-```
+智能体会自动在临时隔离沙箱里拉出基线与候选副本，按单篇独立会话抽料重建成稿，调度干净离线盲审模型跑清单与严格收稿员双通道体检、换序 AB 对照与配对图灵验证，把脱敏汇总反馈交给洁净写手会话修改规则；全部指标过线后才回写正式仓库，若出现回退则一键清理。长流程中途随时直接问智能体当前校准与迭代进展到哪一步，它会自动调用内置进度向导回报当前阶段、待回填分片与下一步动作。
 
 ## 为什么常规模型自审会拖垮写作类 Skill
 
@@ -134,33 +128,6 @@ python3 <技能目录>/scripts/redpen.py --target /你的写作Skill目录 statu
 
 即便开源模型 B 在整体加权误报率上过了线，五段长度扫描仍然抓出了它在超长原稿上的首尾失真：误报率升至 25%，实用评分从中稿的 4.25 跌至 3.50。
 
-## 核心命令参考
-
-安装完成后通常直接由宿主智能体自动编排调用，也可手工逐段执行核心命令：
-
-```bash
-# 1. 初始化外置隔离配置与四维起步清单，答案与考卷默认存放在 ~/.config/redpen/profiles/
-python3 <技能目录>/scripts/redpen.py --target /你的写作Skill目录 init --domain general_writing
-
-# 2. 入库清洗后的分档真实新闻语料与反例脏稿，单向推进至 calibrate 池并导出验证集
-python3 <技能目录>/scripts/redpen.py --target /你的写作Skill目录 conveyor ingest --doc-id HIGH_01 --title "..." --file top_media_news.txt --tier high --genre news --pool sealed
-python3 <技能目录>/scripts/redpen.py --target /你的写作Skill目录 conveyor ingest --doc-id MID_01 --title "..." --file regular_news.txt --tier medium --genre news --pool sealed
-python3 <技能目录>/scripts/redpen.py --target /你的写作Skill目录 conveyor ingest --doc-id ERR_01 --title "..." --file dirty_or_correction.txt --tier high --genre news --source-kind official_errata --pool sealed --errata-json '{"expected_verdict":"FAIL","expected_rubric_ids":["R1.1"],"error_summary":"存在事实数据与逻辑矛盾"}'
-python3 <技能目录>/scripts/redpen.py --target /你的写作Skill目录 conveyor promote --doc-ids HIGH_01,MID_01,ERR_01 --to-pool eval
-python3 <技能目录>/scripts/redpen.py --target /你的写作Skill目录 conveyor promote --doc-ids HIGH_01,MID_01,ERR_01 --to-pool calibrate
-python3 <技能目录>/scripts/redpen.py --target /你的写作Skill目录 conveyor export-calibration --split val --out cal_val.json
-
-# 3. 导出自动分片盲评校准包，验证高质量真稿通过且低 AI 味、反例脏稿被判不通过，并输出卡尺健康表
-python3 <技能目录>/scripts/redpen.py --target /你的写作Skill目录 calibrate export --split val --mode open --open-persona strict_recipient --ground-truth cal_val.json --shard-size 5 --out-dir /tmp/redpen_cal
-python3 <技能目录>/scripts/redpen.py --target /你的写作Skill目录 calibrate import --packet-dir /tmp/redpen_cal --verdicts model_a@fam_a=/tmp/redpen_cal/out_a_s1.json --verdicts model_b@fam_b=/tmp/redpen_cal/out_b_s1.json
-python3 <技能目录>/scripts/redpen.py --target /你的写作Skill目录 caliper-health --markdown
-
-# 4. 尺子校稳后，在临时隔离沙箱执行规则迭代测试与回写
-python3 <技能目录>/scripts/redpen.py --target /你的写作Skill目录 sandbox create --baseline HEAD --out-dir /tmp/redpen_sandbox
-```
-
-完整操作手册见 [redpen-skill/SKILL.md](redpen-skill/SKILL.md) 与 `redpen-skill/references/`。
-
 ## 常见问答
 
 ### 为什么不内置现成的数据集？
@@ -168,6 +135,13 @@ python3 <技能目录>/scripts/redpen.py --target /你的写作Skill目录 sandb
 1. **版权与合规风险**：真正具备校准价值的标杆范文来自各大媒体、学术期刊、权威机构或业务团队的真实稿件，不同来源都有各自的版权与使用边界，开源仓库不应擅自打包分发他人的真实文章。
 2. **每个人心目中的“好文章”标准并不一样**：哪怕同处新闻、研报或公文领域，不同作者和团队对文风锋利度、信息密度、克制分寸和表达习惯的追求也截然不同。强行塞入一套固定答案，反而会把你的 Skill 校偏成别人的风格。
 3. **校准的核心目的，是让评审器与严格收稿员贴近你的标准**：用你自己筛选、清洗并分级标注的高质量范文与脏稿反例去校准评审器和严格收稿员，本质上是把你心目中的好文章标准固化为一把可复现的尺子，再由这把尺子持续驱动规则修改与版本更新。
+
+### 这个 Skill 有哪些局限性？
+
+1. **实证覆盖的写作场景有限**：作者目前只在**中文公文写作、中文论文写作以及微博写作**这几个真实业务场景里使用它完成过迭代与规则改进，在其他测试场景里没有遇到同样强烈的痛点需求。最坏的情况下，这套工具真正稳定的适用边界可能只覆盖这几个方向，外推到其他文体或语言场景时建议先做小范围验证。
+2. **标尺准确度高度依赖数据集质量与严格收稿员的关注维度**：如果用于校准的外部数据集本身清洗不彻底、分层不准或风格混杂，或者严格收稿员在特定文体里抓错了关注维度，校准出来的标尺本身就会失真，进而误导后续的规则改动。
+
+具体调度协议与规范手册供智能体自动读取，详见 [redpen-skill/SKILL.md](redpen-skill/SKILL.md) 与 `redpen-skill/references/`。
 
 ## 仓库结构
 
