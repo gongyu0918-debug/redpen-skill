@@ -9,7 +9,9 @@
 
 [简体中文](README.md) | English
 
-**RedPen** (`redpen-skill`) is a dedicated, zero-dependency Agent Skill built specifically to **build, debug, refine rules, and rapidly iterate on language and writing skills**. Backed by external real-world reference documents and counter-examples, it calibrates your reviewers first, finds blind-spot bugs, runs isolated adversarial blind audits, and validates rule updates safely inside a temporary sandbox repository — all running natively on your current AI host harness.
+Built a writing skill and then got stuck wondering how to maintain or update it? Agent skills are inherently low-feedback: users run them and walk away, leaving builders in the dark about what still feels off in real drafts, which rules to change, and how to make the skill consistently produce the kind of writing you actually want.
+
+**RedPen** (`redpen-skill`) is a dedicated, zero-dependency Agent Skill built specifically to solve that problem — **a skill for building, debugging, refining rules, and rapidly iterating on language and writing skills**. Backed by external real-world reference documents and counter-examples, it calibrates your reviewers first, finds blind-spot bugs, runs isolated adversarial blind audits, and validates rule updates safely inside a temporary sandbox repository — all running natively on your current AI host harness.
 
 ![RedPen Double-Loop Calibration Architecture](assets/double-loop-en.svg)
 
@@ -125,6 +127,14 @@ The table below comes from the first complete outer-loop health check across 192
 | Reasoning Model A · Open | 0/6 · 4.67 | 1/3 · 3.33 | 1/8 · 3.88 | 1/6 · 4.00 | 1/4 · 3.75 | Normal |
 | Open Model B · Checklist | 0/6 | 1/3 | 0/8 | 1/6 | 0/4 | Normal |
 | Open Model B · Open | 1/6 · 4.17 | 1/3 · 3.67 | 0/8 · 4.25 | 1/6 · 4.00 | 1/4 · 3.50 | **ALERT** |
+
+## FAQ
+
+### Why doesn't RedPen include built-in datasets?
+
+1. **Copyright and compliance**: Authentic benchmark articles belong to their respective newsrooms, journals, institutions, or authors. An open-source skill repository should not package and redistribute third-party copyrighted corpora.
+2. **Every builder has a different standard for great writing**: Even within the same domain (news, research, official memos, or technical writing), teams disagree on editorial voice, density, tone, and restraint. Bundling a single fixed dataset would pull your skill toward someone else's taste.
+3. **Calibration exists to align the calipers and Strict Recipient to *your* standard**: Curating, cleaning, and tiering your own high-quality exemplars and dirty counter-examples trains the evaluator and Strict Recipient to mirror what *you* consider good writing — turning your taste into a reproducible ruler that drives every future rule update.
 
 ## Repository Layout
 
