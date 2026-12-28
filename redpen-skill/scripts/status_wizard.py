@@ -258,54 +258,7 @@ def build_status_report(
                     "command": pkt["import_command"],
                 }
             )
-    elif cal_clean < 1 or cal_errata < 1:
-        stage = "NEEDS_CALIBRATION_CORPUS"
-        if cal_clean < 1:
-            blockers.append("No cleaned authoritative real documents in the `calibrate` pool yet.")
-        if cal_errata < 1:
-            blockers.append("No dirty/counter-example or official errata case (`--source-kind official_errata`) in the `calibrate` pool yet — required to verify defect recall.")
-        next_commands.append(
-            {
-                "track": "step_2_corpus_clean",
-                "title": "Ingest cleaned authoritative real documents into the 4-pool conveyor",
-                "command": f"{cli_prefix} conveyor ingest --doc-id HIGH_01 --title \"...\" --file real_high.txt --tier high --genre report --pool sealed",
-            }
-        )
-        next_commands.append(
-            {
-                "track": "step_2_corpus_counterexample",
-                "title": "Ingest dirty/logic-contradiction/AI-heavy or published errata counter-examples",
-                "command": f"{cli_prefix} conveyor ingest --doc-id ERR_01 --title \"...\" --file dirty_or_errata.txt --tier high --genre report --source-kind official_errata --pool sealed --errata-json '{{\"expected_verdict\":\"FAIL\",\"expected_rubric_ids\":[\"R1.1\"],\"error_summary\":\"...\"}}'",
-            }
-        )
-    elif (certified_checklist + certified_open) == 0:
-        stage = "NEEDS_CALIBRATION"
-        blockers.append("No host reviewer has passed `val` calibration yet (real authoritative docs must pass with low AI signal; dirty/errata counter-examples must fail).")
-        cal_val_path = state_dir / "calibration" / "ground_truth_val.json"
-        q_cal_val = shlex.quote(str(cal_val_path))
-        if not cal_val_path.is_file():
-            next_commands.append(
-                {
-                    "track": "step_3_calibrate",
-                    "title": "Export disjoint stratified `val` calibration split",
-                    "command": f"{cli_prefix} conveyor export-calibration --split val --out {q_cal_val}",
-                }
-            )
-        next_commands.append(
-            {
-                "track": "step_3_calibrate",
-                "title": "Export sharded blind checklist calibration packet",
-                "command": f"{cli_prefix} calibrate export --split val --mode checklist --ground-truth {q_cal_val} --shard-size 5 --out-dir /tmp/redpen_cal_chk",
-            }
-        )
-        next_commands.append(
-            {
-                "track": "step_3_calibrate",
-                "title": "Export sharded adversarial open (`strict_recipient`) calibration packet",
-                "command": f"{cli_prefix} calibrate export --split val --mode open --open-persona strict_recipient --ground-truth {q_cal_val} --shard-size 5 --out-dir /tmp/redpen_cal_open",
-            }
-        )
-    else:
+    elif (certified_checklist + certified_open) > 0:
         stage = "READY_FOR_SANDBOX_LOOP"
         if not gvg_passed:
             blockers.append("Gold-vs-Gold real-vs-real anti-bias check has not passed yet.")
@@ -352,6 +305,53 @@ def build_status_report(
                 "track": "outer_loop_health",
                 "title": "Print unified Caliper Health Scorecard",
                 "command": f"{cli_prefix} caliper-health --markdown",
+            }
+        )
+    elif cal_clean < 1 or cal_errata < 1:
+        stage = "NEEDS_CALIBRATION_CORPUS"
+        if cal_clean < 1:
+            blockers.append("No cleaned authoritative real documents in the `calibrate` pool yet.")
+        if cal_errata < 1:
+            blockers.append("No dirty/counter-example or official errata case (`--source-kind official_errata`) in the `calibrate` pool yet — required to verify defect recall.")
+        next_commands.append(
+            {
+                "track": "step_2_corpus_clean",
+                "title": "Ingest cleaned authoritative real documents into the 4-pool conveyor",
+                "command": f"{cli_prefix} conveyor ingest --doc-id HIGH_01 --title \"...\" --file real_high.txt --tier high --genre report --pool sealed",
+            }
+        )
+        next_commands.append(
+            {
+                "track": "step_2_corpus_counterexample",
+                "title": "Ingest frozen official errata or objective defect counter-examples (never label Skill drafts as AI)",
+                "command": f"{cli_prefix} conveyor ingest --doc-id ERR_01 --title \"...\" --file errata_or_defect.txt --tier high --genre report --source-kind official_errata --pool sealed --errata-json '{{\"expected_verdict\":\"FAIL\",\"expected_rubric_ids\":[\"R1.1\"],\"error_summary\":\"...\"}}'",
+            }
+        )
+    else:
+        stage = "NEEDS_CALIBRATION"
+        blockers.append("No host reviewer has passed `val` calibration yet (real authoritative docs must pass with low AI signal; frozen counter-examples must fail).")
+        cal_val_path = state_dir / "calibration" / "ground_truth_val.json"
+        q_cal_val = shlex.quote(str(cal_val_path))
+        if not cal_val_path.is_file():
+            next_commands.append(
+                {
+                    "track": "step_3_calibrate",
+                    "title": "Export disjoint stratified `val` calibration split",
+                    "command": f"{cli_prefix} conveyor export-calibration --split val --out {q_cal_val}",
+                }
+            )
+        next_commands.append(
+            {
+                "track": "step_3_calibrate",
+                "title": "Export sharded blind checklist calibration packet",
+                "command": f"{cli_prefix} calibrate export --split val --mode checklist --ground-truth {q_cal_val} --shard-size 5 --out-dir /tmp/redpen_cal_chk",
+            }
+        )
+        next_commands.append(
+            {
+                "track": "step_3_calibrate",
+                "title": "Export sharded adversarial open (`strict_recipient`) calibration packet",
+                "command": f"{cli_prefix} calibrate export --split val --mode open --open-persona strict_recipient --ground-truth {q_cal_val} --shard-size 5 --out-dir /tmp/redpen_cal_open",
             }
         )
 
