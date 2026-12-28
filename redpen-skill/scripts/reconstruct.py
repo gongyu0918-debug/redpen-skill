@@ -265,20 +265,44 @@ def evaluate_length_guard(
         low_thr, high_thr = 0.70, 1.25
 
     conv_alarm = False
+    conv_reason: str | None = None
     short_ratios: list[float] = []
     long_ratios: list[float] = []
+    us_ratios: list[float] = []
+    us_deltas: list[float] = []
+    xl_ratios: list[float] = []
+    xl_deltas: list[float] = []
     for gold_c, skill_c in per_case_lengths or []:
         if gold_c <= 0:
             continue
         r = skill_c / gold_c
+        delta = skill_c - gold_c
         if gold_c < 800:
             short_ratios.append(r)
         elif gold_c >= 2500:
             long_ratios.append(r)
+        if gold_c < 500:
+            us_ratios.append(r)
+            us_deltas.append(delta)
+        elif gold_c >= 5000:
+            xl_ratios.append(r)
+            xl_deltas.append(delta)
     avg_short = round(sum(short_ratios) / len(short_ratios), 4) if short_ratios else None
     avg_long = round(sum(long_ratios) / len(long_ratios), 4) if long_ratios else None
     if avg_short is not None and avg_long is not None and avg_short >= 1.30 and avg_long <= 0.80:
         conv_alarm = True
+        conv_reason = f"CONVERGENCE_TO_MIDDLE_BIAS: short_ratio={avg_short} (>=1.30) while long_ratio={avg_long} (<=0.80)"
+    if not conv_alarm and us_ratios and xl_ratios:
+        us_r = round(sum(us_ratios) / len(us_ratios), 4)
+        us_d = round(sum(us_deltas) / len(us_deltas), 1)
+        xl_r = round(sum(xl_ratios) / len(xl_ratios), 4)
+        xl_d = round(sum(xl_deltas) / len(xl_deltas), 1)
+        if us_r > 1.25 and us_d > 120 and xl_r < 0.90 and (us_r - xl_r) >= 0.40:
+            conv_alarm = True
+            conv_reason = (
+                f"CONVERGENCE_TO_MIDDLE_BIAS: extreme two-tail collapse "
+                f"(ultra_short {us_r:.2f}x / +{us_d:.0f}c vs extra_long {xl_r:.2f}x / {xl_d:.0f}c, spread {us_r - xl_r:.2f}x)"
+            )
 
     if avg_length_ratio_vs_gold is None:
         status = "UNKNOWN"
@@ -291,7 +315,7 @@ def evaluate_length_guard(
         flag = f"EXPANSION_BLOAT: avg_length_ratio_vs_gold={avg_length_ratio_vs_gold} (>{high_thr})"
     elif conv_alarm:
         status = "CONVERGENCE_TO_MIDDLE_BIAS"
-        flag = f"CONVERGENCE_TO_MIDDLE_BIAS: short_ratio={avg_short} (>=1.30) while long_ratio={avg_long} (<=0.80)"
+        flag = conv_reason
     else:
         status = "OK"
         flag = None

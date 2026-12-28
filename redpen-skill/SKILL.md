@@ -1,12 +1,16 @@
 ---
 name: redpen-skill
 description: >-
-  A skill built for building, debugging, refining rules, and rapidly iterating language and writing
-  skills using external real-world reference documents and counter-examples. Requires calibrating
-  host reviewers against cleaned authoritative real documents (must pass with low AI signal) and
-  dirty/errata counter-examples (logic conflicts or heavy AI tone must fail) before driving
-  isolated sandbox evolution with sharded blind packets, Strict Recipient adversarial audits,
-  Paired Turing & Gold-vs-Gold anti-bias checks, and Caliper Health Scorecards.
+  Double-loop calibration and adversarial evaluation skill for building, debugging, refining rules,
+  and iterating on non-deterministic language and writing skills (official documents, academic
+  papers, news, memos, social posts, reports). Activate whenever the user wants to calibrate
+  reviewers/calipers against external real-world corpora and frozen counter-examples, run isolated
+  blind cold review or Strict Recipient adversarial audits, run dirty-brief reconstruction AB/BA or
+  Paired Turing / Gold-vs-Gold anti-bias tests, inspect a Caliper Health Scorecard, manage a
+  two-strike watchlist, check human-edit diffs, verify DOCX/XLSX artifacts, or evolve writing-skill
+  rules safely in an isolated sandbox without contaminating the live repository.
+  当用户要对写作类 Skill 做冷审校准、盲审评测、严格收稿员对抗测试、真稿抽料重建 AB/BA 或配对图灵测试、
+  查卡尺健康表、管观察名单两击晋升、核验改稿复发率或在隔离沙箱中迭代优化写作规则时自动触发。
 ---
 
 # RedPen (`redpen-skill`)
@@ -32,8 +36,8 @@ $RP --target <SKILL_REPO> status --markdown
 
 Before using `redpen-skill` to iterate on a target writing skill (for example, a News Writing Assistant):
 1. Clean, screen, and tier authentic real-world articles for that domain — e.g., top-tier outlets / renowned journalists / high-traffic benchmark stories as `high`, general outlets / regular reporters / mid-traffic stories as `medium`, and rougher pieces as `low` — stripping out ad embeds, sponsored advertorials, and web chrome. To steer the skill toward a specific style, load more high-quality originals in that target style into the `high` tier dataset.
-2. Pair them with dirty drafts and counter-examples (factual/logical contradictions, heavy AI-sounding boilerplate, or real published corrections/errata).
-3. Run Outer-Loop Calibration until **high-tier real articles reliably PASS with low AI signal while counter-examples reliably FAIL with high AI signal / caught defects**, and pass Gold-vs-Gold anti-bias checks. Only then unlock Inner-Loop sandbox rule evolution.
+2. Pair them with **frozen** external counter-examples — published corrections/errata, objective factual/logical contradictions, or universally poor baseline drafts. **Never label your own Skill's drafts as "AI" and feed them into the calibration set**: doing so trains reviewers to hunt surface fingerprints instead of real writing quality, makes the ruler drift with every Skill version, and drives false positives up on high-tier real documents.
+3. Run Outer-Loop Calibration until **high-tier real articles reliably PASS with low AI signal while frozen counter-examples reliably FAIL**, and pass Gold-vs-Gold anti-bias checks. Only then unlock Inner-Loop sandbox rule evolution, targeting higher **Paired Turing fool rate** and **fact token retention** with zero Goodhart gaming alarms (never optimize for standalone pass rate alone).
 
 ---
 

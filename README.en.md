@@ -37,14 +37,14 @@ Requires Python 3.10+ only (zero third-party packages). Drop the `redpen-skill/`
 Before using RedPen to evolve your writing skill, calibrate the ruler for your target domain. Take a **News Writing Assistant** as a concrete example:
 
 1. **Collect, tier, and clean authentic real-world news articles**: Label flagship stories from top-tier newsrooms, renowned journalists, and high-traffic benchmark articles as `high` tier; standard stories from general outlets and ordinary reporters with average readership as `medium` tier; and rougher general pieces as `low` tier. Strip out embedded advertisements, sponsored advertorials, mid-sentence truncations, and web chrome. If you want your writing skill to reinforce a specific editorial style (such as investigative reporting, sharp commentary, or narrative features), weight your `high` tier dataset with exemplary pieces in that style to steer the scoring system cleanly.
-2. **Pair them with dirty drafts and counter-examples**: Include drafts with factual/logical contradictions, heavy AI-sounding boilerplate, and real published news corrections as negative controls to prove the reviewer actually catches real defects.
-3. **Verify both sides pass before unlocking skill edits**: Run blind calibration until **high-tier authentic news articles pass reliably with low AI-signal scores, while logic-broken or AI-heavy counter-examples get caught with high AI-signal scores and `FAIL` verdicts**, plus passing Real-vs-Real anti-bias checks.
+2. **Pair them with frozen counter-examples**: Include real published news corrections/errata, drafts with objective factual or logical contradictions, and universally poor baseline drafts as frozen negative controls. **Never label your own Skill's generated drafts as "AI" and feed them into the calibration set** — doing so teaches the reviewer to hunt surface fingerprints instead of writing quality, causes the ruler to drift on every skill update (breaking cross-version comparability), and drives false positives up against authentic high-tier prose.
+3. **Verify both sides pass before freezing the ruler**: Run blind calibration until **high-tier authentic news articles pass reliably with low AI-signal scores, while frozen factual/logic defects are caught reliably with `FAIL` verdicts**, plus passing Real-vs-Real anti-bias checks.
 
 ### Step 3 · Iterate Directly Inside Your Writing Skill Repository
 
 Once your calipers are certified, open your writing skill repository (for example, your News Writing Assistant repo) and instruct your agent in plain language:
 
-> Use `redpen-skill` to run iterative blind evaluation on the current version and feed the results back into rule improvements inside a sandbox until the pass rate and Turing targets are met.
+> Use `redpen-skill` to run iterative blind evaluation on the current version and feed the results back into sandbox rule improvements until the Paired Turing fool rate and fact retention improve with zero anti-gaming alarms.
 
 Your host agent will spin up an isolated sandbox (`arm_a_baseline/` vs. `arm_b_candidate/`), draft per-case reconstructions in fresh sessions, run sharded checklist + Strict Recipient blind audits and Paired Turing comparisons, feed redacted diagnostics to a clean writer session, and promote edits only after all gates clear. At any point in a long workflow, simply ask your agent where calibration or iteration currently stands and it will inspect progress, pending shards, and next actions automatically.
 

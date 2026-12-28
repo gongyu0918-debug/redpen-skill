@@ -16,7 +16,11 @@ sealed (release holdout) -> eval (skill evaluation) -> calibrate (caliper tuning
   - `high` (weight `1.0`): flagship authoritative documents — strict zero-P0 false-positive floor.
   - `medium` (weight `0.6`): standard professional documents.
   - `low` (weight `0.25`): baseline or grassroots documents — used to verify tier monotonicity rather than as a zero-defect floor.
-- Add real published errata, corrigenda, or retraction notices (`source_kind: official_errata`) to test real-world defect recall instead of relying solely on synthetic error injection.
+- Add frozen real published errata, corrigenda, retraction notices, or objective factual/logical defect cases (`source_kind: official_errata`) to test real-world defect recall instead of relying solely on synthetic error injection.
+- **Hard Red Line — Never label your own Skill's drafts as "AI" inside the calibration set**:
+  1. Reviewers will learn to spot surface fingerprints (length, cadence, pet phrases) instead of genuine writing flaws, pushing your skill toward fingerprint disguise rather than better prose.
+  2. Every time your skill updates, its fingerprints shift — forcing the ruler to drift and destroying cross-version score comparability.
+  3. Forcing 100% recall on Skill drafts tightens the judge until it falsely rejects authentic high-tier real documents. Keep the calibration ruler **frozen** on external real controls and objective defects; evaluate Skill drafts strictly inside the Inner Loop via same-material Paired Turing & AB/BA comparisons.
 
 ## 2. Strict Dev/Val Calibration Split
 
