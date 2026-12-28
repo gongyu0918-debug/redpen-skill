@@ -105,22 +105,10 @@ def _pending_packets(state_dir: Path, cli_prefix: str) -> list[dict[str, Any]]:
 
 
 def _gvg_passed_judges(state_dir: Path) -> list[str]:
-    """Return judges whose LATEST Gold-vs-Gold run passed (chronologically matching caliper_health.py)."""
-    runs_dir = state_dir / "runs"
-    if not runs_dir.is_dir():
-        return []
-    latest_by_judge: dict[str, bool] = {}
-    gvg_files = sorted(
-        runs_dir.glob("*/gold_vs_gold_summary.json"),
-        key=lambda p: (run_timestamp_key(p.parent), p.stat().st_mtime),
-    )
-    for p in gvg_files:
-        try:
-            obj = json.loads(p.read_text(encoding="utf-8"))
-            for jid, info in (obj.get("per_judge") or {}).items():
-                latest_by_judge[str(jid)] = bool(info.get("passed_gold_vs_gold"))
-        except Exception:
-            continue
+    """Return judges whose LATEST Gold-vs-Gold run passed via single authoritative _latest_gvg_results."""
+    from reconstruct import _latest_gvg_results
+
+    latest_by_judge = _latest_gvg_results(state_dir)
     return sorted(jid for jid, ok in latest_by_judge.items() if ok)
 
 

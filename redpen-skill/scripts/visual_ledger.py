@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from typing import Any
 from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape as xml_escape
@@ -201,7 +202,7 @@ def summarize_visual_verdicts(rows: list[dict[str, Any]], rubric_map: dict[str, 
     return {
         "dimension": "visual",
         "run_ids": sorted(run_ids),
-        "run_case_pairs": sorted(f"{rid}::{cid}" for rid, cid in by_key),
+        "run_case_pairs": sorted([rid, cid] for rid, cid in by_key),
         "total_verdicts": len(rows),
         "unique_cases": n,
         "case_ids": sorted({cid for _, cid in by_key}),
@@ -338,11 +339,23 @@ def merge_text_and_visual_summaries(text_summary: dict[str, Any], visual_summary
         release_blockers.append(
             f"VISUAL_RUN_ID_MISMATCH:text={sorted(raw_text_rids)[:3]} vs visual={sorted(raw_vis_rids)[:3]}"
         )
-    text_pairs = {str(x) for x in (text_summary.get("run_case_pairs") or []) if x}
-    vis_pairs = {str(x) for x in (visual_summary.get("run_case_pairs") or []) if x}
+    def _norm_pairs(raw_pairs: Any) -> set[tuple[str, str]]:
+        out_p: set[tuple[str, str]] = set()
+        for item in raw_pairs or []:
+            if isinstance(item, (list, tuple)) and len(item) == 2:
+                out_p.add((str(item[0]), str(item[1])))
+            elif isinstance(item, str) and "::" in item:
+                a, b = item.split("::", 1)
+                out_p.add((a, b))
+        return out_p
+
+    text_pairs = _norm_pairs(text_summary.get("run_case_pairs"))
+    vis_pairs = _norm_pairs(visual_summary.get("run_case_pairs"))
     if text_pairs and vis_pairs and text_pairs != vis_pairs:
+        miss_p = sorted(f"({a},{b})" for a, b in (text_pairs - vis_pairs))
+        extra_p = sorted(f"({a},{b})" for a, b in (vis_pairs - text_pairs))
         release_blockers.append(
-            f"VISUAL_RUN_CASE_MISMATCH:missing={sorted(text_pairs - vis_pairs)[:5]} extra={sorted(vis_pairs - text_pairs)[:5]}"
+            f"VISUAL_RUN_CASE_MISMATCH:missing={miss_p[:5]} extra={extra_p[:5]}"
         )
     if combined_p0 > 0:
         release_blockers.append(f"P0_DEFECTS_PRESENT:{combined_p0}")
@@ -671,6 +684,7 @@ def _render_docx_fallback(
                 f"orphan_tail_hint: page {last_p['page']} has only {last_p['non_empty_lines']} non-empty line(s)"
             )
     return {
+        "ok": bool(pngs) and sproc_rc == 0,
         "fallback_renderer": True,
         "fontconfig_applied": fc_used is not None,
         "returncode": sproc_rc,
@@ -783,16 +797,39 @@ def inspect_docx_artifact(
             manifest_p.unlink(missing_ok=True)
             for stale_png in pages_dir.glob("*.png"):
                 stale_png.unlink(missing_ok=True)
+            render_start_ns = time.time_ns()
             rcmd = [
                 part.replace("{input}", str(docx_path)).replace("{out_dir}", str(pages_dir))
                 for part in shlex.split(render_cmd)
             ]
             proc = subprocess.run(rcmd, cwd=str(target_repo), capture_output=True, text=True, encoding="utf-8", timeout=120)
+
+            _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+            pages_dir_res = pages_dir.resolve()
+
+            def _is_valid_rendered_png(path_obj: Path) -> bool:
+                try:
+                    if not path_obj.is_file():
+                        return False
+                    st = path_obj.stat()
+                    if st.st_size < 64:
+                        return False
+                    with path_obj.open("rb") as fh:
+                        if fh.read(8) != _PNG_MAGIC:
+                            return False
+                    try:
+                        path_obj.resolve().relative_to(pages_dir_res)
+                        return True
+                    except ValueError:
+                        return st.st_mtime_ns >= (render_start_ns - 50_000_000)
+                except OSError:
+                    return False
+
             def _finalize_render_dict(parsed_rr: Any) -> dict[str, Any]:
                 if not isinstance(parsed_rr, dict):
                     parsed_rr = {"ok": False, "output": parsed_rr}
                 parsed_rr["returncode"] = proc.returncode
-                disk_pngs = sorted(str(p) for p in pages_dir.glob("*.png") if p.is_file() and p.stat().st_size > 0)
+                disk_pngs = sorted(str(p) for p in pages_dir.glob("*.png") if _is_valid_rendered_png(p))
                 if "measured_pages" not in parsed_rr:
                     parsed_rr["measured_pages"] = len(disk_pngs)
                 if parsed_rr.get("png_paths") is None:
@@ -803,12 +840,15 @@ def inspect_docx_artifact(
                 pp_list_ok = (
                     isinstance(pp_raw, list)
                     and len(pp_raw) > 0
-                    and all(isinstance(x, str) and Path(x).is_file() and Path(x).stat().st_size > 0 for x in pp_raw)
+                    and mp_valid
+                    and len(pp_raw) == mp_raw
+                    and len({str(Path(x).resolve()) for x in pp_raw if isinstance(x, str)}) == mp_raw
+                    and all(isinstance(x, str) and _is_valid_rendered_png(Path(x)) for x in pp_raw)
                 )
                 if not mp_valid or not pp_list_ok or parsed_rr.get("passed") is False:
                     parsed_rr["ok"] = False
                     if not pp_list_ok and not parsed_rr.get("error"):
-                        parsed_rr["error"] = "missing_rendered_pngs"
+                        parsed_rr["error"] = "invalid_or_missing_rendered_pngs"
                 return parsed_rr
 
             if proc.returncode != 0:
@@ -824,7 +864,7 @@ def inspect_docx_artifact(
             else:
                 raw = proc.stdout.strip()
                 if not raw:
-                    pngs = sorted(str(p) for p in pages_dir.glob("*.png") if p.is_file() and p.stat().st_size > 0)
+                    pngs = sorted(str(p) for p in pages_dir.glob("*.png") if _is_valid_rendered_png(p))
                     render_result = {
                         "ok": bool(pngs),
                         "returncode": proc.returncode,
@@ -835,7 +875,7 @@ def inspect_docx_artifact(
                     try:
                         render_result = _finalize_render_dict(json.loads(raw))
                     except json.JSONDecodeError:
-                        pngs = sorted(str(p) for p in pages_dir.glob("*.png") if p.is_file() and p.stat().st_size > 0)
+                        pngs = sorted(str(p) for p in pages_dir.glob("*.png") if _is_valid_rendered_png(p))
                         render_result = {
                             "ok": bool(pngs),
                             "returncode": proc.returncode,

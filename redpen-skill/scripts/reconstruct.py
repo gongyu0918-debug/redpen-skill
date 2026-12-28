@@ -232,8 +232,8 @@ def _fact_token_recall(draft: str, must_preserve_facts: list[str]) -> float | No
     """Measure retention of critical numbers, signed quantities, scale units, dates, docnos & org entities (CJK + EN safe)."""
     if not must_preserve_facts:
         return None
-    # Normalize Unicode minus (− U+2212), en-dash (– U+2013), fullwidth minus (－ U+FF0D), and Chinese '负' (+ optional whitespace) before digits to ASCII '-'
-    draft_raw = re.sub(r"(?:[\u2212\u2013\uff0d]|负)\s*(?=\d)", "-", draft or "")
+    # Normalize ASCII/Unicode minus (− U+2212, – U+2013, － U+FF0D) and Chinese '负' (+ optional same-line whitespace) before digits to ASCII '-'
+    draft_raw = re.sub(r"(?<![0-9A-Za-z])(?:[-\u2212\u2013\uff0d]|负)[ \t\u00a0\u3000]*(?=\d)", "-", draft or "")
     draft_low = draft_raw.lower()
     # Comma-normalize numbers even when directly followed by CJK units (e.g. '1,200万元' -> '1200万元')
     draft_nocomma = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", draft_low)
@@ -249,7 +249,7 @@ def _fact_token_recall(draft: str, must_preserve_facts: list[str]) -> float | No
     checks: list[tuple[str, str]] = []
     seen: set[str] = set()
     for raw_f in must_preserve_facts:
-        s = re.sub(r"(?:[\u2212\u2013\uff0d]|负)\s*(?=\d)", "-", str(raw_f or "").strip())
+        s = re.sub(r"(?<![0-9A-Za-z])(?:[-\u2212\u2013\uff0d]|负)[ \t\u00a0\u3000]*(?=\d)", "-", str(raw_f or "").strip())
         if not s:
             continue
         s_nocomma = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", s)
@@ -364,18 +364,19 @@ def _fact_token_recall(draft: str, must_preserve_facts: list[str]) -> float | No
             if re.search(rf"(?<![0-9.])(?<!(?<!\d)-){re.escape(tok.lower())}", draft_nocomma):
                 hits += 1
         elif kind == "num_with_unit":
-            if re.search(rf"(?<![0-9.])(?<!(?<!\d)-){re.escape(tok.lower())}", draft_nocomma):
+            m_nu = re.match(r"^(-?\d+(?:\.\d+)?)(.+)$", tok.lower())
+            # Guard compound different units like '15人' vs '15人次'!
+            comp_guard = r"(?!次)" if (m_nu and m_nu.group(2) == "人") else ""
+            if re.search(rf"(?<![0-9.])(?<!(?<!\d)-){re.escape(tok.lower())}{comp_guard}", draft_nocomma):
                 hits += 1
-            else:
-                # Allow table-style bare numbers (e.g. header '元/升' + cell '7.24') ONLY when unit appears in doc AND number has NO conflicting CJK unit/scale suffix!
-                m_nu = re.match(r"^(-?\d+(?:\.\d+)?)(.+)$", tok.lower())
-                if m_nu:
-                    num_part, unit_part = m_nu.group(1), m_nu.group(2)
-                    if unit_part in draft_nocomma and re.search(
-                        rf"(?<![0-9.])(?<!(?<!\d)-){re.escape(num_part)}(?![0-9%]|\.\d|[万千百十亿元天日月年人名家个项次倍户亩吨])",
-                        draft_nocomma,
-                    ):
-                        hits += 1
+            elif m_nu:
+                num_part, unit_part = m_nu.group(1), m_nu.group(2)
+                # Allow table-style bare numbers (e.g. header '元/升' + cell '7.24') ONLY when unit appears in doc AND number has NO conflicting same-line unit/currency/CJK suffix!
+                if unit_part in draft_nocomma and re.search(
+                    rf"(?<![0-9.])(?<!(?<!\d)-){re.escape(num_part)}(?![0-9%]|\.\d|[ \t\u00a0\u3000]*[\u4e00-\u9fff$€£¥])",
+                    draft_nocomma,
+                ):
+                    hits += 1
         elif kind == "exact_zh_date":
             if re.search(rf"(?<!\d){re.escape(tok.lower())}", draft_nocomma):
                 hits += 1
@@ -1173,12 +1174,16 @@ def import_drafts_bundle(
 
     write_json(out_path, drafts_out)
     if sb_res_path is not None:
-        tel_out["_sandbox_binding"] = {
+        drafts_sha_now = sha256_text(out_path.read_text(encoding="utf-8"))
+        tel_no_binding = {k: v for k, v in tel_out.items() if k != "_sandbox_binding"}
+        tel_sha_now = sha256_text(json.dumps(tel_no_binding, ensure_ascii=False, sort_keys=True))
+        binding_rec = {
             "sandbox_dir": str(sb_res_path),
             "target_repo": sb_target_str,
             "arm_b_tree_sha256": sb_cur_hash,
             "drafts_file": out_res_str,
-            "drafts_sha256": sha256_text(out_path.read_text(encoding="utf-8")),
+            "drafts_sha256": drafts_sha_now,
+            "telemetry_sha256": tel_sha_now,
             "case_arm_b_tree_hashes": {
                 cid: case_tree_hashes[cid] for cid, e in sorted(drafts_out.items()) if "arm_b" in e
             },
@@ -1187,6 +1192,14 @@ def import_drafts_bundle(
             },
             "bound_at": utc_now_iso(),
         }
+        tel_out["_sandbox_binding"] = binding_rec
+        # Persist authoritative draft-time binding & telemetry digest inside protected sandbox_meta.json so replacing sibling telemetry.json can NEVER forge provenance!
+        sb_meta_path = sb_res_path / "sandbox_meta.json"
+        sb_meta_live = json.loads(sb_meta_path.read_text(encoding="utf-8"))
+        db_map = dict(sb_meta_live.get("draft_bindings") or {})
+        db_map[drafts_sha_now] = {**binding_rec, "telemetry_snapshot": tel_no_binding}
+        sb_meta_live["draft_bindings"] = db_map
+        write_json(sb_meta_path, sb_meta_live)
     else:
         # Clear any stale _sandbox_binding for this drafts_file when writing/merging without --sandbox!
         sb_cur = tel_out.get("_sandbox_binding")
@@ -1303,60 +1316,99 @@ def resolve_sandbox_binding(
     sandbox_dir: Path | None = None,
     expected_target: Path | None = None,
 ) -> tuple[str, str]:
-    """Resolve and verify (bound_arm_b_tree_sha256, bound_sandbox_dir) requiring draft-time provenance for any sandbox binding."""
+    """Resolve and verify (bound_arm_b_tree_sha256, bound_sandbox_dir) against authoritative sandbox_meta.json draft_bindings."""
     drafts_res = drafts_path.expanduser().resolve()
     tel_binding: dict[str, Any] | None = None
+    tel_full: dict[str, Any] = {}
     tel_p = drafts_path.parent / "telemetry.json"
     if tel_p.is_file():
         try:
-            sb = json.loads(tel_p.read_text(encoding="utf-8")).get("_sandbox_binding")
-            if isinstance(sb, dict) and sb.get("arm_b_tree_sha256"):
-                df_rec = str(sb.get("drafts_file") or "")
-                if not df_rec or Path(df_rec).expanduser().resolve() == drafts_res:
-                    tel_binding = sb
+            loaded_tel = json.loads(tel_p.read_text(encoding="utf-8"))
+            if isinstance(loaded_tel, dict):
+                tel_full = loaded_tel
+                sb = loaded_tel.get("_sandbox_binding")
+                if isinstance(sb, dict) and sb:
+                    df_rec = str(sb.get("drafts_file") or "")
+                    if not df_rec or Path(df_rec).expanduser().resolve() == drafts_res:
+                        tel_binding = sb
         except Exception:
             tel_binding = None
 
+    raw_drafts_txt = drafts_path.read_text(encoding="utf-8")
+    cur_drafts_sha = sha256_text(raw_drafts_txt)
+    tel_no_binding = {k: v for k, v in tel_full.items() if k != "_sandbox_binding"}
+    cur_tel_sha = sha256_text(json.dumps(tel_no_binding, ensure_ascii=False, sort_keys=True))
+
+    _REQ_BINDING_KEYS = (
+        "sandbox_dir",
+        "target_repo",
+        "arm_b_tree_sha256",
+        "drafts_file",
+        "drafts_sha256",
+        "telemetry_sha256",
+        "case_arm_b_tree_hashes",
+        "case_arm_b_content_sha256",
+    )
+
     if tel_binding is not None:
-        raw_drafts_txt = drafts_path.read_text(encoding="utf-8")
-        exp_drafts_sha = str(tel_binding.get("drafts_sha256") or "")
-        if exp_drafts_sha and sha256_text(raw_drafts_txt) != exp_drafts_sha:
+        missing_bk = [k for k in _REQ_BINDING_KEYS if not tel_binding.get(k)]
+        if missing_bk:
+            raise ValueError(
+                f"Incomplete or forged _sandbox_binding in telemetry.json (missing {missing_bk}). "
+                "Re-run draft-import --sandbox against arm_b_candidate."
+            )
+        if str(tel_binding["drafts_sha256"]) != cur_drafts_sha:
             raise ValueError(
                 "drafts.json was modified AFTER draft-import --sandbox. Re-import drafts before exporting evaluation packets."
+            )
+        if str(tel_binding["telemetry_sha256"]) != cur_tel_sha:
+            raise ValueError(
+                "telemetry.json was modified AFTER draft-import --sandbox. Re-import drafts before exporting evaluation packets."
             )
         bound_tree = str(tel_binding["arm_b_tree_sha256"])
         c_tree = tel_binding.get("case_arm_b_tree_hashes")
         c_cont = tel_binding.get("case_arm_b_content_sha256")
-        if isinstance(c_tree, dict) or isinstance(c_cont, dict):
-            drafts_obj = json.loads(raw_drafts_txt)
-            if isinstance(drafts_obj, dict):
-                for cid, ent in sorted(drafts_obj.items()):
-                    if isinstance(ent, dict) and "arm_b" in ent:
-                        if isinstance(c_tree, dict) and c_tree.get(cid) != bound_tree:
-                            raise ValueError(
-                                f"Draft '{cid}' lacks matching arm_b candidate tree provenance in telemetry binding."
-                            )
-                        if isinstance(c_cont, dict) and c_cont.get(cid) != sha256_text(str(ent["arm_b"])):
-                            raise ValueError(
-                                f"Draft '{cid}' arm_b content does not match draft-time sandbox provenance."
-                            )
-        if expected_target is not None and tel_binding.get("target_repo"):
-            if Path(tel_binding["target_repo"]).expanduser().resolve() != expected_target.expanduser().resolve():
+        if not isinstance(c_tree, dict) or not isinstance(c_cont, dict):
+            raise ValueError("Malformed per-case provenance inside _sandbox_binding.")
+        drafts_obj = json.loads(raw_drafts_txt)
+        if isinstance(drafts_obj, dict):
+            for cid, ent in sorted(drafts_obj.items()):
+                if isinstance(ent, dict) and "arm_b" in ent:
+                    if c_tree.get(cid) != bound_tree:
+                        raise ValueError(
+                            f"Draft '{cid}' lacks matching arm_b candidate tree provenance in telemetry binding."
+                        )
+                    if c_cont.get(cid) != sha256_text(str(ent["arm_b"])):
+                        raise ValueError(
+                            f"Draft '{cid}' arm_b content does not match draft-time sandbox provenance."
+                        )
+        if expected_target is not None:
+            if Path(str(tel_binding["target_repo"])).expanduser().resolve() != expected_target.expanduser().resolve():
                 raise ValueError(
                     f"Drafts sandbox binding target mismatch: drafts belong to '{tel_binding['target_repo']}', "
                     f"not '{expected_target.expanduser().resolve()}'."
                 )
 
+    eff_sb_res: Path | None = None
     if sandbox_dir is not None:
-        from sandbox import _find_external_symlinks, compute_tree_hash
-
         if tel_binding is None:
             raise ValueError(
                 "Refusing to bind --sandbox at export: drafts have no draft-time sandbox provenance in sibling telemetry.json. "
                 "Run draft-import --sandbox against arm_b_candidate before exporting."
             )
-        sb_res = sandbox_dir.expanduser().resolve()
-        sb_meta = json.loads((sb_res / "sandbox_meta.json").read_text(encoding="utf-8"))
+        eff_sb_res = sandbox_dir.expanduser().resolve()
+        tb_dir = str(Path(str(tel_binding["sandbox_dir"])).expanduser().resolve())
+        if tb_dir != str(eff_sb_res):
+            raise ValueError(
+                f"Sandbox mismatch between draft-import ('{tb_dir}') and export ('{eff_sb_res}')."
+            )
+    elif tel_binding is not None:
+        eff_sb_res = Path(str(tel_binding["sandbox_dir"])).expanduser().resolve()
+
+    if eff_sb_res is not None:
+        from sandbox import _find_external_symlinks, compute_tree_hash
+
+        sb_meta = json.loads((eff_sb_res / "sandbox_meta.json").read_text(encoding="utf-8"))
         sb_target = Path(sb_meta["target_repo"]).expanduser().resolve()
         if expected_target is not None and expected_target.expanduser().resolve() != sb_target:
             raise ValueError(
@@ -1365,68 +1417,84 @@ def resolve_sandbox_binding(
             )
         ext_links = _find_external_symlinks(Path(sb_meta["arm_b_dir"]))
         if ext_links:
-            raise ValueError(f"Refusing to bind sandbox with unsafe symlinks in arm_b_candidate: {ext_links}")
+            raise ValueError(f"Refusing export: bound sandbox has unsafe symlinks in arm_b_candidate: {ext_links}")
         cur_hash = compute_tree_hash(Path(sb_meta["arm_b_dir"]))
-        tb_dir = str(Path(tel_binding.get("sandbox_dir") or "").expanduser().resolve()) if tel_binding.get("sandbox_dir") else ""
-        if tb_dir and tb_dir != str(sb_res):
-            raise ValueError(
-                f"Sandbox mismatch between draft-import ('{tb_dir}') and export ('{sb_res}')."
-            )
         if str(tel_binding["arm_b_tree_sha256"]) != cur_hash:
             raise ValueError(
                 f"Sandbox arm_b_candidate drifted between draft-import ({str(tel_binding['arm_b_tree_sha256'])[:12]}) "
                 f"and export ({cur_hash[:12]}). Re-draft candidate before exporting."
             )
-        return cur_hash, str(sb_res)
-
-    if tel_binding is not None:
-        tb_sb_str = str(tel_binding.get("sandbox_dir") or "")
-        if tb_sb_str:
-            from sandbox import _find_external_symlinks, compute_tree_hash
-
-            sb_res = Path(tb_sb_str).expanduser().resolve()
-            sb_meta = json.loads((sb_res / "sandbox_meta.json").read_text(encoding="utf-8"))
-            ext_links = _find_external_symlinks(Path(sb_meta["arm_b_dir"]))
-            if ext_links:
-                raise ValueError(f"Refusing export: bound sandbox has unsafe symlinks in arm_b_candidate: {ext_links}")
-            cur_hash = compute_tree_hash(Path(sb_meta["arm_b_dir"]))
-            if str(tel_binding["arm_b_tree_sha256"]) != cur_hash:
-                raise ValueError(
-                    f"Bound sandbox arm_b_candidate drifted between draft-import ({str(tel_binding['arm_b_tree_sha256'])[:12]}) "
-                    f"and export ({cur_hash[:12]}). Re-draft candidate before exporting."
-                )
-        return str(tel_binding["arm_b_tree_sha256"]), tb_sb_str
+        # Cross-check against authoritative protected sandbox_meta.json["draft_bindings"]!
+        auth_bindings = sb_meta.get("draft_bindings")
+        if not isinstance(auth_bindings, dict) or cur_drafts_sha not in auth_bindings:
+            raise ValueError(
+                "Refusing sandbox-bound export: drafts.json digest is not registered in authoritative sandbox_meta.json draft_bindings. "
+                "Run draft-import --sandbox against arm_b_candidate first."
+            )
+        auth_rec = auth_bindings[cur_drafts_sha]
+        if (
+            str(auth_rec.get("arm_b_tree_sha256") or "") != cur_hash
+            or str(auth_rec.get("telemetry_sha256") or "") != cur_tel_sha
+            or str(Path(str(auth_rec.get("drafts_file") or "")).expanduser().resolve()) != str(drafts_res)
+        ):
+            raise ValueError(
+                "Refusing sandbox-bound export: sibling telemetry.json or drafts.json does not match authoritative draft-time binding in sandbox_meta.json."
+            )
+        return cur_hash, str(eff_sb_res)
     return "", ""
 
 
 def _latest_gvg_results(state_dir: Path) -> dict[str, bool]:
-    """Return latest Gold-vs-Gold anti-bias pass/fail result per judge ordered by packet_created_at_ns, requiring strict bool True and >=2 full pairs."""
-    runs_dir = state_dir / "runs"
-    if not runs_dir.is_dir():
-        return {}
+    """Return latest Gold-vs-Gold anti-bias pass/fail per judge combining authoritative append-only gvg_history.json and legacy runs/."""
     from common import run_timestamp_key
 
-    entries: list[tuple[tuple[int, str, float], dict[str, Any]]] = []
-    for p in runs_dir.glob("*/gold_vs_gold_summary.json"):
+    def _eval_gvg_entry(info: dict[str, Any]) -> bool:
+        if not isinstance(info, dict):
+            return False
+        passed_flag = info.get("passed_gold_vs_gold") is True
+        eval_p = info.get("evaluated_pairs")
+        exp_p = info.get("expected_pairs")
+        eval_ok = isinstance(eval_p, int) and not isinstance(eval_p, bool) and eval_p >= 2
+        exp_ok = True if exp_p is None else (isinstance(exp_p, int) and not isinstance(exp_p, bool) and exp_p >= 2 and eval_p == exp_p)
+        return bool(passed_flag and eval_ok and exp_ok)
+
+    per_judge_events: dict[str, list[tuple[tuple[int, str, int, float], bool]]] = defaultdict(list)
+
+    runs_dir = state_dir / "runs"
+    if runs_dir.is_dir():
+        for p in runs_dir.glob("*/gold_vs_gold_summary.json"):
+            try:
+                obj = json.loads(p.read_text(encoding="utf-8"))
+                pns = int(obj.get("packet_created_at_ns") or 0)
+                ts_k = str(obj.get("recorded_at") or run_timestamp_key(p.parent))
+                mt = p.stat().st_mtime
+                for jid, info in (obj.get("per_judge") or {}).items():
+                    per_judge_events[str(jid)].append(((pns, ts_k, 0, mt), _eval_gvg_entry(info)))
+            except Exception:
+                continue
+
+    # Authoritative append-only gvg_history.json overrides any overwritten run_id summary!
+    gvg_hist_p = state_dir / "anchors" / "gvg_history.json"
+    if gvg_hist_p.is_file():
         try:
-            obj = json.loads(p.read_text(encoding="utf-8"))
-            order_k = (int(obj.get("packet_created_at_ns") or 0), run_timestamp_key(p.parent), p.stat().st_mtime)
-            entries.append((order_k, obj))
+            gh = json.loads(gvg_hist_p.read_text(encoding="utf-8"))
+            if isinstance(gh, dict):
+                for jid, ev_list in gh.items():
+                    if not isinstance(ev_list, list):
+                        continue
+                    for idx_h, ev in enumerate(ev_list):
+                        if not isinstance(ev, dict):
+                            continue
+                        pns = int(ev.get("packet_created_at_ns") or 0)
+                        ts_k = str(ev.get("recorded_at") or "")
+                        per_judge_events[str(jid)].append(((pns, ts_k, 1, float(idx_h)), _eval_gvg_entry(ev)))
         except Exception:
-            continue
-    entries.sort(key=lambda x: x[0])
+            pass
 
     latest: dict[str, bool] = {}
-    for _, obj in entries:
-        for jid, info in (obj.get("per_judge") or {}).items():
-            if not isinstance(info, dict):
-                continue
-            passed_flag = info.get("passed_gold_vs_gold") is True
-            eval_p = info.get("evaluated_pairs")
-            exp_p = info.get("expected_pairs")
-            eval_ok = isinstance(eval_p, int) and not isinstance(eval_p, bool) and eval_p >= 2
-            exp_ok = True if exp_p is None else (isinstance(exp_p, int) and not isinstance(exp_p, bool) and exp_p >= 2 and eval_p == exp_p)
-            latest[str(jid)] = bool(passed_flag and eval_ok and exp_ok)
+    for jid, evs in per_judge_events.items():
+        evs.sort(key=lambda x: x[0])
+        latest[jid] = evs[-1][1]
     return latest
 
 
@@ -1462,6 +1530,11 @@ def export_turing_blind_packet(
         else ("", "")
     )
     if sandbox_dir is not None or bound_sb_dir:
+        if max_doc_chars > 0:
+            raise ValueError(
+                f"Refusing sandbox-bound turing-export with --max-doc-chars {max_doc_chars} > 0 "
+                "(truncated blind documents cannot certify a sandbox)."
+            )
         extra_draft_cids = sorted(cid for cid in drafts_obj if cid not in ds_cids)
         if extra_draft_cids:
             raise ValueError(
@@ -1492,9 +1565,12 @@ def export_turing_blind_packet(
     pass1_raw: list[tuple[dict[str, Any], dict[str, Any]]] = []
     pass2_raw: list[tuple[dict[str, Any], dict[str, Any]]] = []
 
+    any_truncated = False
     for p in pairs:
-        gold_s, _ = _maybe_slice(p["gold_text"], max_doc_chars)
-        skill_s, _ = _maybe_slice(p["skill_text"], max_doc_chars)
+        gold_s, g_tr = _maybe_slice(p["gold_text"], max_doc_chars)
+        skill_s, s_tr = _maybe_slice(p["skill_text"], max_doc_chars)
+        if g_tr or s_tr:
+            any_truncated = True
         # Measure fact retention on FULL RAW skill draft (never on presentation-stripped Turing text!)
         frec = _fact_token_recall(p["raw_skill_text"], p["must_preserve_facts"]) if p["must_preserve_facts"] else None
         p1_gold_slot = rng.choice(["A", "B"])
@@ -1587,40 +1663,6 @@ def export_turing_blind_packet(
         shard_files=shard_files,
         extra={"arm": arm, "bound_sandbox_dir": bound_sb_dir or None},
     )
-    out_res = out_dir.expanduser().resolve()
-    shard_sha256 = {
-        p.resolve().relative_to(out_res).as_posix(): sha256_text(p.read_text(encoding="utf-8"))
-        for p in sorted(list(blind_dir.rglob("*.json")) + [out_dir / "packet_ref.json"])
-        if p.is_file()
-    }
-    frozen_tel: dict[str, Any] = {}
-    tel_p = drafts_path.parent / "telemetry.json"
-    if tel_p.is_file():
-        try:
-            raw_tel = json.loads(tel_p.read_text(encoding="utf-8"))
-            if isinstance(raw_tel, dict):
-                frozen_tel = raw_tel
-        except Exception:
-            frozen_tel = {}
-    write_json(
-        priv_dir / "answer_key.json",
-        {
-            "packet_id": packet_id,
-            "created_at_ns": created_at_ns,
-            "export_out_dir": str(out_res),
-            "bound_arm_b_tree_sha256": bound_hash or None,
-            "bound_sandbox_dir": bound_sb_dir or None,
-            "bound_drafts_sha256": bound_drafts_sha,
-            "shard_sha256": shard_sha256,
-            "telemetry_snapshot": frozen_tel,
-            "domain": dom,
-            "dataset": str(dataset_path),
-            "drafts_json": str(drafts_path),
-            "arm": arm,
-            "pair_count": len(pairs),
-            "key": answer_key,
-        },
-    )
     extra_rule = (
         "\n- **Anti-plagiarism protection**: Legitimate paraphrasing for originality and thorough argument unfolding are expected in academic papers — never penalize rewording alone; focus on AI discourse fingerprints and unsupported claims."
         if is_ac
@@ -1649,6 +1691,42 @@ def export_turing_blind_packet(
 ```
 """
     (blind_dir / "turing_judge_prompt.md").write_text(prompt_md, encoding="utf-8")
+    out_res = out_dir.expanduser().resolve()
+    shard_sha256 = {
+        p.resolve().relative_to(out_res).as_posix(): sha256_text(p.read_text(encoding="utf-8"))
+        for p in sorted(list(blind_dir.rglob("*")) + [out_dir / "packet_ref.json"])
+        if p.is_file() and p.suffix in (".json", ".md", ".txt")
+    }
+    frozen_tel: dict[str, Any] = {}
+    tel_p = drafts_path.parent / "telemetry.json"
+    if tel_p.is_file():
+        try:
+            raw_tel = json.loads(tel_p.read_text(encoding="utf-8"))
+            if isinstance(raw_tel, dict):
+                frozen_tel = raw_tel
+        except Exception:
+            frozen_tel = {}
+    write_json(
+        priv_dir / "answer_key.json",
+        {
+            "packet_id": packet_id,
+            "created_at_ns": created_at_ns,
+            "export_out_dir": str(out_res),
+            "bound_arm_b_tree_sha256": bound_hash or None,
+            "bound_sandbox_dir": bound_sb_dir or None,
+            "bound_drafts_sha256": bound_drafts_sha,
+            "truncated": any_truncated,
+            "shard_sha256": shard_sha256,
+            "telemetry_snapshot": frozen_tel,
+            "domain": dom,
+            "dataset": str(dataset_path),
+            "drafts_json": str(drafts_path),
+            "arm": arm,
+            "pair_count": len(pairs),
+            "expected_case_ids": sorted(p["case_id"] for p in pairs),
+            "key": answer_key,
+        },
+    )
     return {
         "packet_id": packet_id,
         "exported_pairs": len(pairs),
@@ -1978,6 +2056,7 @@ def import_turing_verdicts(
         req_gvg = bool((governance or {}).get("require_gvg_for_sandbox", True))
         turing_ok = (
             tur_complete
+            and not bool(key_obj.get("truncated"))
             and prim_stats["turing_fool_rate"] >= min_fool
             and prim_stats["swap_consistency"] >= 0.70
             and (avg_fr is None or avg_fr >= 0.85)
@@ -1986,6 +2065,9 @@ def import_turing_verdicts(
             and not untriggered_turing_cases
             and not bool(shadow_stats and shadow_stats.get("overfit_warning"))
         )
+        # ALWAYS record the FULL exported packet population (not just partially evaluated subset!)
+        exported_cids = sorted(key_obj.get("expected_case_ids") or sorted(seen_cids))
+        exported_hashes = sorted({case_hashes[c] for c in exported_cids if case_hashes.get(c)})
         record_sandbox_evaluation(
             eff_sandbox,
             kind="turing",
@@ -1996,8 +2078,8 @@ def import_turing_verdicts(
             bound_sandbox_dir=str(key_obj.get("bound_sandbox_dir") or ""),
             packet_id=str(key_obj.get("packet_id") or ""),
             packet_created_at_ns=int(key_obj.get("created_at_ns") or 0),
-            case_ids=eval_cids or sorted(seen_cids),
-            source_hashes=[case_hashes[c] for c in (eval_cids or sorted(seen_cids)) if case_hashes.get(c)],
+            case_ids=exported_cids,
+            source_hashes=exported_hashes,
             details={
                 "arm": evaluated_arm,
                 "turing_fool_rate": prim_stats["turing_fool_rate"],
@@ -2306,24 +2388,6 @@ def export_gold_vs_gold_packet(
         shard_count=len(shard_files),
         shard_files=shard_files,
     )
-    out_res = out_dir.expanduser().resolve()
-    gvg_shard_sha256 = {
-        p.resolve().relative_to(out_res).as_posix(): sha256_text(p.read_text(encoding="utf-8"))
-        for p in sorted(list(blind_dir.rglob("*.json")) + [out_dir / "packet_ref.json"])
-        if p.is_file()
-    }
-    write_json(
-        priv_dir / "gvg_answer_key.json",
-        {
-            "packet_id": packet_id,
-            "created_at_ns": time.time_ns(),
-            "export_out_dir": str(out_res),
-            "domain": dom,
-            "shard_sha256": gvg_shard_sha256,
-            "pairs": norm_pairs,
-            "key": answer_key,
-        },
-    )
     extra_rule = (
         "\n- **Anti-plagiarism protection**: Legitimate paraphrasing for originality and thorough argument unfolding are expected in academic papers — never penalize rewording alone; focus on AI discourse fingerprints and unsupported claims."
         if is_ac
@@ -2353,6 +2417,24 @@ def export_gold_vs_gold_packet(
 ```
 """
     (blind_dir / "turing_judge_prompt.md").write_text(prompt_md, encoding="utf-8")
+    out_res = out_dir.expanduser().resolve()
+    gvg_shard_sha256 = {
+        p.resolve().relative_to(out_res).as_posix(): sha256_text(p.read_text(encoding="utf-8"))
+        for p in sorted(list(blind_dir.rglob("*")) + [out_dir / "packet_ref.json"])
+        if p.is_file() and p.suffix in (".json", ".md", ".txt")
+    }
+    write_json(
+        priv_dir / "gvg_answer_key.json",
+        {
+            "packet_id": packet_id,
+            "created_at_ns": time.time_ns(),
+            "export_out_dir": str(out_res),
+            "domain": dom,
+            "shard_sha256": gvg_shard_sha256,
+            "pairs": norm_pairs,
+            "key": answer_key,
+        },
+    )
     return {
         "packet_id": packet_id,
         "exported_pairs": len(pairs),
@@ -2395,6 +2477,20 @@ def import_gold_vs_gold_verdicts(
     grouped = group_verdict_sources(verdict_sources)
     expected_judges = [jid for jid, _, _ in grouped]
 
+    # Refuse overwriting an existing GVG run summary belonging to a different packet (prevents resurrecting a failed judge by run_id reuse!)
+    existing_gvg_sum = run_dir / "gold_vs_gold_summary.json"
+    if existing_gvg_sum.is_file():
+        try:
+            ex_g = json.loads(existing_gvg_sum.read_text(encoding="utf-8"))
+            ex_gpid = str(ex_g.get("packet_id") or "")
+            if not cur_pid or ex_gpid != cur_pid:
+                raise ValueError(
+                    f"Refusing to overwrite existing Gold-vs-Gold run '{run_id}' (packet '{ex_gpid}') with packet '{cur_pid}'. Use a fresh --run-id."
+                )
+        except ValueError:
+            raise
+        except Exception:
+            pass
     # Refuse replaying superseded or failed GVG packets BEFORE persisting any state!
     gvg_hist_p = state_dir / "anchors" / "gvg_history.json"
     gvg_hist: dict[str, list[dict[str, Any]]] = {}
@@ -2573,6 +2669,11 @@ def export_ab_blind_packet(
         drafts_path, sandbox_dir=sandbox_dir, expected_target=expected_target
     )
     if sandbox_dir is not None or bound_sb_dir:
+        if max_doc_chars > 0:
+            raise ValueError(
+                f"Refusing sandbox-bound ab-export with --max-doc-chars {max_doc_chars} > 0 "
+                "(truncated blind documents cannot certify a sandbox)."
+            )
         extra_draft_cids = sorted(cid for cid in drafts_raw if cid not in seen_doc_ids)
         if extra_draft_cids:
             raise ValueError(
@@ -2600,6 +2701,7 @@ def export_ab_blind_packet(
     pass2_raw: list[tuple[dict[str, Any], dict[str, Any]]] = []
     missing_arm_cases: list[str] = []
 
+    any_ab_truncated = False
     for d in docs:
         cid = d["case_id"]
         da_raw = str((drafts_raw[cid] or {}).get("arm_a") or "")
@@ -2607,8 +2709,10 @@ def export_ab_blind_packet(
         if not da_raw or not db_raw:
             missing_arm_cases.append(cid)
             continue
-        da_s, _ = _maybe_slice(da_raw, max_doc_chars)
-        db_s, _ = _maybe_slice(db_raw, max_doc_chars)
+        da_s, da_tr = _maybe_slice(da_raw, max_doc_chars)
+        db_s, db_tr = _maybe_slice(db_raw, max_doc_chars)
+        if da_tr or db_tr:
+            any_ab_truncated = True
         fa_rec = _fact_token_recall(da_raw, d.get("must_preserve_facts") or [])
         fb_rec = _fact_token_recall(db_raw, d.get("must_preserve_facts") or [])
         p1_a_slot = rng.choice(["A", "B"])
@@ -2722,29 +2826,6 @@ def export_ab_blind_packet(
         shard_files=shard_files,
         extra={"bound_sandbox_dir": bound_sb_dir or None},
     )
-    out_res = out_dir.expanduser().resolve()
-    ab_shard_sha256 = {
-        p.resolve().relative_to(out_res).as_posix(): sha256_text(p.read_text(encoding="utf-8"))
-        for p in sorted(list(blind_dir.rglob("*.json")) + [out_dir / "packet_ref.json"])
-        if p.is_file()
-    }
-    write_json(
-        priv_dir / "ab_answer_key.json",
-        {
-            "packet_id": packet_id,
-            "created_at_ns": created_at_ns,
-            "export_out_dir": str(out_res),
-            "bound_arm_b_tree_sha256": bound_hash or None,
-            "bound_sandbox_dir": bound_sb_dir or None,
-            "bound_drafts_sha256": bound_drafts_sha,
-            "shard_sha256": ab_shard_sha256,
-            "telemetry_snapshot": frozen_tel,
-            "domain": domain or "general_writing",
-            "dataset": str(dataset_path),
-            "drafts_json": str(drafts_path),
-            "key": answer_key,
-        },
-    )
     prompt_md = f"""# RedPen Blind Pairwise AB/BA Packet (Host Reviewer)
 
 - Pairs: `{len(pass1_items)}` (`{len(pass1_items) + len(pass2_items)}` items across `{len(shard_files)}` isolated shard(s))
@@ -2766,6 +2847,31 @@ def export_ab_blind_packet(
 ```
 """
     (blind_dir / "ab_judge_prompt.md").write_text(prompt_md, encoding="utf-8")
+    out_res = out_dir.expanduser().resolve()
+    ab_shard_sha256 = {
+        p.resolve().relative_to(out_res).as_posix(): sha256_text(p.read_text(encoding="utf-8"))
+        for p in sorted(list(blind_dir.rglob("*")) + [out_dir / "packet_ref.json"])
+        if p.is_file() and p.suffix in (".json", ".md", ".txt")
+    }
+    write_json(
+        priv_dir / "ab_answer_key.json",
+        {
+            "packet_id": packet_id,
+            "created_at_ns": created_at_ns,
+            "export_out_dir": str(out_res),
+            "bound_arm_b_tree_sha256": bound_hash or None,
+            "bound_sandbox_dir": bound_sb_dir or None,
+            "bound_drafts_sha256": bound_drafts_sha,
+            "truncated": any_ab_truncated,
+            "shard_sha256": ab_shard_sha256,
+            "telemetry_snapshot": frozen_tel,
+            "domain": domain or "general_writing",
+            "dataset": str(dataset_path),
+            "drafts_json": str(drafts_path),
+            "expected_case_ids": sorted({m["case_id"] for m in answer_key.values()}),
+            "key": answer_key,
+        },
+    )
     return {
         "packet_id": packet_id,
         "exported_pairs": len(pass1_items),
@@ -3092,25 +3198,26 @@ def import_ab_verdicts(
     if eff_sandbox is not None:
         from sandbox import record_sandbox_evaluation
 
-        ab_eval_cids = sorted({v["case_id"] for v in prim["per_case_verdicts"]}) or sorted(seen_cids)
+        # ALWAYS record the FULL exported packet population (not just partially evaluated subset!)
+        ab_exported_cids = sorted(key_obj.get("expected_case_ids") or sorted(seen_cids))
         ab_src_hashes = sorted(
             {
                 str(meta["source_sha256"])
                 for meta in kmap.values()
-                if meta.get("case_id") in ab_eval_cids and meta.get("source_sha256")
+                if meta.get("case_id") in ab_exported_cids and meta.get("source_sha256")
             }
         )
         record_sandbox_evaluation(
             eff_sandbox,
             kind="ab",
             run_id=run_id,
-            passed=bool(passed and not (shadow_report and shadow_report.get("overfit_warning"))),
+            passed=bool(passed and not bool(key_obj.get("truncated")) and not (shadow_report and shadow_report.get("overfit_warning"))),
             expected_target=target_repo,
             bound_tree_sha256=str(key_obj.get("bound_arm_b_tree_sha256") or ""),
             bound_sandbox_dir=str(key_obj.get("bound_sandbox_dir") or ""),
             packet_id=str(key_obj.get("packet_id") or ""),
             packet_created_at_ns=int(key_obj.get("created_at_ns") or 0),
-            case_ids=ab_eval_cids,
+            case_ids=ab_exported_cids,
             source_hashes=ab_src_hashes,
             details={"arm_b_win_rate": prim["arm_b_win_rate"], "swap_consistency": prim["swap_consistency"], "telemetry_status": telemetry_status},
         )

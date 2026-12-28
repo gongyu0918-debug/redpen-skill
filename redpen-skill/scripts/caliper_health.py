@@ -40,12 +40,18 @@ def build_caliper_health_report(
             except Exception:
                 continue
 
-    gvg_paths: list[Path] = list(gold_vs_gold_files or [])
-    if not gvg_paths and runs_dir.is_dir():
-        gvg_paths = sorted(
-            runs_dir.glob("*/gold_vs_gold_summary.json"),
-            key=lambda x: (run_timestamp_key(x.parent), x.stat().st_mtime),
-        )
+    def _gvg_sort_key(p: Path) -> tuple[int, str, float]:
+        try:
+            o = json.loads(p.read_text(encoding="utf-8"))
+            pns = int(o.get("packet_created_at_ns") or 0)
+        except Exception:
+            pns = 0
+        return (pns, run_timestamp_key(p.parent), p.stat().st_mtime)
+
+    raw_gvg_paths: list[Path] = list(gold_vs_gold_files or [])
+    if not raw_gvg_paths and runs_dir.is_dir():
+        raw_gvg_paths = list(runs_dir.glob("*/gold_vs_gold_summary.json"))
+    gvg_paths = sorted(raw_gvg_paths, key=_gvg_sort_key)
 
     latest_cal: dict[str, dict[str, Any]] = {}
     for cp in cal_paths:
@@ -119,6 +125,28 @@ def build_caliper_health_report(
                 }
         except Exception:
             continue
+
+    # Overlay authoritative append-only GVG qualification history so run-ID overwrite cannot resurrect a failed judge!
+    if not gold_vs_gold_files:
+        from reconstruct import _latest_gvg_results
+
+        auth_gvg = _latest_gvg_results(state_dir)
+        for j, ok_val in auth_gvg.items():
+            if j in latest_gvg:
+                latest_gvg[j]["passed_gold_vs_gold"] = bool(ok_val)
+            else:
+                latest_gvg[j] = {
+                    "judge": j,
+                    "run_id": "<history>",
+                    "pairs": None,
+                    "swap_consistent_rate": None,
+                    "high_conf_false_ai_rate": None,
+                    "shorter_pick_rate": None,
+                    "carrier_shortcut_count": None,
+                    "unsure_carrier_mismatch_count": 0,
+                    "length_bias_alarm": None,
+                    "passed_gold_vs_gold": bool(ok_val),
+                }
 
     rows: list[dict[str, Any]] = []
     historical_rows: list[dict[str, Any]] = []

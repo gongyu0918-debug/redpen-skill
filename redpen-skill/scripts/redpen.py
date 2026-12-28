@@ -32,6 +32,7 @@ from common import (  # noqa: E402
     git_head_short,
     is_calibration_run_dir,
     load_config,
+    load_jsonl,
     load_rubric,
     make_run_id,
     parse_verdict_specs,
@@ -525,9 +526,10 @@ def cmd_measure(args: argparse.Namespace) -> int:
 
 def _load_history_runs(history_dir: Path | None, rubric_map: dict[str, dict[str, Any]], exclude_path: Path):
     if history_dir is None or not history_dir.is_dir():
-        return [], []
+        return [], [], set()
     out = []
     skipped: list[str] = []
+    open_dirty: set[str] = set()
     ex_res = exclude_path.resolve()
     files = sorted(history_dir.glob("*/verdicts.jsonl"), key=lambda p: (run_timestamp_key(p.parent), p.parent.name))
     for p in files:
@@ -537,10 +539,31 @@ def _load_history_runs(history_dir: Path | None, rubric_map: dict[str, dict[str,
             rows = load_validated_verdicts(p, rubric_map)
             if rows:
                 out.append((p.parent.name, rows))
+                sh_p = p.parent / "draft_audit_summary.json"
+                if sh_p.is_file():
+                    try:
+                        sh_o = json.loads(sh_p.read_text(encoding="utf-8"))
+                        if int(sh_o.get("open_p01_findings") or 0) > 0 or sh_o.get("dual_channel_complete") is False:
+                            open_dirty.add(p.parent.name)
+                    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                        open_dirty.add(p.parent.name)
+                opn_p = p.parent / "open_verdicts.jsonl"
+                if opn_p.is_file() and p.parent.name not in open_dirty:
+                    try:
+                        for ov in load_jsonl(opn_p):
+                            if any(
+                                f.get("recommended_carrier") not in ("false_positive", "out_of_scope", "renderer_artifact")
+                                and f.get("severity") in ("P0", "P1")
+                                for f in (ov.get("findings") or [])
+                            ):
+                                open_dirty.add(p.parent.name)
+                                break
+                    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                        open_dirty.add(p.parent.name)
         except ValueError:
             skipped.append(p.parent.name)
             continue
-    return out, skipped
+    return out, skipped, open_dirty
 
 
 def cmd_ledger(args: argparse.Namespace) -> int:
@@ -558,7 +581,7 @@ def cmd_ledger(args: argparse.Namespace) -> int:
     if args.ledger_cmd == "summarize":
         wl = load_watchlist(state_dir / "watchlist.json")
         hdir = Path(args.history_dir).expanduser().resolve() if args.history_dir else None
-        history, skipped = _load_history_runs(hdir, rmap, jsonl_path)
+        history, skipped, open_dirty = _load_history_runs(hdir, rmap, jsonl_path)
         rep = summarize_verdicts(
             rows,
             rmap,
@@ -567,6 +590,37 @@ def cmd_ledger(args: argparse.Namespace) -> int:
             governance=cfg["governance"],
             skipped_history_runs=skipped,
         )
+        # Also honor open-dirty current/historical runs (parity with audit-import stop_signal!)
+        cur_open_dirty = False
+        cur_opn_p = jsonl_path.parent / "open_verdicts.jsonl"
+        if cur_opn_p.is_file():
+            try:
+                for ov in load_jsonl(cur_opn_p):
+                    if any(
+                        f.get("recommended_carrier") not in ("false_positive", "out_of_scope", "renderer_artifact")
+                        and f.get("severity") in ("P0", "P1")
+                        for f in (ov.get("findings") or [])
+                    ):
+                        cur_open_dirty = True
+                        break
+            except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                cur_open_dirty = True
+        if cur_open_dirty:
+            rep["clean_tail_rounds"] = 0
+            rep["stop_signal"] = False
+        elif open_dirty and rep.get("clean_tail_rounds", 0) > 1:
+            adj_tail = 1
+            for h_name, _ in reversed(history):
+                if h_name in open_dirty:
+                    break
+                adj_tail += 1
+                if adj_tail >= int(rep.get("clean_tail_rounds") or 0):
+                    break
+            if adj_tail < int(rep.get("clean_tail_rounds") or 0):
+                rep["clean_tail_rounds"] = adj_tail
+                stop_thresh = int((cfg.get("governance") or {}).get("stop_signal_clean_rounds", 2))
+                if adj_tail < stop_thresh:
+                    rep["stop_signal"] = False
         _print_json(rep)
         return 0
     if args.ledger_cmd == "calibrate":
@@ -1069,7 +1123,13 @@ def cmd_audit_export(args: argparse.Namespace) -> int:
                 f"({stored_sha[:12]} != {live_stripped_hash[:12]}). Re-extract holdout before running audit-export."
             )
         src_hash = stored_sha or live_stripped_hash or live_raw_hash
-        if not src_hash and meta.get("dirty_brief"):
+        if is_sb_bound:
+            # Sandbox-bound audits MUST carry authentic source evidence (reference_text or existing source_file), NEVER fall back to dirty_brief!
+            if not live_raw_hash:
+                raise ValueError(
+                    f"Refusing sandbox-bound audit-export: dataset case '{cid}' lacks an accessible source_file or reference_text."
+                )
+        elif not src_hash and meta.get("dirty_brief"):
             src_hash = canonical_text_hash(str(meta["dirty_brief"]))
         t_entry = (tel_raw or {}).get(cid) if isinstance(tel_raw, dict) else None
         t_arm = (
@@ -1213,10 +1273,22 @@ def cmd_visual(args: argparse.Namespace) -> int:
                 mp_raw = rn.get("measured_pages")
                 mp_ok = isinstance(mp_raw, int) and not isinstance(mp_raw, bool) and mp_raw > 0
                 pp_raw = rn.get("png_paths")
+                _PNG_SIG = b"\x89PNG\r\n\x1a\n"
+                def _valid_png(fp: str) -> bool:
+                    try:
+                        p = Path(fp)
+                        if not p.is_file() or p.stat().st_size < 64:
+                            return False
+                        with p.open("rb") as fh:
+                            return fh.read(8) == _PNG_SIG
+                    except OSError:
+                        return False
                 pp_ok = (
                     isinstance(pp_raw, list)
-                    and len(pp_raw) > 0
-                    and all(isinstance(x, str) and Path(x).is_file() and Path(x).stat().st_size > 0 for x in pp_raw)
+                    and mp_ok
+                    and len(pp_raw) == mp_raw
+                    and len({str(Path(x).resolve()) for x in pp_raw if isinstance(x, str)}) == mp_raw
+                    and all(isinstance(x, str) and _valid_png(x) for x in pp_raw)
                 )
                 render_ok = (
                     bool(rn)

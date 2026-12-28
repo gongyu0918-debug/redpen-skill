@@ -353,7 +353,7 @@ def summarize_verdicts(
     n_cases = len(by_key)
     return {
         "run_ids": sorted(run_ids),
-        "run_case_pairs": sorted(f"{rid}::{cid}" for rid, cid in by_key),
+        "run_case_pairs": sorted([rid, cid] for rid, cid in by_key),
         "total_verdicts": len(rows),
         "unique_cases": n_cases,
         "case_ids": sorted({cid for _, cid in by_key}),

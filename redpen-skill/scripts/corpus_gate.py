@@ -189,7 +189,7 @@ def run_script_audit_bench(
             fp_txt = tdir / f"{cid}.txt"
             fp_txt.write_text(txt, encoding="utf-8")
             findings = _run_linter(linter_script, fp_txt, extra_args=doc_args)
-            hm = [f for f in findings if str(f.get("severity") or "").strip().lower() in ("high", "medium")]
+            hm = [f for f in findings if str(f.get("severity") or "").strip().lower() in _BLOCKING_SEVERITIES]
             flagged = len(hm) > 0
             if not is_clean and flagged:
                 tp += 1

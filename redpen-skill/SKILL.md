@@ -52,7 +52,7 @@ Before using `redpen-skill` to iterate on a target writing skill (for example, a
 RedPen enforces **four structural guarantees** across Antigravity, Codex, OpenCode, DeepSeek Harness, WorkBuddy, Claude Code, Cursor, or any `SKILL.md` host:
 
 1. **Opaque Blind IDs & Externalized Answer Keys**:
-   - Every `export` replaces real identifiers (such as `VAL_CLEAN_01`, `errata_real_03`) with shuffled opaque packet-local IDs (`BLIND_001`, `ITEM_001`, `T_001`, `CMP_001`).
+   - Every `export` replaces real identifiers (such as `VAL_CLEAN_01`, `errata_real_03`) with shuffled, channel-scoped opaque packet-local IDs (`BLIND_...`, `CHK_...`, `OPN_...`, `T_...`, `CMP_...`).
    - All answer keys, real ID mappings, and holdout datasets live strictly inside `<STATE_DIR>/packets/` and `<STATE_DIR>/datasets/`, never inside `--out-dir` or `/tmp/redpen_sandbox/`.
 2. **Separated Orientation Shards & Indistinguishable Controls**:
    - Pairwise `ab-export`, `turing-export`, and `gvg-export` randomize A/B slot assignment per pair and place Pass 1 and Pass 2 in **separate shard files** (`shards/shard_01.json` .. `shard_k.json`) so a reviewer never sees both orientations in one call.

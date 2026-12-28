@@ -128,15 +128,15 @@ def _collect_filtered_target_files(
     *,
     exclude_paths: tuple[str, ...] = _DEFAULT_EXAM_REL_EXCLUDES,
 ) -> set[str]:
-    """Collect relative paths in target_repo using the exact same exclusions as _copy_skill_tree."""
+    """Collect relative paths in target_repo using the exact same exclusions & symlink-dir logical paths as _copy_skill_tree."""
     t_root = target.resolve()
     rels: set[str] = set()
 
-    def _walk(cur: Path) -> None:
+    def _walk(cur: Path, rel_prefix: str = "") -> None:
         for item in sorted(cur.iterdir()):
             if item.name in _SKIP_DIRS or item.name == ".DS_Store" or item.name.endswith(".pyc"):
                 continue
-            rel_posix = item.relative_to(t_root).as_posix()
+            rel_posix = f"{rel_prefix}/{item.name}" if rel_prefix else item.name
             if _is_excluded_rel(rel_posix, exclude_paths):
                 continue
             if item.is_symlink():
@@ -153,14 +153,14 @@ def _collect_filtered_target_files(
                 if resolved.is_dir():
                     if _dir_contains_exam_markers(resolved):
                         continue
-                    _walk(resolved)
+                    _walk(resolved, rel_posix)
                 elif resolved.is_file():
                     rels.add(rel_posix)
                 continue
             if item.is_dir():
                 if _dir_contains_exam_markers(item):
                     continue
-                _walk(item)
+                _walk(item, rel_posix)
             elif item.is_file():
                 if _is_exam_filename(item.name):
                     continue
@@ -524,6 +524,8 @@ def create_sandbox(
         "baseline_warning": baseline_warning,
         "skipped_external_symlinks": skipped_symlinks,
         "excluded_exam_paths": excluded_exam_paths,
+        "exclude_paths": list(eff_excludes),
+        "draft_bindings": {},
         "evaluations": [],
         "sandbox_dir": str(sb),
         "arm_a_dir": str(arm_a),
@@ -694,9 +696,10 @@ def promote_sandbox(
             raise ValueError("Promotion refused: candidate deleted required entry file SKILL.md.")
 
     conflicts: list[str] = []
-    # Check EVERY file in arm_a AND every non-excluded file in target so untouched-file drift NEVER yields an unevaluated live tree!
+    # Check EVERY file in arm_a AND every non-excluded file in target (honoring saved exclude_paths!) so untouched-file drift NEVER yields an unevaluated live tree!
+    eff_excludes = tuple(meta.get("exclude_paths") or _DEFAULT_EXAM_REL_EXCLUDES)
     arm_a_files = set(_collect_rel_files(arm_a))
-    target_files = _collect_filtered_target_files(target)
+    target_files = _collect_filtered_target_files(target, exclude_paths=eff_excludes)
     all_check_rels = sorted(arm_a_files | target_files | set(d["added"]) | set(d["modified"]) | set(d["deleted"]))
     for rel in all_check_rels:
         t_file = target / rel
