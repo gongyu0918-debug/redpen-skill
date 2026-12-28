@@ -708,13 +708,34 @@ def _load_calibration_evidence_for_entry(state_dir: Path, entry: dict[str, Any])
         else:
             # Legacy pre-RedPen summaries without top-level rubric_version: REQUIRE mode-specific verdict file where ALL lines match entry_rv AND reviewer identity!
             verdict_fname = "verdicts.jsonl" if mode == "checklist" else "open_verdicts.jsonl"
-            cand_paths = [sum_p.parent / verdict_fname]
-            if obj.get("verdicts_file"):
-                vf_p = Path(str(obj["verdicts_file"]))
-                if vf_p.name == verdict_fname and vf_p not in cand_paths:
-                    cand_paths.append(vf_p)
+            local_vp = sum_p.parent / verdict_fname
+            cand_paths: list[Path] = []
+            if local_vp.is_file():
+                # Never fall through to an external verdicts_file when the local run verdict file exists!
+                cand_paths.append(local_vp)
+            elif obj.get("verdicts_file"):
+                vf_p = Path(str(obj["verdicts_file"])).expanduser()
+                try:
+                    vf_res = vf_p.resolve()
+                    vf_res.relative_to(state_dir.resolve())
+                    if vf_p.name == verdict_fname and vf_p.is_file():
+                        cand_paths.append(vf_p)
+                except ValueError:
+                    pass
             exp_rev_id = str(entry.get("reviewer_id") or f"{entry.get('model_alias', '')}_{mode}").strip()
             exp_alias = str(entry.get("model_alias") or "").strip()
+            pr_tmp = (obj.get("calibration_report") or {}).get("per_reviewer") or {}
+            st_tmp = pr_tmp.get(exp_rev_id)
+            if st_tmp is None and not exp_alias.endswith(f"_{mode}"):
+                st_tmp = pr_tmp.get(f"{exp_alias}_{mode}") or pr_tmp.get(exp_alias)
+            req_eval_n = (
+                int(st_tmp["evaluated_cases"])
+                if isinstance(st_tmp, dict)
+                and isinstance(st_tmp.get("evaluated_cases"), int)
+                and not isinstance(st_tmp.get("evaluated_cases"), bool)
+                and int(st_tmp["evaluated_cases"]) > 0
+                else 1
+            )
             verified_vfile = False
             for cand_vp in cand_paths:
                 if not cand_vp.is_file():
@@ -723,11 +744,14 @@ def _load_calibration_evidence_for_entry(state_dir: Path, entry: dict[str, Any])
                 if not v_lines:
                     continue
                 all_match_rv = True
-                saw_reviewer = False
+                matched_rev_rows = 0
                 for ln in v_lines:
                     try:
                         vrow = json.loads(ln)
                     except Exception:
+                        all_match_rv = False
+                        break
+                    if not isinstance(vrow, dict):
                         all_match_rv = False
                         break
                     v_rv = str(vrow.get("rubric_version") or "").strip()
@@ -738,10 +762,14 @@ def _load_calibration_evidence_for_entry(state_dir: Path, entry: dict[str, Any])
                     if v_mode and v_mode != mode:
                         all_match_rv = False
                         break
-                    v_rid = str(vrow.get("reviewer_id") or "").strip()
+                    raw_vrid = vrow.get("reviewer_id")
+                    if not isinstance(raw_vrid, str) or not raw_vrid.strip():
+                        all_match_rv = False
+                        break
+                    v_rid = raw_vrid.strip()
                     if v_rid in (exp_rev_id, f"{exp_alias}_{mode}", exp_alias):
-                        saw_reviewer = True
-                if all_match_rv and saw_reviewer:
+                        matched_rev_rows += 1
+                if all_match_rv and matched_rev_rows >= req_eval_n:
                     verified_vfile = True
                     break
             if not verified_vfile:
@@ -813,21 +841,66 @@ def evaluate_active_certifications(
         hp0 = st.get("high_tier_p0_cases")
         if hp0 is None:
             hp0 = st.get("clean_control_p0_cases") if st.get("clean_control_p0_cases") is not None else entry.get("clean_control_p0_cases")
-        pol_raw = st.get("policy_violation_count")
-        if pol_raw is None:
-            pol_raw = entry.get("policy_violation_count")
-        if pol_raw is None:
-            pol_viols = 0 if ev is not None else None
-        elif isinstance(pol_raw, int) and not isinstance(pol_raw, bool) and pol_raw >= 0:
-            pol_viols = int(pol_raw)
-        else:
-            pol_viols = -1  # Explicitly invalid non-int (e.g. "1") -> fail closed!
-        # Also detect non-finite metrics directly in registry entry even if summary has finite values!
-        reg_nonfinite = [
+        st_pol = st.get("policy_violation_count")
+        ent_pol = entry.get("policy_violation_count")
+        pol_invalid = False
+        pol_viols: int | None = None
+        if st_pol is not None:
+            if isinstance(st_pol, int) and not isinstance(st_pol, bool) and st_pol >= 0:
+                pol_viols = int(st_pol)
+            else:
+                pol_invalid = True
+        if ent_pol is not None:
+            if isinstance(ent_pol, int) and not isinstance(ent_pol, bool) and ent_pol >= 0:
+                pol_viols = max(pol_viols or 0, int(ent_pol))
+            else:
+                pol_invalid = True
+        if pol_invalid:
+            pol_viols = -1
+        elif pol_viols is None and ev is not None:
+            pol_viols = 0
+        pol_raw = ent_pol if (ent_pol is not None and (pol_invalid or st_pol is None)) else st_pol
+
+        # Validate ALL numeric and count fields directly in BOTH registry entry AND originating summary!
+        _RATE_FIELDS = (
+            "coverage_rate",
+            "defect_recall",
+            "defect_localization_recall",
+            "rubric_id_recall",
+            "errata_recall",
+            "clean_control_fpr",
+            "weighted_clean_fpr",
+            "high_tier_fpr",
+        )
+        _COUNT_FIELDS = ("tp", "fn", "fp", "tn", "evaluated_cases", "expected_cases", "clean_control_p0_cases", "high_tier_p0_cases")
+        reg_nonfinite = [f for f in _RATE_FIELDS if entry.get(f) is not None and not _is_finite_number(entry.get(f))]
+        reg_bad_counts = [
             f
-            for f in ("coverage_rate", "defect_recall", "defect_localization_recall", "clean_control_fpr", "high_tier_fpr")
-            if entry.get(f) is not None and not _is_finite_number(entry.get(f))
+            for f in _COUNT_FIELDS
+            if entry.get(f) is not None
+            and (isinstance(entry.get(f), bool) or not isinstance(entry.get(f), int) or int(entry.get(f)) < 0)
         ]
+        st_bad_counts = [
+            f
+            for f in _COUNT_FIELDS
+            if st.get(f) is not None
+            and (isinstance(st.get(f), bool) or not isinstance(st.get(f), int) or int(st.get(f)) < 0)
+        ]
+        reg_drift_fields: list[str] = []
+        if ev is not None:
+            for f in ("coverage_rate", "defect_recall", "defect_localization_recall", "rubric_id_recall", "errata_recall", "high_tier_fpr"):
+                if entry.get(f) is not None and st.get(f) is not None and _is_finite_number(entry.get(f)) and _is_finite_number(st.get(f)):
+                    if abs(float(entry[f]) - float(st[f])) > 1e-3:
+                        reg_drift_fields.append(f)
+            if entry.get("clean_control_fpr") is not None and _is_finite_number(entry.get("clean_control_fpr")):
+                st_cands = [float(st[x]) for x in ("weighted_clean_fpr", "clean_control_fpr") if _is_finite_number(st.get(x))]
+                if st_cands and all(abs(float(entry["clean_control_fpr"]) - sc) > 1e-3 for sc in st_cands):
+                    reg_drift_fields.append("clean_control_fpr")
+            for f in ("tp", "fn", "fp", "tn", "evaluated_cases", "expected_cases"):
+                if f not in reg_bad_counts and f not in st_bad_counts and entry.get(f) is not None and st.get(f) is not None:
+                    if int(entry[f]) != int(st[f]):
+                        reg_drift_fields.append(f)
+
         loc_rec = st.get("defect_localization_recall")
         if loc_rec is None:
             loc_rec = entry.get("defect_localization_recall")
@@ -838,7 +911,7 @@ def evaluate_active_certifications(
         fn_v = st.get("fn", entry.get("fn"))
         fp_v = st.get("fp", entry.get("fp"))
         tn_v = st.get("tn", entry.get("tn"))
-        counts_typed = all(isinstance(v, int) and not isinstance(v, bool) for v in (tp_v, fn_v, fp_v, tn_v))
+        counts_typed = all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in (tp_v, fn_v, fp_v, tn_v))
         pos_n = (int(tp_v) + int(fn_v)) if counts_typed else None
         neg_n = (int(fp_v) + int(tn_v)) if counts_typed else None
         entry_rv = str(entry.get("rubric_version") or "").strip()
@@ -858,8 +931,13 @@ def evaluate_active_certifications(
             reasons.append(f"REVIEWER_ID_MISMATCH: reviewer_id='{rev_id_raw}' does not match '{alias}_{mode}'")
             if status == "CERTIFIED":
                 status = "FAILED_VAL_GATE"
-        if reg_nonfinite:
-            reasons.append(f"NONFINITE_REGISTRY_METRICS: {', '.join(reg_nonfinite)}")
+        if reg_nonfinite or reg_bad_counts or st_bad_counts:
+            bad_all = sorted(set(reg_nonfinite + reg_bad_counts + st_bad_counts))
+            reasons.append(f"INVALID_OR_NONFINITE_METRICS: {', '.join(bad_all)}")
+            if status == "CERTIFIED":
+                status = "FAILED_VAL_GATE"
+        if reg_drift_fields:
+            reasons.append(f"REGISTRY_SUMMARY_MISMATCH: {', '.join(sorted(set(reg_drift_fields)))}")
             if status == "CERTIFIED":
                 status = "FAILED_VAL_GATE"
         if not entry_rv:
@@ -914,14 +992,18 @@ def evaluate_active_certifications(
                     status = "FAILED_VAL_GATE"
             if pos_n >= 1 and _is_finite_number(rec):
                 calc_rec = int(tp_v) / pos_n
-                if abs(float(rec) - calc_rec) > 0.015:
+                if abs(float(rec) - calc_rec) > 1e-3:
                     reasons.append(f"CONTRADICTORY_RECALL_STATS: reported {float(rec):.4f} != tp/(tp+fn)={calc_rec:.4f}")
                     if status == "CERTIFIED":
                         status = "FAILED_VAL_GATE"
             exp_cases_v = st.get("expected_cases", entry.get("expected_cases"))
-            if isinstance(exp_cases_v, int) and not isinstance(exp_cases_v, bool) and exp_cases_v > 0 and _is_finite_number(cov):
+            if not (isinstance(exp_cases_v, int) and not isinstance(exp_cases_v, bool) and exp_cases_v > 0):
+                reasons.append(f"INVALID_OR_MISSING_EXPECTED_CASES: expected_cases={exp_cases_v!r}")
+                if status == "CERTIFIED":
+                    status = "INSUFFICIENT_COVERAGE"
+            elif _is_finite_number(cov):
                 calc_cov = (pos_n + neg_n) / exp_cases_v
-                if abs(float(cov) - calc_cov) > 0.015:
+                if abs(float(cov) - calc_cov) > 1e-3:
                     reasons.append(f"CONTRADICTORY_COVERAGE_STATS: reported {float(cov):.4f} != (pos+neg)/expected={calc_cov:.4f}")
                     if status == "CERTIFIED":
                         status = "FAILED_VAL_GATE"
@@ -1095,11 +1177,23 @@ def export_blind_packets(
     real_to_blind: dict[str, str] = {}
     sample_txt = ""
     dataset_hash_parts: list[str] = []
+    seen_export_cids: set[str] = set()
+    dup_export_cids: list[str] = []
+    for item in items:
+        rcid = str(item.get("case_id") or "").strip()
+        if not rcid:
+            raise ValueError("Calibration ground truth item missing non-empty case_id")
+        if rcid in seen_export_cids:
+            dup_export_cids.append(rcid)
+        seen_export_cids.add(rcid)
+    if dup_export_cids:
+        raise ValueError(f"Duplicate case_id(s) in calibration ground truth: {sorted(set(dup_export_cids))}")
+
     for idx, item in enumerate(items, 1):
         txt = load_case_text(target_repo, item, state_dir=state_dir, gt_dir=gt_dir)
         if not sample_txt:
             sample_txt = txt
-        real_cid = str(item["case_id"])
+        real_cid = str(item["case_id"]).strip()
         blind_id = f"BLIND_{id_nonce}_{idx:03d}"
         blind_to_real[blind_id] = real_cid
         real_to_blind[real_cid] = blind_id
@@ -1582,27 +1676,72 @@ def export_audit_packets(
     state_dir = Path(cfg.get("_state_dir") or state_dir_for_target(target_repo))
     packet_id = make_packet_id("audit")
     created_at_ns = time.time_ns()
-    if sandbox_dir is not None:
+    if sandbox_dir is not None or bound_sandbox_dir:
         if arm != "arm_b":
             raise ValueError(f"Refusing to bind sandbox to audit export of arm='{arm}' (must evaluate arm_b).")
-        from sandbox import compute_tree_hash
+        if not drafts_json_path or not Path(drafts_json_path).expanduser().is_file():
+            raise ValueError(
+                "Refusing sandbox-bound export_audit_packets without an authenticated drafts_json_path "
+                "registered via draft-import --sandbox."
+            )
+        from reconstruct import resolve_sandbox_binding
 
-        sb_res = sandbox_dir.expanduser().resolve()
-        sb_meta = json.loads((sb_res / "sandbox_meta.json").read_text(encoding="utf-8"))
-        if Path(sb_meta["target_repo"]).expanduser().resolve() != target_repo.expanduser().resolve():
-            raise ValueError("Sandbox target_repo does not match --target on audit-export.")
-        cur_sb_hash = compute_tree_hash(Path(sb_meta["arm_b_dir"]))
+        eff_sb_arg = sandbox_dir if sandbox_dir is not None else Path(bound_sandbox_dir)
+        drafts_p_res = Path(drafts_json_path).expanduser().resolve()
+        cur_sb_hash, auth_sb_dir = resolve_sandbox_binding(
+            drafts_p_res,
+            sandbox_dir=eff_sb_arg,
+            expected_target=target_repo,
+        )
         if bound_arm_b_tree_sha256 and bound_arm_b_tree_sha256 != cur_sb_hash:
             raise ValueError(
                 f"Sandbox arm_b_candidate drifted between draft-import ({bound_arm_b_tree_sha256[:12]}) "
                 f"and audit-export ({cur_sb_hash[:12]}). Re-draft before exporting."
             )
-        if bound_sandbox_dir and Path(bound_sandbox_dir).expanduser().resolve() != sb_res:
+        if bound_sandbox_dir and Path(bound_sandbox_dir).expanduser().resolve() != Path(auth_sb_dir).resolve():
             raise ValueError(
-                f"Sandbox mismatch between draft-import ('{bound_sandbox_dir}') and audit-export ('{sb_res}')."
+                f"Sandbox mismatch between draft-import ('{bound_sandbox_dir}') and audit-export ('{auth_sb_dir}')."
             )
+        # Verify exported drafts_items match authoritative sandbox_meta.json["draft_bindings"] 1-to-1 AND have authentic non-empty source hashes!
+        cur_drafts_sha = sha256_text(drafts_p_res.read_text(encoding="utf-8"))
+        if bound_drafts_sha256 and bound_drafts_sha256 != cur_drafts_sha:
+            raise ValueError("drafts.json digest mismatch on sandbox-bound export_audit_packets.")
+        sb_meta = json.loads((Path(auth_sb_dir) / "sandbox_meta.json").read_text(encoding="utf-8"))
+        auth_rec = (sb_meta.get("draft_bindings") or {}).get(cur_drafts_sha) or {}
+        auth_content_hashes = auth_rec.get("case_arm_b_content_sha256") or {}
+        if not auth_content_hashes or len(drafts_items) != len(auth_content_hashes):
+            raise ValueError(
+                f"Refusing sandbox-bound export_audit_packets: drafts_items count ({len(drafts_items)}) "
+                f"does not match authenticated draft bundle ({len(auth_content_hashes)})."
+            )
+        empty_hash = canonical_text_hash("")
+        auth_tel_snap = auth_rec.get("telemetry_snapshot") if isinstance(auth_rec.get("telemetry_snapshot"), dict) else {}
+        eff_pmeta = dict(positive_meta or {})
+        for it in drafts_items:
+            cid = str(it.get("case_id") or "").strip()
+            if cid not in auth_content_hashes or sha256_text(str(it.get("text") or "")) != auth_content_hashes[cid]:
+                raise ValueError(
+                    f"Refusing sandbox-bound export_audit_packets: draft '{cid}' does not match authenticated arm_b content in sandbox_meta.json."
+                )
+            src_h = str(it.get("source_sha256") or (eff_pmeta.get(cid) or {}).get("source_sha256") or "").strip()
+            if not src_h or src_h == empty_hash:
+                raise ValueError(
+                    f"Refusing sandbox-bound export_audit_packets: case '{cid}' lacks a valid non-empty source_sha256."
+                )
+            # Reconcile per-case negative telemetry from authoritative telemetry_snapshot so direct API callers cannot strip it!
+            at_entry = auth_tel_snap.get(cid) if isinstance(auth_tel_snap, dict) else None
+            at_arm = at_entry.get("arm_b") if isinstance(at_entry, dict) and isinstance(at_entry.get("arm_b"), dict) else None
+            if at_arm is not None:
+                pm_c = dict(eff_pmeta.get(cid) or {})
+                if at_arm.get("skill_triggered") is not None:
+                    pm_c["skill_triggered"] = at_arm["skill_triggered"]
+                if isinstance(at_arm.get("ref_reads"), list):
+                    pm_c["ref_reads_count"] = len(at_arm["ref_reads"])
+                eff_pmeta[cid] = pm_c
+        positive_meta = eff_pmeta
         bound_arm_b_tree_sha256 = cur_sb_hash
-        bound_sandbox_dir = str(sb_res)
+        bound_sandbox_dir = str(Path(auth_sb_dir).resolve())
+        bound_drafts_sha256 = cur_drafts_sha
 
     priv_dir = packet_private_dir(state_dir, packet_id)
     chk_dir = out_dir / "blind_checklist"
@@ -2446,12 +2585,17 @@ def import_audit_verdicts(
         from sandbox import record_sandbox_evaluation
 
         eval_arm = str(meta.get("arm") or "arm_b")
-        # Per-case guard check over evaluated_cids (fixes 19/20 count mismatch AND 19==19 collision!)
-        eval_set = set(evaluated_cids)
-        all_have_src_hash = bool(eval_set) and all(bool(source_hashes.get(c)) for c in eval_set)
-        all_have_len = bool(eval_set) and all(c in len_by_cid for c in eval_set)
+        # Per-case guard check over EVERY exported AND evaluated case across BOTH checklist & open channels (closes R6-P1-08 & empty-hash bypass)!
+        exported_cids = sorted(meta.get("expected_case_ids") or [str(it["case_id"]) for it in drafts_items])
+        exported_hashes = sorted({str(source_hashes[c]) for c in exported_cids if source_hashes.get(c)})
+        guard_cids = set(exported_cids) | set(chk_cids) | set(opn_cids)
+        empty_hash = canonical_text_hash("")
+        all_have_src_hash = bool(guard_cids) and all(
+            bool(source_hashes.get(c)) and str(source_hashes.get(c)) != empty_hash for c in guard_cids
+        )
+        all_have_len = bool(guard_cids) and all(c in len_by_cid for c in guard_cids)
         all_have_facts = all(
-            c in frec_by_cid for c in eval_set if (positive_meta.get(c) or {}).get("must_preserve_facts")
+            c in frec_by_cid for c in guard_cids if (positive_meta.get(c) or {}).get("must_preserve_facts")
         )
         has_dataset_guards = all_have_src_hash and all_have_len and all_have_facts
         sb_passed = bool(
@@ -2462,9 +2606,9 @@ def import_audit_verdicts(
             and not uncalibrated_warnings
             and not (chk_fails or opn_fails)
         )
-        # ALWAYS record the FULL exported packet population (not just partially evaluated subset!) so incomplete failures cannot be shrunk!
-        exported_cids = sorted(meta.get("expected_case_ids") or [str(it["case_id"]) for it in drafts_items])
-        exported_hashes = sorted({str(source_hashes[c]) for c in exported_cids if source_hashes.get(c)})
+        # Separate exported population (locked on failure) vs jointly evaluated dual-channel population (required to supersede prior failures)!
+        joint_eval_cids = sorted(joint_cids)
+        joint_eval_hashes = sorted({str(source_hashes[c]) for c in joint_eval_cids if source_hashes.get(c)})
         record_sandbox_evaluation(
             eff_sandbox,
             kind="audit",
@@ -2477,6 +2621,8 @@ def import_audit_verdicts(
             packet_created_at_ns=int(meta.get("created_at_ns") or 0),
             case_ids=exported_cids,
             source_hashes=exported_hashes,
+            evaluated_case_ids=joint_eval_cids,
+            evaluated_source_hashes=joint_eval_hashes,
             details={
                 "arm": eval_arm,
                 "dual_channel_complete": dual_channel_complete,

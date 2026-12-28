@@ -408,7 +408,18 @@ def score_calibration(
     gt_items = [item for item in ground_truth if item.get("split") == eff_split] if eff_split in ("dev", "val") else list(ground_truth)
     if eff_split in ("dev", "val") and not gt_items:
         raise ValueError(f"No calibration ground truth cases found for split='{eff_split}'")
-    gt = {item["case_id"]: item for item in gt_items}
+    seen_gt_ids: set[str] = set()
+    dup_gt_ids: list[str] = []
+    for item in gt_items:
+        gcid = str(item.get("case_id") or "").strip()
+        if not gcid:
+            raise ValueError("Calibration ground truth item missing non-empty case_id")
+        if gcid in seen_gt_ids:
+            dup_gt_ids.append(gcid)
+        seen_gt_ids.add(gcid)
+    if dup_gt_ids:
+        raise ValueError(f"Duplicate case_id(s) in calibration ground truth: {sorted(set(dup_gt_ids))}")
+    gt = {str(item["case_id"]).strip(): item for item in gt_items}
     scoped_rows = [r for r in rows if r["case_id"] in gt]
     by_reviewer: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for exp_rev in expected_reviewers or []:

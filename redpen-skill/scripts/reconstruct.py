@@ -38,10 +38,13 @@ _FACT_NUM_RE = re.compile(
 _FACT_DOCNO_RE = re.compile(r"〔20\d{2}〕\d+号")
 _FACT_ZH_DATE_RE = re.compile(r"(?:20\d{2}年)?\d{1,2}月\d{1,2}日|20\d{2}年\d{1,2}月")
 _FACT_ZH_SCALE_UNIT_RE = re.compile(
-    r"(?<![0-9.])(?:-)?\d+(?:\.\d+)?(?:万元|亿元|千元|万余元|亿余元|万人|千人|亿人|万户|万家|万亩|万吨|万个|万项|万次)"
+    r"(?<![0-9.])(?:-)?\d+(?:\.\d+)?(?:万元|亿元|千元|万余元|亿余元|万人次|亿人次|千人次|万人|千人|亿人|万户|万家|万亩|万吨|万个|万项|万次)"
 )
 _FACT_ZH_UNIT_NUM_RE = re.compile(
-    r"(?<![0-9.])(?:-)?\d+(?:\.\d+)?(?:元|天|日|个月|年|人|名|家|个|项|次|倍|户|亩|吨)"
+    r"(?<![0-9.])(?:-)?\d+(?:\.\d+)?(?:人次|元|天|日|个月|年|人|名|家|个|项|次|倍|户|亩|吨)"
+)
+_FACT_NUM_UNIT_SPACE_RE = re.compile(
+    r"(?<=\d)[ \t\u00a0\u3000]+(?=(?:万|亿|千)?(?:余)?(?:人次|元|天|日|个月|年|人|名|家|个|项|次|倍|户|亩|吨))"
 )
 _FACT_QUOTED_RE = re.compile(r"《([^》]{2,30})》|“([^”]{2,24})”|「([^」]{2,24})」")
 _FACT_LATIN_RE = re.compile(r"[A-Za-z][A-Za-z0-9_#./-]{3,}")
@@ -236,7 +239,8 @@ def _fact_token_recall(draft: str, must_preserve_facts: list[str]) -> float | No
     draft_raw = re.sub(r"(?<![0-9A-Za-z])(?:[-\u2212\u2013\uff0d]|负)[ \t\u00a0\u3000]*(?=\d)", "-", draft or "")
     draft_low = draft_raw.lower()
     # Comma-normalize numbers even when directly followed by CJK units (e.g. '1,200万元' -> '1200万元')
-    draft_nocomma = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", draft_low)
+    # and collapse optional same-line horizontal whitespace between digits and CJK units ('15 元' -> '15元', '15 万元' -> '15万元')
+    draft_nocomma = _FACT_NUM_UNIT_SPACE_RE.sub("", re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", draft_low))
     draft_cjk_only = "".join(re.findall(r"[\u4e00-\u9fff]", draft_raw))
 
     _org_entity_re = re.compile(
@@ -252,7 +256,7 @@ def _fact_token_recall(draft: str, must_preserve_facts: list[str]) -> float | No
         s = re.sub(r"(?<![0-9A-Za-z])(?:[-\u2212\u2013\uff0d]|负)[ \t\u00a0\u3000]*(?=\d)", "-", str(raw_f or "").strip())
         if not s:
             continue
-        s_nocomma = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", s)
+        s_nocomma = _FACT_NUM_UNIT_SPACE_RE.sub("", re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", s))
         entry_anchored = False
 
         # 1. Exact Chinese doc numbers (e.g. 〔2024〕15号)
@@ -361,11 +365,13 @@ def _fact_token_recall(draft: str, must_preserve_facts: list[str]) -> float | No
                 if re.search(rf"(?<![0-9.])(?<!(?<!\d)-){re.escape(tok)}(?![0-9%]|\.\d)", draft_nocomma):
                     hits += 1
         elif kind == "exact_num_unit":
-            if re.search(rf"(?<![0-9.])(?<!(?<!\d)-){re.escape(tok.lower())}", draft_nocomma):
+            # Guard compound person-vs-visit scale units like '15万人' vs '15万人次'!
+            scale_comp_guard = r"(?!次)" if tok.lower().endswith("人") else ""
+            if re.search(rf"(?<![0-9.])(?<!(?<!\d)-){re.escape(tok.lower())}{scale_comp_guard}", draft_nocomma):
                 hits += 1
         elif kind == "num_with_unit":
             m_nu = re.match(r"^(-?\d+(?:\.\d+)?)(.+)$", tok.lower())
-            # Guard compound different units like '15人' vs '15人次'!
+            # Guard compound different units like '15人' vs '15人次' (while '15人次' extracts unit='人次' directly!)
             comp_guard = r"(?!次)" if (m_nu and m_nu.group(2) == "人") else ""
             if re.search(rf"(?<![0-9.])(?<!(?<!\d)-){re.escape(tok.lower())}{comp_guard}", draft_nocomma):
                 hits += 1
@@ -1011,62 +1017,130 @@ def import_drafts_bundle(
     tel_out: dict[str, dict[str, Any]] = {}
     tel_path = out_path.parent / "telemetry.json"
     out_res_str = str(out_path.expanduser().resolve())
-    existing_binding: dict[str, Any] | None = None
     prior_case_tree_hashes: dict[str, str] = {}
     prior_case_content_hashes: dict[str, str] = {}
-    if merge_existing and tel_path.is_file():
+
+    sb_res_path: Path | None = None
+    sb_target_str = ""
+    sb_cur_hash = ""
+    sb_meta_loaded: dict[str, Any] = {}
+    if sandbox_dir is not None:
+        from sandbox import _find_external_symlinks, compute_tree_hash
+
+        sb_res_path = sandbox_dir.expanduser().resolve()
+        sb_meta_loaded = json.loads((sb_res_path / "sandbox_meta.json").read_text(encoding="utf-8"))
+        sb_target = Path(sb_meta_loaded["target_repo"]).expanduser().resolve()
+        if expected_target is not None and expected_target.expanduser().resolve() != sb_target:
+            raise ValueError(
+                f"Sandbox target mismatch on draft-import: target is '{expected_target.expanduser().resolve()}', "
+                f"but sandbox belongs to '{sb_target}'."
+            )
+        ext_links = _find_external_symlinks(Path(sb_meta_loaded["arm_b_dir"]))
+        if ext_links:
+            raise ValueError(f"Refusing to bind sandbox with unsafe symlinks in arm_b_candidate: {ext_links}")
+        sb_target_str = str(sb_target)
+        sb_cur_hash = compute_tree_hash(Path(sb_meta_loaded["arm_b_dir"]))
+        if not b_map:
+            raise ValueError(
+                "Refusing to bind --sandbox on draft-import with zero newly loaded arm_b drafts "
+                "(prevents recertifying older drafts against a changed candidate)."
+            )
+
+    _REQ_MERGE_BINDING_KEYS = (
+        "sandbox_dir",
+        "target_repo",
+        "arm_b_tree_sha256",
+        "drafts_file",
+        "drafts_sha256",
+        "telemetry_sha256",
+        "case_arm_b_tree_hashes",
+        "case_arm_b_content_sha256",
+        "bound_at",
+    )
+
+    if merge_existing and out_path.is_file():
+        existing_raw_txt = out_path.read_text(encoding="utf-8")
+        existing_d = json.loads(existing_raw_txt)
+        if isinstance(existing_d, dict):
+            if sb_res_path is not None:
+                untouched_b_cids = [
+                    cid
+                    for cid, eent in sorted(existing_d.items())
+                    if isinstance(eent, dict) and "arm_b" in eent and cid not in b_map
+                ]
+                if untouched_b_cids:
+                    # Strictly authenticate pre-existing drafts.json AND sibling telemetry.json against authoritative sandbox_meta.json["draft_bindings"]!
+                    old_drafts_sha = sha256_text(existing_raw_txt)
+                    auth_bindings = sb_meta_loaded.get("draft_bindings")
+                    auth_old = auth_bindings.get(old_drafts_sha) if isinstance(auth_bindings, dict) else None
+                    if not isinstance(auth_old, dict):
+                        raise ValueError(
+                            "Refusing --merge --sandbox: existing drafts.json is not registered in authoritative "
+                            "sandbox_meta.json draft_bindings (cannot launder unbound or modified drafts via incremental merge)."
+                        )
+                    missing_ak = [k for k in _REQ_MERGE_BINDING_KEYS if not auth_old.get(k)]
+                    if missing_ak:
+                        raise ValueError(f"Refusing --merge --sandbox: incomplete authoritative binding record ({missing_ak}).")
+                    if str(Path(str(auth_old["drafts_file"])).expanduser().resolve()) != out_res_str:
+                        raise ValueError("Refusing --merge --sandbox: existing drafts.json path does not match authoritative draft binding.")
+                    if str(auth_old["arm_b_tree_sha256"]) != sb_cur_hash:
+                        raise ValueError(
+                            f"Refusing --merge --sandbox: untouched arm_b draft(s) {untouched_b_cids[:10]} belong to "
+                            f"different candidate snapshot ({str(auth_old['arm_b_tree_sha256'])[:12]} != {sb_cur_hash[:12]})."
+                        )
+                    if not tel_path.is_file():
+                        raise ValueError("Refusing --merge --sandbox: sibling telemetry.json missing for authenticated draft bundle.")
+                    existing_t = json.loads(tel_path.read_text(encoding="utf-8"))
+                    if not isinstance(existing_t, dict):
+                        raise ValueError("Refusing --merge --sandbox: malformed sibling telemetry.json.")
+                    sb_old = existing_t.get("_sandbox_binding")
+                    if not isinstance(sb_old, dict) or any(not sb_old.get(k) for k in _REQ_MERGE_BINDING_KEYS):
+                        raise ValueError("Refusing --merge --sandbox: incomplete or tampered _sandbox_binding in sibling telemetry.json.")
+                    existing_t_nobind = {k: v for k, v in existing_t.items() if k != "_sandbox_binding"}
+                    cur_old_tel_sha = sha256_text(json.dumps(existing_t_nobind, ensure_ascii=False, sort_keys=True))
+                    if cur_old_tel_sha != str(auth_old["telemetry_sha256"]) or str(sb_old.get("telemetry_sha256") or "") != cur_old_tel_sha:
+                        raise ValueError(
+                            "Refusing --merge --sandbox: sibling telemetry.json was modified outside draft-import since its last sandbox binding."
+                        )
+                    old_c_hashes = auth_old.get("case_arm_b_content_sha256")
+                    old_t_hashes = auth_old.get("case_arm_b_tree_hashes")
+                    if not isinstance(old_c_hashes, dict) or not isinstance(old_t_hashes, dict):
+                        raise ValueError("Refusing --merge --sandbox: malformed per-case hashes in authoritative draft binding.")
+                    for ecid in untouched_b_cids:
+                        if old_c_hashes.get(ecid) != sha256_text(str(existing_d[ecid]["arm_b"])):
+                            raise ValueError(f"Refusing --merge --sandbox: untouched arm_b draft '{ecid}' content mismatch.")
+                        if old_t_hashes.get(ecid) != sb_cur_hash:
+                            raise ValueError(f"Refusing --merge --sandbox: untouched arm_b draft '{ecid}' tree hash mismatch.")
+                    prior_case_content_hashes = {str(k): str(v) for k, v in old_c_hashes.items()}
+                    prior_case_tree_hashes = {str(k): str(v) for k, v in old_t_hashes.items()}
+                    # Restore untouched per-case telemetry strictly from authoritative telemetry_snapshot!
+                    auth_tel_snap = auth_old.get("telemetry_snapshot")
+                    if isinstance(auth_tel_snap, dict):
+                        tel_out.update(json.loads(json.dumps(auth_tel_snap)))
+                    else:
+                        tel_out.update(existing_t_nobind)
+                elif tel_path.is_file():
+                    try:
+                        existing_t = json.loads(tel_path.read_text(encoding="utf-8"))
+                        if isinstance(existing_t, dict):
+                            for k, v in existing_t.items():
+                                if k != "_sandbox_binding":
+                                    tel_out[k] = v
+                    except Exception:
+                        pass
+            elif tel_path.is_file():
+                try:
+                    existing_t = json.loads(tel_path.read_text(encoding="utf-8"))
+                    if isinstance(existing_t, dict):
+                        tel_out.update(existing_t)
+                except Exception:
+                    pass
+            drafts_out.update(existing_d)
+    elif merge_existing and tel_path.is_file() and sb_res_path is None:
         try:
             existing_t = json.loads(tel_path.read_text(encoding="utf-8"))
             if isinstance(existing_t, dict):
                 tel_out.update(existing_t)
-                sb_old = existing_t.get("_sandbox_binding")
-                if isinstance(sb_old, dict) and sb_old.get("arm_b_tree_sha256"):
-                    old_df = str(sb_old.get("drafts_file") or "")
-                    if not old_df or str(Path(old_df).expanduser().resolve()) == out_res_str:
-                        existing_binding = sb_old
-        except Exception:
-            pass
-    if merge_existing and out_path.is_file():
-        existing_raw_txt = out_path.read_text(encoding="utf-8")
-        if existing_binding is not None:
-            exp_old_sha = str(existing_binding.get("drafts_sha256") or "")
-            if exp_old_sha and sha256_text(existing_raw_txt) != exp_old_sha:
-                raise ValueError(
-                    "Refusing --merge: existing drafts.json was modified outside draft-import since its last sandbox binding. "
-                    "Re-draft cleanly instead of merging tampered drafts."
-                )
-        try:
-            existing_d = json.loads(existing_raw_txt)
-            if isinstance(existing_d, dict):
-                if existing_binding is not None:
-                    old_c_hashes = existing_binding.get("case_arm_b_content_sha256")
-                    old_t_hashes = existing_binding.get("case_arm_b_tree_hashes")
-                    if isinstance(old_c_hashes, dict):
-                        for ecid, eent in existing_d.items():
-                            if isinstance(eent, dict) and "arm_b" in eent:
-                                if old_c_hashes.get(ecid) != sha256_text(str(eent["arm_b"])):
-                                    raise ValueError(
-                                        f"Refusing --merge: existing arm_b draft '{ecid}' does not match recorded sandbox provenance."
-                                    )
-                        prior_case_content_hashes = {str(k): str(v) for k, v in old_c_hashes.items()}
-                    else:
-                        prior_case_content_hashes = {
-                            str(ecid): sha256_text(str(eent["arm_b"]))
-                            for ecid, eent in existing_d.items()
-                            if isinstance(eent, dict) and "arm_b" in eent
-                        }
-                    if isinstance(old_t_hashes, dict):
-                        prior_case_tree_hashes = {str(k): str(v) for k, v in old_t_hashes.items()}
-                    else:
-                        old_tree = str(existing_binding.get("arm_b_tree_sha256") or "")
-                        prior_case_tree_hashes = {
-                            str(ecid): old_tree
-                            for ecid, eent in existing_d.items()
-                            if isinstance(eent, dict) and "arm_b" in eent and old_tree
-                        }
-                drafts_out.update(existing_d)
-        except ValueError:
-            raise
         except Exception:
             pass
 
@@ -1081,31 +1155,6 @@ def import_drafts_bundle(
     for key_spec, sec_val in (wall_sec_overrides or {}).items():
         if isinstance(sec_val, bool) or not isinstance(sec_val, (int, float)) or not math.isfinite(float(sec_val)) or float(sec_val) <= 0.0:
             raise ValueError(f"Invalid --wall-sec value for {key_spec}: {sec_val!r} (must be finite number > 0)")
-
-    sb_res_path: Path | None = None
-    sb_target_str = ""
-    sb_cur_hash = ""
-    if sandbox_dir is not None:
-        from sandbox import _find_external_symlinks, compute_tree_hash
-
-        sb_res_path = sandbox_dir.expanduser().resolve()
-        sb_meta = json.loads((sb_res_path / "sandbox_meta.json").read_text(encoding="utf-8"))
-        sb_target = Path(sb_meta["target_repo"]).expanduser().resolve()
-        if expected_target is not None and expected_target.expanduser().resolve() != sb_target:
-            raise ValueError(
-                f"Sandbox target mismatch on draft-import: target is '{expected_target.expanduser().resolve()}', "
-                f"but sandbox belongs to '{sb_target}'."
-            )
-        ext_links = _find_external_symlinks(Path(sb_meta["arm_b_dir"]))
-        if ext_links:
-            raise ValueError(f"Refusing to bind sandbox with unsafe symlinks in arm_b_candidate: {ext_links}")
-        sb_target_str = str(sb_target)
-        sb_cur_hash = compute_tree_hash(Path(sb_meta["arm_b_dir"]))
-        if not b_map:
-            raise ValueError(
-                "Refusing to bind --sandbox on draft-import with zero newly loaded arm_b drafts "
-                "(prevents recertifying older drafts against a changed candidate)."
-            )
 
     _PROTECTED_TEL_KEYS = {"sandbox_tree_sha256", "telemetry_source", "_sandbox_binding"}
     case_tree_hashes: dict[str, str] = dict(prior_case_tree_hashes)
@@ -1348,6 +1397,7 @@ def resolve_sandbox_binding(
         "telemetry_sha256",
         "case_arm_b_tree_hashes",
         "case_arm_b_content_sha256",
+        "bound_at",
     )
 
     if tel_binding is not None:
@@ -1458,22 +1508,11 @@ def _latest_gvg_results(state_dir: Path) -> dict[str, bool]:
         exp_ok = True if exp_p is None else (isinstance(exp_p, int) and not isinstance(exp_p, bool) and exp_p >= 2 and eval_p == exp_p)
         return bool(passed_flag and eval_ok and exp_ok)
 
-    per_judge_events: dict[str, list[tuple[tuple[int, str, int, float], bool]]] = defaultdict(list)
+    per_judge_events: dict[str, list[tuple[tuple[int, int, str, float], bool]]] = defaultdict(list)
 
-    runs_dir = state_dir / "runs"
-    if runs_dir.is_dir():
-        for p in runs_dir.glob("*/gold_vs_gold_summary.json"):
-            try:
-                obj = json.loads(p.read_text(encoding="utf-8"))
-                pns = int(obj.get("packet_created_at_ns") or 0)
-                ts_k = str(obj.get("recorded_at") or run_timestamp_key(p.parent))
-                mt = p.stat().st_mtime
-                for jid, info in (obj.get("per_judge") or {}).items():
-                    per_judge_events[str(jid)].append(((pns, ts_k, 0, mt), _eval_gvg_entry(info)))
-            except Exception:
-                continue
-
-    # Authoritative append-only gvg_history.json overrides any overwritten run_id summary!
+    # Authoritative append-only gvg_history.json is loaded FIRST so mutable run summaries can NEVER override recorded history!
+    hist_packet_judges: set[tuple[str, str]] = set()
+    hist_run_judges: set[tuple[str, str]] = set()
     gvg_hist_p = state_dir / "anchors" / "gvg_history.json"
     if gvg_hist_p.is_file():
         try:
@@ -1482,14 +1521,39 @@ def _latest_gvg_results(state_dir: Path) -> dict[str, bool]:
                 for jid, ev_list in gh.items():
                     if not isinstance(ev_list, list):
                         continue
+                    jid_s = str(jid)
                     for idx_h, ev in enumerate(ev_list):
                         if not isinstance(ev, dict):
                             continue
                         pns = int(ev.get("packet_created_at_ns") or 0)
                         ts_k = str(ev.get("recorded_at") or "")
-                        per_judge_events[str(jid)].append(((pns, ts_k, 1, float(idx_h)), _eval_gvg_entry(ev)))
+                        pid_h = str(ev.get("packet_id") or "")
+                        rid_h = str(ev.get("run_id") or "")
+                        if pid_h:
+                            hist_packet_judges.add((pid_h, jid_s))
+                        if rid_h:
+                            hist_run_judges.add((rid_h, jid_s))
+                        per_judge_events[jid_s].append(((pns, 1, ts_k, float(idx_h)), _eval_gvg_entry(ev)))
         except Exception:
             pass
+
+    runs_dir = state_dir / "runs"
+    if runs_dir.is_dir():
+        for p in runs_dir.glob("*/gold_vs_gold_summary.json"):
+            try:
+                obj = json.loads(p.read_text(encoding="utf-8"))
+                pns = int(obj.get("packet_created_at_ns") or 0)
+                ts_k = str(obj.get("recorded_at") or run_timestamp_key(p.parent))
+                pid_s = str(obj.get("packet_id") or "")
+                rid_s = str(obj.get("run_id") or p.parent.name)
+                mt = p.stat().st_mtime
+                for jid, info in (obj.get("per_judge") or {}).items():
+                    jid_s = str(jid)
+                    if (pid_s and (pid_s, jid_s) in hist_packet_judges) or (rid_s and (rid_s, jid_s) in hist_run_judges):
+                        continue
+                    per_judge_events[jid_s].append(((pns, 0, ts_k, mt), _eval_gvg_entry(info)))
+            except Exception:
+                continue
 
     latest: dict[str, bool] = {}
     for jid, evs in per_judge_events.items():
@@ -2065,9 +2129,15 @@ def import_turing_verdicts(
             and not untriggered_turing_cases
             and not bool(shadow_stats and shadow_stats.get("overfit_warning"))
         )
-        # ALWAYS record the FULL exported packet population (not just partially evaluated subset!)
+        # Separate exported population (locked on failure) vs actually evaluated population (required to supersede prior failures)!
         exported_cids = sorted(key_obj.get("expected_case_ids") or sorted(seen_cids))
         exported_hashes = sorted({case_hashes[c] for c in exported_cids if case_hashes.get(c)})
+        t_judges_by_cid: dict[str, set[str]] = defaultdict(set)
+        for v in prim_stats["per_case_verdicts"]:
+            t_judges_by_cid[str(v["case_id"])].add(str(v["judge"]))
+        n_t_judges = len(prim_stats["judges"])
+        t_eval_cids = sorted(c for c, js in t_judges_by_cid.items() if n_t_judges > 0 and len(js) == n_t_judges)
+        t_eval_hashes = sorted({case_hashes[c] for c in t_eval_cids if case_hashes.get(c)})
         record_sandbox_evaluation(
             eff_sandbox,
             kind="turing",
@@ -2080,6 +2150,8 @@ def import_turing_verdicts(
             packet_created_at_ns=int(key_obj.get("created_at_ns") or 0),
             case_ids=exported_cids,
             source_hashes=exported_hashes,
+            evaluated_case_ids=t_eval_cids,
+            evaluated_source_hashes=t_eval_hashes,
             details={
                 "arm": evaluated_arm,
                 "turing_fool_rate": prim_stats["turing_fool_rate"],
@@ -2491,7 +2563,7 @@ def import_gold_vs_gold_verdicts(
             raise
         except Exception:
             pass
-    # Refuse replaying superseded or failed GVG packets BEFORE persisting any state!
+    # Refuse replaying superseded or failed GVG packets AND refuse reusing any run_id already owned in gvg_history.json by another packet!
     gvg_hist_p = state_dir / "anchors" / "gvg_history.json"
     gvg_hist: dict[str, list[dict[str, Any]]] = {}
     if gvg_hist_p.is_file():
@@ -2501,6 +2573,19 @@ def import_gold_vs_gold_verdicts(
                 gvg_hist = loaded_gh
         except Exception:
             gvg_hist = {}
+    for h_jid, h_evs in gvg_hist.items():
+        if not isinstance(h_evs, list):
+            continue
+        for ev in h_evs:
+            if not isinstance(ev, dict):
+                continue
+            ev_rid = str(ev.get("run_id") or "")
+            ev_pid = str(ev.get("packet_id") or "")
+            if ev_rid == run_id and (not cur_pid or ev_pid != cur_pid):
+                raise ValueError(
+                    f"Refusing to reuse Gold-vs-Gold run_id '{run_id}' already recorded in gvg_history.json "
+                    f"for judge '{h_jid}' (packet '{ev_pid}') with different packet '{cur_pid}'. Use a fresh --run-id."
+                )
     if cur_ns > 0:
         for jid in expected_judges:
             ev_list = list(gvg_hist.get(jid) or [])
@@ -3198,13 +3283,25 @@ def import_ab_verdicts(
     if eff_sandbox is not None:
         from sandbox import record_sandbox_evaluation
 
-        # ALWAYS record the FULL exported packet population (not just partially evaluated subset!)
+        # Separate exported population (locked on failure) vs actually evaluated population (required to supersede prior failures)!
         ab_exported_cids = sorted(key_obj.get("expected_case_ids") or sorted(seen_cids))
         ab_src_hashes = sorted(
             {
                 str(meta["source_sha256"])
                 for meta in kmap.values()
                 if meta.get("case_id") in ab_exported_cids and meta.get("source_sha256")
+            }
+        )
+        ab_judges_by_cid: dict[str, set[str]] = defaultdict(set)
+        for v in prim["per_case_verdicts"]:
+            ab_judges_by_cid[str(v["case_id"])].add(str(v["judge"]))
+        n_ab_judges = len(prim["judges"])
+        ab_eval_cids = sorted(c for c, js in ab_judges_by_cid.items() if n_ab_judges > 0 and len(js) == n_ab_judges)
+        ab_eval_hashes = sorted(
+            {
+                str(meta["source_sha256"])
+                for meta in kmap.values()
+                if meta.get("case_id") in ab_eval_cids and meta.get("source_sha256")
             }
         )
         record_sandbox_evaluation(
@@ -3219,6 +3316,8 @@ def import_ab_verdicts(
             packet_created_at_ns=int(key_obj.get("created_at_ns") or 0),
             case_ids=ab_exported_cids,
             source_hashes=ab_src_hashes,
+            evaluated_case_ids=ab_eval_cids,
+            evaluated_source_hashes=ab_eval_hashes,
             details={"arm_b_win_rate": prim["arm_b_win_rate"], "swap_consistency": prim["swap_consistency"], "telemetry_status": telemetry_status},
         )
 

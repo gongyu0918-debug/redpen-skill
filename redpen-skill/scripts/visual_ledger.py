@@ -620,8 +620,15 @@ def _render_docx_fallback(
             env=env,
         )
     pdfs = sorted(pages_dir.glob("*.pdf"))
-    if not pdfs:
-        return {"fallback_renderer": True, "ok": False, "returncode": proc.returncode or 1, "stderr": proc.stderr[:300]}
+    if proc.returncode != 0 or not pdfs:
+        return {
+            "fallback_renderer": True,
+            "ok": False,
+            "returncode": proc.returncode if proc.returncode != 0 else 1,
+            "stderr": (proc.stderr or proc.stdout).strip()[:300],
+            "measured_pages": 0,
+            "png_paths": [],
+        }
     pdf_path = pdfs[0]
     swift_script = Path(__file__).resolve().parent / "render_pdf_pages.swift"
     pages_text_json = pages_dir / "pages_text.json"
@@ -668,7 +675,18 @@ def _render_docx_fallback(
             ptxt = page_texts[idx - 1].strip() if idx - 1 < len(page_texts) else ""
             nel = len([ln for ln in ptxt.splitlines() if ln.strip()]) if text_extracted else None
             pages_meta.append({"page": idx, "file": norm_p.name, "orientation": "unknown", "text": ptxt, "non_empty_lines": nel})
-    pngs = sorted(str(p) for p in pages_dir.glob("page_*.png"))
+    _PNG_MAGIC_FB = b"\x89PNG\r\n\x1a\n"
+    valid_pngs: list[str] = []
+    for p in sorted(pages_dir.glob("page_*.png")):
+        try:
+            if p.is_file() and p.stat().st_size >= 64:
+                with p.open("rb") as fh:
+                    if fh.read(8) == _PNG_MAGIC_FB:
+                        valid_pngs.append(str(p))
+        except OSError:
+            continue
+    raw_png_count = len(list(pages_dir.glob("page_*.png")))
+    pngs = valid_pngs
     all_text = "\n".join(str(p.get("text") or p.get("text_preview") or "") for p in pages_meta)
     has_cjk_text = _docx_has_cjk_text(docx_path) or bool(re.search(r"[\u4e00-\u9fff]", all_text))
     font_report = inspect_pdf_fonts(pdf_path, has_cjk_text=has_cjk_text)
@@ -683,11 +701,12 @@ def _render_docx_fallback(
             anomalies.append(
                 f"orphan_tail_hint: page {last_p['page']} has only {last_p['non_empty_lines']} non-empty line(s)"
             )
+    fb_ok = bool(pngs) and sproc_rc == 0 and proc.returncode == 0 and len(pngs) == raw_png_count
     return {
-        "ok": bool(pngs) and sproc_rc == 0,
+        "ok": fb_ok,
         "fallback_renderer": True,
         "fontconfig_applied": fc_used is not None,
-        "returncode": sproc_rc,
+        "returncode": sproc_rc if fb_ok else (sproc_rc or proc.returncode or 1),
         "pdf_path": str(pdf_path),
         "dpi": dpi,
         "measured_pages": len(pngs),
@@ -792,12 +811,29 @@ def inspect_docx_artifact(
         pages_dir = out_dir / "pages"
         pages_dir.mkdir(parents=True, exist_ok=True)
         if render_cmd.strip():
-            # Remove stale render_manifest.json and stale PNGs so a crashing or non-JSON renderer can NEVER inherit old output!
+            # Remove stale render_manifest.json and stale top-level PNGs, and snapshot ANY nested pre-existing PNGs + filesystem-clock sentinel!
             manifest_p = pages_dir / "render_manifest.json"
             manifest_p.unlink(missing_ok=True)
             for stale_png in pages_dir.glob("*.png"):
                 stale_png.unlink(missing_ok=True)
+            pre_existing_pngs: dict[str, tuple[int, int]] = {}
+            for existing_p in pages_dir.rglob("*.png"):
+                try:
+                    st_e = existing_p.stat()
+                    pre_existing_pngs[str(existing_p.resolve())] = (st_e.st_mtime_ns, st_e.st_size)
+                except OSError:
+                    continue
             render_start_ns = time.time_ns()
+            sentinel_p = pages_dir / ".redpen_render_sentinel"
+            sentinel_mtime_ns = render_start_ns
+            try:
+                sentinel_p.write_bytes(b"")
+                sentinel_mtime_ns = sentinel_p.stat().st_mtime_ns
+            except OSError:
+                pass
+            finally:
+                sentinel_p.unlink(missing_ok=True)
+            fresh_floor_ns = min(render_start_ns, sentinel_mtime_ns) - 50_000_000
             rcmd = [
                 part.replace("{input}", str(docx_path)).replace("{out_dir}", str(pages_dir))
                 for part in shlex.split(render_cmd)
@@ -805,7 +841,6 @@ def inspect_docx_artifact(
             proc = subprocess.run(rcmd, cwd=str(target_repo), capture_output=True, text=True, encoding="utf-8", timeout=120)
 
             _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
-            pages_dir_res = pages_dir.resolve()
 
             def _is_valid_rendered_png(path_obj: Path) -> bool:
                 try:
@@ -817,11 +852,11 @@ def inspect_docx_artifact(
                     with path_obj.open("rb") as fh:
                         if fh.read(8) != _PNG_MAGIC:
                             return False
-                    try:
-                        path_obj.resolve().relative_to(pages_dir_res)
-                        return True
-                    except ValueError:
-                        return st.st_mtime_ns >= (render_start_ns - 50_000_000)
+                    res_str = str(path_obj.resolve())
+                    prev_sig = pre_existing_pngs.get(res_str)
+                    if prev_sig is not None and prev_sig == (st.st_mtime_ns, st.st_size):
+                        return False
+                    return st.st_mtime_ns >= fresh_floor_ns
                 except OSError:
                     return False
 

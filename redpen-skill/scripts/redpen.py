@@ -55,7 +55,7 @@ from corpus_conveyor import (  # noqa: E402
 )
 from corpus_gate import run_corpus_gate, run_script_audit_bench  # noqa: E402
 from latency_ux import extract_latency_records  # noqa: E402
-from ledger import load_validated_verdicts, score_calibration, summarize_verdicts  # noqa: E402
+from ledger import NON_REAL_CARRIERS, load_validated_verdicts, score_calibration, summarize_verdicts  # noqa: E402
 from open_diff import compare_checklist_vs_open  # noqa: E402
 from reconstruct import (  # noqa: E402
     export_ab_blind_packet,
@@ -552,7 +552,7 @@ def _load_history_runs(history_dir: Path | None, rubric_map: dict[str, dict[str,
                     try:
                         for ov in load_jsonl(opn_p):
                             if any(
-                                f.get("recommended_carrier") not in ("false_positive", "out_of_scope", "renderer_artifact")
+                                f.get("recommended_carrier") not in NON_REAL_CARRIERS
                                 and f.get("severity") in ("P0", "P1")
                                 for f in (ov.get("findings") or [])
                             ):
@@ -590,14 +590,35 @@ def cmd_ledger(args: argparse.Namespace) -> int:
             governance=cfg["governance"],
             skipped_history_runs=skipped,
         )
-        # Also honor open-dirty current/historical runs (parity with audit-import stop_signal!)
+        # Also honor open-dirty current/historical runs AND append-only audit_round_history.jsonl (100% parity with audit-import stop_signal!)
+        round_hist_p = state_dir / "anchors" / "audit_round_history.jsonl"
+        prior_round_dirty = False
+        cur_run_id = jsonl_path.parent.name
+        if round_hist_p.is_file():
+            try:
+                rh_rows = load_jsonl(round_hist_p)
+                for hrec in rh_rows:
+                    if int(hrec.get("open_p01_findings") or 0) > 0 or hrec.get("dual_channel_complete") is False:
+                        open_dirty.add(str(hrec.get("run_id") or ""))
+                # Check if the round immediately preceding the latest recorded entry (or latest entry if not yet matching cur_run_id) was dirty
+                if len(rh_rows) >= 2 and str(rh_rows[-1].get("run_id") or "") == cur_run_id:
+                    prev_rec = rh_rows[-2]
+                    if int(prev_rec.get("open_p01_findings") or 0) > 0 or prev_rec.get("dual_channel_complete") is False:
+                        prior_round_dirty = True
+                elif rh_rows and str(rh_rows[-1].get("run_id") or "") != cur_run_id:
+                    last_rec = rh_rows[-1]
+                    if int(last_rec.get("open_p01_findings") or 0) > 0 or last_rec.get("dual_channel_complete") is False:
+                        prior_round_dirty = True
+            except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                prior_round_dirty = True
+
         cur_open_dirty = False
         cur_opn_p = jsonl_path.parent / "open_verdicts.jsonl"
         if cur_opn_p.is_file():
             try:
                 for ov in load_jsonl(cur_opn_p):
                     if any(
-                        f.get("recommended_carrier") not in ("false_positive", "out_of_scope", "renderer_artifact")
+                        f.get("recommended_carrier") not in NON_REAL_CARRIERS
                         and f.get("severity") in ("P0", "P1")
                         for f in (ov.get("findings") or [])
                     ):
@@ -605,17 +626,26 @@ def cmd_ledger(args: argparse.Namespace) -> int:
                         break
             except (OSError, ValueError, TypeError, json.JSONDecodeError):
                 cur_open_dirty = True
+        cur_sum_p = jsonl_path.parent / "draft_audit_summary.json"
+        if not cur_open_dirty and cur_sum_p.is_file():
+            try:
+                cur_so = json.loads(cur_sum_p.read_text(encoding="utf-8"))
+                if int(cur_so.get("open_p01_findings") or 0) > 0 or cur_so.get("dual_channel_complete") is False:
+                    cur_open_dirty = True
+            except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                cur_open_dirty = True
         if cur_open_dirty:
             rep["clean_tail_rounds"] = 0
             rep["stop_signal"] = False
-        elif open_dirty and rep.get("clean_tail_rounds", 0) > 1:
+        elif (open_dirty or prior_round_dirty) and rep.get("clean_tail_rounds", 0) > 1:
             adj_tail = 1
-            for h_name, _ in reversed(history):
-                if h_name in open_dirty:
-                    break
-                adj_tail += 1
-                if adj_tail >= int(rep.get("clean_tail_rounds") or 0):
-                    break
+            if not prior_round_dirty:
+                for h_name, _ in reversed(history):
+                    if h_name in open_dirty:
+                        break
+                    adj_tail += 1
+                    if adj_tail >= int(rep.get("clean_tail_rounds") or 0):
+                        break
             if adj_tail < int(rep.get("clean_tail_rounds") or 0):
                 rep["clean_tail_rounds"] = adj_tail
                 stop_thresh = int((cfg.get("governance") or {}).get("stop_signal_clean_rounds", 2))
@@ -1102,16 +1132,21 @@ def cmd_audit_export(args: argparse.Namespace) -> int:
         meta = ds_map.get(cid) or {}
         live_raw_hash = ""
         live_stripped_hash = ""
-        if meta.get("reference_text"):
+        live_has_substantive_source = False
+        if meta.get("reference_text") is not None and str(meta.get("reference_text")) != "":
             raw_ref = str(meta["reference_text"])
-            live_raw_hash = canonical_text_hash(raw_ref)
-            live_stripped_hash = canonical_text_hash(strip_web_chrome(raw_ref))
+            if strip_web_chrome(raw_ref).strip():
+                live_has_substantive_source = True
+                live_raw_hash = canonical_text_hash(raw_ref)
+                live_stripped_hash = canonical_text_hash(strip_web_chrome(raw_ref))
         elif meta.get("source_file"):
             sf_p = Path(str(meta["source_file"])).expanduser()
             if sf_p.is_file():
                 raw_ref = sf_p.read_text(encoding="utf-8", errors="ignore")
-                live_raw_hash = canonical_text_hash(raw_ref)
-                live_stripped_hash = canonical_text_hash(strip_web_chrome(raw_ref))
+                if strip_web_chrome(raw_ref).strip():
+                    live_has_substantive_source = True
+                    live_raw_hash = canonical_text_hash(raw_ref)
+                    live_stripped_hash = canonical_text_hash(strip_web_chrome(raw_ref))
             elif is_sb_bound:
                 raise FileNotFoundError(
                     f"Source file for dataset case '{cid}' is missing on sandbox-bound audit-export: {sf_p}"
@@ -1122,12 +1157,13 @@ def cmd_audit_export(args: argparse.Namespace) -> int:
                 f"Source file content drifted from frozen dataset source_sha256 for {cid} "
                 f"({stored_sha[:12]} != {live_stripped_hash[:12]}). Re-extract holdout before running audit-export."
             )
+        empty_hash = canonical_text_hash("")
         src_hash = stored_sha or live_stripped_hash or live_raw_hash
         if is_sb_bound:
-            # Sandbox-bound audits MUST carry authentic source evidence (reference_text or existing source_file), NEVER fall back to dirty_brief!
-            if not live_raw_hash:
+            # Sandbox-bound audits MUST carry authentic non-empty source evidence (never empty/whitespace or dirty_brief fallback)!
+            if not live_has_substantive_source or not src_hash or src_hash == empty_hash:
                 raise ValueError(
-                    f"Refusing sandbox-bound audit-export: dataset case '{cid}' lacks an accessible source_file or reference_text."
+                    f"Refusing sandbox-bound audit-export: dataset case '{cid}' lacks non-empty source_file or reference_text."
                 )
         elif not src_hash and meta.get("dirty_brief"):
             src_hash = canonical_text_hash(str(meta["dirty_brief"]))
