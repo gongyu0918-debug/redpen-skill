@@ -1,16 +1,35 @@
-"""Offline external ground-truth anchor: blind extract/draft/AB/Turing/Gold-vs-Gold packets & Goodhart guards (zero APIs)."""
+"""Offline external ground-truth anchor: sharded blind extract/draft/AB/Turing/Gold-vs-Gold packets & Goodhart guards."""
 from __future__ import annotations
 
+from collections import defaultdict
 import json
 from pathlib import Path
 import random
 import re
 from typing import Any
 
-from .calibrator import _is_cjk_heavy, strip_web_chrome
-from .common import append_jsonl, infer_family_from_judge_id, load_json_rows_tolerant, load_jsonl, utc_now_iso, write_json
+from .calibrator import _chunk_list, _is_cjk_heavy, strip_web_chrome
+from .common import (
+    append_jsonl,
+    group_verdict_sources,
+    infer_family_from_judge_id,
+    is_retest_run_id,
+    load_json_rows_tolerant,
+    load_jsonl,
+    make_packet_id,
+    packet_private_dir,
+    resolve_packet_key_file,
+    utc_now_iso,
+    write_json,
+)
 
-_FACT_TOKEN_RE = re.compile(r"\d+(?:\.\d+)?%?")
+_FACT_NUM_RE = re.compile(r"\d{1,3}(?:,\d{3})+(?:\.\d+)?%?|\d+(?:\.\d+)?%?")
+_FACT_WORD_RE = re.compile(r"[A-Za-z][A-Za-z0-9_#./-]{3,}|[\u4e00-\u9fff]{2,8}")
+_FACT_STOPWORDS = {
+    "the", "and", "for", "with", "from", "that", "this", "into", "were", "have", "been",
+    "date", "time", "window", "impact", "cause", "root", "follow", "owner", "due", "items",
+    "mitigation", "recovery", "total", "amount", "line", "must", "should", "within", "during",
+}
 _TURING_META_LINE_RE = re.compile(
     r"^(?:Document\s*ID|Ref(?:erence)?\s*No\.?|Published|Updated|Date|Author|Source|File\s*No\.?)\s*[:：]",
     re.I,
@@ -50,6 +69,12 @@ ACADEMIC_TURING_CATEGORIES = [
     "source_carrier_artifact",
     "other_academic_gap",
 ]
+
+
+def _maybe_slice(text: str, max_doc_chars: int) -> tuple[str, bool]:
+    if max_doc_chars and max_doc_chars > 0 and len(text) > max_doc_chars:
+        return text[:max_doc_chars], True
+    return text, False
 
 
 def record_reconstruct_run(
@@ -141,7 +166,7 @@ def summarize_turing_runs(ledger_path: Path) -> dict[str, Any]:
 
 
 def paired_bootstrap_win_ci(outcomes: list[float], *, n_boot: int = 1000, seed: int = 42) -> list[float]:
-    """Compute 95% percentile bootstrap CI over per-item scores in {0.0, 0.5, 1.0}."""
+    """Compute 95% percentile bootstrap CI over independent per-case means in [0.0, 1.0]."""
     if not outcomes:
         return [0.0, 1.0]
     rng = random.Random(seed)
@@ -157,23 +182,46 @@ def paired_bootstrap_win_ci(outcomes: list[float], *, n_boot: int = 1000, seed: 
 
 
 def _fact_token_recall(draft: str, must_preserve_facts: list[str]) -> float | None:
-    """Measure retention of critical numbers/percentages/named facts from the source brief."""
+    """Measure retention of critical numbers (comma-normalized) and named content tokens from source facts."""
     if not must_preserve_facts:
         return None
-    tokens: list[str] = []
-    for f in must_preserve_facts:
-        nums = _FACT_TOKEN_RE.findall(str(f))
-        if nums:
-            tokens.extend(nums)
-        else:
-            s = str(f).strip()
-            if len(s) >= 2:
-                tokens.append(s[:14])
-    uniq = list(dict.fromkeys(tokens))
-    if not uniq:
+    draft_low = (draft or "").lower()
+    draft_nocomma = re.sub(r"(?<=\d),(?=\d{3}\b)", "", draft_low)
+
+    checks: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for raw_f in must_preserve_facts:
+        s = str(raw_f or "").strip()
+        if not s:
+            continue
+        nums = _FACT_NUM_RE.findall(s)
+        for num in nums:
+            norm = num.replace(",", "").lower()
+            if norm not in seen:
+                seen.add(norm)
+                checks.append(("num", norm))
+        # Also retain distinctive entity/content tokens so facts with a single digit aren't reduced to just that digit
+        words = [
+            w.lower()
+            for w in _FACT_WORD_RE.findall(s)
+            if w.lower() not in _FACT_STOPWORDS and not w.isdigit()
+        ]
+        # Keep up to 2 most specific (longest) non-stopword tokens per fact entry
+        for w in sorted(dict.fromkeys(words), key=len, reverse=True)[: (1 if nums else 2)]:
+            if w not in seen:
+                seen.add(w)
+                checks.append(("word", w))
+
+    if not checks:
         return None
-    hits = sum(1 for tok in uniq if tok in draft)
-    return round(hits / len(uniq), 4)
+    hits = 0
+    for kind, tok in checks:
+        if kind == "num":
+            if re.search(rf"(?<![0-9]){re.escape(tok)}(?![0-9])", draft_nocomma):
+                hits += 1
+        elif tok in draft_low:
+            hits += 1
+    return round(hits / len(checks), 4)
 
 
 def normalize_for_turing_pair(text: str) -> str:
@@ -262,18 +310,25 @@ def evaluate_length_guard(
 def detect_reward_hacking(
     *,
     arm_b: str,
-    arm_a_avg_ref_reads: float,
-    arm_b_avg_ref_reads: float,
+    arm_a_avg_ref_reads: float | None,
+    arm_b_avg_ref_reads: float | None,
     arm_a_avg_fact_token_recall: float | None,
     arm_b_avg_fact_token_recall: float | None,
     arm_b_vs_a_length_ratio: float | None,
     arm_b_vs_gold_length_ratio: float | None,
     win_rate_b: float,
     latency_delta_sec: float | None,
+    length_guard: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Detect Goodhart reward-hacking (rule chilling shrinkage, reference skipping, fact loss)."""
+    """Detect Goodhart reward-hacking (rule chilling shrinkage, reference skipping, bloat, fact loss)."""
     flags: list[str] = []
-    if arm_b != "bare" and arm_a_avg_ref_reads > 0 and arm_b_avg_ref_reads == 0:
+    if (
+        arm_b != "bare"
+        and arm_a_avg_ref_reads is not None
+        and arm_b_avg_ref_reads is not None
+        and arm_a_avg_ref_reads > 0
+        and arm_b_avg_ref_reads == 0
+    ):
         flags.append("SKIPPED_REFERENCES: arm_b stopped loading skill reference files")
     if arm_b_avg_fact_token_recall is not None and arm_b_avg_fact_token_recall < 0.85:
         flags.append(f"LOW_FACT_RETENTION: arm_b fact recall={arm_b_avg_fact_token_recall} (<0.85)")
@@ -289,6 +344,9 @@ def detect_reward_hacking(
         flags.append(f"TIMID_SHRINKAGE_VS_ARM_A: ratio={arm_b_vs_a_length_ratio} with win_rate={win_rate_b}")
     if arm_b_vs_gold_length_ratio is not None and arm_b_vs_gold_length_ratio < 0.65:
         flags.append(f"TIMID_SHRINKAGE_VS_GOLD: ratio={arm_b_vs_gold_length_ratio} (<0.65)")
+    if length_guard and length_guard.get("flag"):
+        if length_guard["flag"] not in flags:
+            flags.append(length_guard["flag"])
     if (
         latency_delta_sec is not None
         and latency_delta_sec <= -25.0
@@ -412,44 +470,66 @@ def harvest_turing_clues(verdicts: list[dict[str, Any]], *, domain: str = "") ->
     }
 
 
-def _resolve_priv_file(packet_dir: Path, filename: str) -> Path:
-    priv = packet_dir / "private" / filename
-    if priv.is_file():
-        return priv
-    return packet_dir / filename
-
-
-def export_extract_packet(doc_specs: list[dict[str, str]], *, out_dir: Path) -> dict[str, Any]:
-    """Export unmodified source documents into blind/ with metadata isolated in private/."""
+def export_extract_packet(
+    doc_specs: list[dict[str, str]],
+    *,
+    state_dir: Path,
+    out_dir: Path,
+    shard_size: int = 4,
+    max_doc_chars: int = 0,
+) -> dict[str, Any]:
+    """Export full (untruncated by default) source docs into sharded blind/ with metadata locked in state_dir."""
+    packet_id = make_packet_id("extract")
+    priv_dir = packet_private_dir(state_dir, packet_id)
     blind_dir = out_dir / "blind"
-    priv_dir = out_dir / "private"
-    blind_dir.mkdir(parents=True, exist_ok=True)
+    shards_dir = blind_dir / "shards"
+    shards_dir.mkdir(parents=True, exist_ok=True)
     priv_dir.mkdir(parents=True, exist_ok=True)
+
     source_docs: list[dict[str, Any]] = []
     meta_map: dict[str, dict[str, Any]] = {}
     for idx, spec in enumerate(doc_specs, 1):
         p = Path(spec["text_file"]).expanduser().resolve()
         raw = strip_web_chrome(p.read_text(encoding="utf-8")).strip()
+        exported_txt, was_trunc = _maybe_slice(raw, max_doc_chars)
         genre = spec.get("genre") or "document"
         cid = spec.get("case_id") or f"REC_{idx:02d}"
-        source_docs.append({"case_id": cid, "genre": genre, "text": raw[:6000]})
+        source_docs.append({"case_id": cid, "genre": genre, "text": exported_txt})
         meta_map[cid] = {
             "case_id": cid,
             "genre": genre,
             "source_file": str(p),
-            "reference_chars": len(raw),
+            "reference_chars": len(exported_txt),
+            "original_chars": len(raw),
+            "truncated": was_trunc,
         }
-    write_json(blind_dir / "extract_source_packet.json", {"doc_count": len(source_docs), "docs": source_docs})
-    write_json(priv_dir / "extract_meta.json", {"docs": meta_map})
+
+    chunks = _chunk_list(source_docs, shard_size)
+    shard_files: list[str] = []
+    for s_idx, ch in enumerate(chunks, 1):
+        sf = shards_dir / f"shard_{s_idx:02d}.json"
+        write_json(sf, {"shard_index": s_idx, "total_shards": len(chunks), "doc_count": len(ch), "docs": ch})
+        shard_files.append(str(sf))
+
+    if len(chunks) <= 1:
+        write_json(blind_dir / "extract_source_packet.json", {"doc_count": len(source_docs), "docs": source_docs})
+    else:
+        write_json(
+            blind_dir / "extract_source_packet.json",
+            {"sharded": True, "total_shards": len(chunks), "doc_count": len(source_docs), "shards": [f"shards/shard_{i:02d}.json" for i in range(1, len(chunks) + 1)]},
+        )
+
+    write_json(out_dir / "packet_ref.json", {"packet_id": packet_id, "kind": "extract"})
+    write_json(priv_dir / "extract_meta.json", {"packet_id": packet_id, "docs": meta_map})
     prompt_md = f"""# TrueGauge Dirty-Brief Extraction Packet (Host Subagent)
 
-- Source documents: `{len(source_docs)}`
-- Read `extract_source_packet.json` and reverse-engineer each document into structure-free, messy factual working notes so a writer can reconstruct it from scratch without seeing the original.
-- **Rules**:
-  1. Preserve every real number, date, entity name, constraint, and core objective.
+- Source documents: `{len(source_docs)}` | Shards: `{len(chunks)}`
+- Process one shard (`shards/shard_XX.json`) per fresh call so long documents never truncate.
+- Reverse-engineer each document into structure-free, messy factual working notes so a writer can reconstruct it from scratch without seeing the original:
+  1. Preserve every real number, date, entity name, constraint, and core objective across the entire document.
   2. Never copy headings, section order, or polished phrasing from the original — scramble bullet order into plain fragmented notes.
   3. Provide one natural one-sentence drafting instruction (`user_prompt`) and list key verifiable facts/numbers in `must_preserve_facts`.
-- **Output**: Write a valid JSON array to `extracted_briefs.json` (or output ONLY the JSON array directly if read-only):
+- **Output**: Write a valid JSON array to `extracted_briefs_XX.json` (or print ONLY the JSON array directly if read-only):
 
 ```json
 [
@@ -464,44 +544,51 @@ def export_extract_packet(doc_specs: list[dict[str, str]], *, out_dir: Path) -> 
 """
     (blind_dir / "extract_prompt.md").write_text(prompt_md, encoding="utf-8")
     return {
+        "packet_id": packet_id,
         "exported_docs": len(source_docs),
+        "shard_count": len(chunks),
         "blind_dir": str(blind_dir),
         "packet_file": str(blind_dir / "extract_source_packet.json"),
+        "shard_files": shard_files,
         "prompt_file": str(blind_dir / "extract_prompt.md"),
-        "meta_file": str(priv_dir / "extract_meta.json"),
+        "meta_location": "isolated_in_state_dir",
     }
 
 
 def import_extracted_briefs(
     *,
+    state_dir: Path,
     packet_dir: Path,
-    briefs_json: Path,
+    briefs_paths: list[Path],
     out_path: Path,
     extractor_id: str = "host_model",
 ) -> dict[str, Any]:
-    """Assemble standard reconstruction holdout dataset from host-extracted dirty briefs."""
-    meta_obj = json.loads(_resolve_priv_file(packet_dir, "extract_meta.json").read_text(encoding="utf-8"))
+    """Assemble standard reconstruction holdout dataset from 1 or more host-extracted dirty-brief shard files."""
+    meta_path = resolve_packet_key_file(state_dir, packet_dir, "extract_meta.json")
+    meta_obj = json.loads(meta_path.read_text(encoding="utf-8"))
     meta_map = meta_obj.get("docs") or {}
-    rows_in = load_json_rows_tolerant(briefs_json)
     items: list[dict[str, Any]] = []
     seen: set[str] = set()
-    for row in rows_in:
-        cid = str(row.get("case_id") or "")
-        if cid not in meta_map or cid in seen or not row.get("dirty_brief"):
-            continue
-        seen.add(cid)
-        m = meta_map[cid]
-        items.append(
-            {
-                "case_id": cid,
-                "genre": m["genre"],
-                "source_file": m["source_file"],
-                "user_prompt": str(row.get("user_prompt") or f"Draft a {m['genre']} from these notes:"),
-                "dirty_brief": str(row["dirty_brief"]),
-                "must_preserve_facts": list(row.get("must_preserve_facts") or []),
-                "reference_chars": int(m["reference_chars"]),
-            }
-        )
+    for bp in briefs_paths:
+        rows_in = load_json_rows_tolerant(bp)
+        for row in rows_in:
+            cid = str(row.get("case_id") or "")
+            if cid not in meta_map or cid in seen or not row.get("dirty_brief"):
+                continue
+            seen.add(cid)
+            m = meta_map[cid]
+            items.append(
+                {
+                    "case_id": cid,
+                    "genre": m["genre"],
+                    "source_file": m["source_file"],
+                    "user_prompt": str(row.get("user_prompt") or f"Draft a {m['genre']} from these notes:"),
+                    "dirty_brief": str(row["dirty_brief"]),
+                    "must_preserve_facts": list(row.get("must_preserve_facts") or []),
+                    "reference_chars": int(m["reference_chars"]),
+                    "truncated": bool(m.get("truncated", False)),
+                }
+            )
     items.sort(key=lambda x: x["case_id"])
     dataset = {
         "schema_version": "1.0",
@@ -511,29 +598,43 @@ def import_extracted_briefs(
         "docs": items,
     }
     write_json(out_path, dataset)
-    return {"dataset_file": str(out_path), "extracted": len(items), "expected": len(meta_map)}
+    missing = sorted(set(meta_map) - seen)
+    return {
+        "dataset_file": str(out_path),
+        "extracted": len(items),
+        "expected": len(meta_map),
+        "complete": len(missing) == 0 and len(meta_map) > 0,
+        "missing_case_ids": missing,
+    }
 
 
 def export_draft_packet(*, dataset_path: Path, out_dir: Path) -> dict[str, Any]:
-    """Export blind drafting briefs (without original reference texts) so host writer subagents draft arm_a / arm_b."""
+    """Export per-case blind drafting briefs (without source_file, reference_chars, or answer keys) for 1-case-per-session drafting."""
     dataset = json.loads(dataset_path.read_text(encoding="utf-8"))
     docs = dataset.get("docs") or []
-    out_dir.mkdir(parents=True, exist_ok=True)
-    briefs = [
-        {
+    cases_dir = out_dir / "cases"
+    cases_dir.mkdir(parents=True, exist_ok=True)
+    briefs = []
+    case_files: list[str] = []
+    for d in docs:
+        entry = {
             "case_id": d["case_id"],
             "genre": d.get("genre") or "document",
             "user_prompt": d.get("user_prompt") or "",
             "dirty_brief": d.get("dirty_brief") or "",
         }
-        for d in docs
-    ]
-    write_json(out_dir / "draft_briefs_packet.json", {"doc_count": len(briefs), "briefs": briefs})
+        briefs.append(entry)
+        cf = cases_dir / f"{d['case_id']}.json"
+        write_json(cf, entry)
+        case_files.append(str(cf))
+    write_json(out_dir / "draft_briefs_packet.json", {"doc_count": len(briefs), "cases": [f"cases/{b['case_id']}.json" for b in briefs], "briefs": briefs})
     prompt_md = f"""# TrueGauge Blind Reconstruction Drafting Packet (Host Writer Subagent)
 
-- Cases: `{len(briefs)}`
-- Read `draft_briefs_packet.json`. Draft one complete, publication-ready document per `case_id` using ONLY the given `user_prompt` and `dirty_brief` (plus the target skill's `SKILL.md` & `references/` if you are drafting a skill arm; do NOT read any external original documents or search the web).
-- **Output**: Write a JSON array to `arm_<name>_drafts.json` (or print ONLY the JSON array if read-only):
+- Total cases: `{len(briefs)}` (`cases/<case_id>.json`)
+- **Recommended Scale Discipline**: Draft **ONE case per fresh writer subagent call** (`cases/REC_01.json`, `cases/REC_02.json`, ...) so long drafts never hit output token caps and different genres never cross-contaminate reference reads.
+- Read ONLY your assigned `cases/<case_id>.json` plus the assigned skill arm (`arm_a_baseline/` or `arm_b_candidate/`). NEVER read `holdout.json`, external original documents, or search the web.
+- Do NOT invent `wall_sec` — if timing is tracked, measure elapsed seconds externally on the host side and supply it via `draft-import` or a host wrapper.
+- **Output**: Write a JSON object (or 1-element array) to `arm_<name>_<case_id>.json` (or print ONLY the JSON directly if read-only):
 
 ```json
 [
@@ -541,8 +642,7 @@ def export_draft_packet(*, dataset_path: Path, out_dir: Path) -> dict[str, Any]:
     "case_id": "REC_01",
     "draft": "Complete finished document text...",
     "skill_triggered": true,
-    "ref_reads": ["SKILL.md", "references/example.md"],
-    "wall_sec": 18.5
+    "ref_reads": ["SKILL.md", "references/example.md"]
   }}
 ]
 ```
@@ -550,49 +650,54 @@ def export_draft_packet(*, dataset_path: Path, out_dir: Path) -> dict[str, Any]:
     (out_dir / "draft_prompt.md").write_text(prompt_md, encoding="utf-8")
     return {
         "exported_briefs": len(briefs),
+        "cases_dir": str(cases_dir),
+        "case_files": case_files,
         "packet_file": str(out_dir / "draft_briefs_packet.json"),
         "prompt_file": str(out_dir / "draft_prompt.md"),
     }
 
 
-def _load_arm_drafts_map(path: Path) -> tuple[dict[str, str], dict[str, dict[str, Any]]]:
-    raw_txt = path.read_text(encoding="utf-8").strip()
-    try:
-        parsed = json.loads(raw_txt)
-        if isinstance(parsed, dict) and all(isinstance(v, str) for v in parsed.values()):
-            return dict(parsed), {k: {"chars": len(v)} for k, v in parsed.items()}
-    except json.JSONDecodeError:
-        pass
-    rows = load_json_rows_tolerant(path)
+def _load_arm_drafts_files(paths: list[Path]) -> tuple[dict[str, str], dict[str, dict[str, Any]]]:
     drafts_map: dict[str, str] = {}
     tel_map: dict[str, dict[str, Any]] = {}
-    for r in rows:
-        cid = str(r.get("case_id") or "")
-        txt = str(r.get("draft") or r.get("text") or "").strip()
-        if not cid or not txt:
+    for path in paths:
+        if not path.is_file():
             continue
-        drafts_map[cid] = txt
-        tel_map[cid] = {
-            "chars": len(txt),
-            "wall_sec": r.get("wall_sec"),
-            "skill_triggered": r.get("skill_triggered"),
-            "ref_reads": r.get("ref_reads") if isinstance(r.get("ref_reads"), list) else None,
-        }
+        raw_txt = path.read_text(encoding="utf-8").strip()
+        try:
+            parsed = json.loads(raw_txt)
+            if isinstance(parsed, dict) and parsed and all(isinstance(v, str) for v in parsed.values()):
+                for k, v in parsed.items():
+                    drafts_map[k] = v
+                    tel_map[k] = {"chars": len(v)}
+                continue
+        except json.JSONDecodeError:
+            pass
+        rows = load_json_rows_tolerant(path)
+        for r in rows:
+            cid = str(r.get("case_id") or "")
+            txt = str(r.get("draft") or r.get("text") or "").strip()
+            if not cid or not txt:
+                continue
+            drafts_map[cid] = txt
+            tel_map[cid] = {
+                "chars": len(txt),
+                "wall_sec": r.get("wall_sec"),
+                "skill_triggered": r.get("skill_triggered"),
+                "ref_reads": r.get("ref_reads") if isinstance(r.get("ref_reads"), list) else None,
+            }
     return drafts_map, tel_map
 
 
 def import_drafts_bundle(
     *,
-    arm_a_json: Path | None,
-    arm_b_json: Path,
+    arm_a_paths: list[Path],
+    arm_b_paths: list[Path],
     out_path: Path,
 ) -> dict[str, Any]:
-    """Merge host-generated arm_a (optional) and arm_b drafts into standard drafts.json + telemetry.json."""
-    b_map, b_tel = _load_arm_drafts_map(arm_b_json)
-    a_map: dict[str, str] = {}
-    a_tel: dict[str, dict[str, Any]] = {}
-    if arm_a_json is not None and arm_a_json.is_file():
-        a_map, a_tel = _load_arm_drafts_map(arm_a_json)
+    """Merge 1 or more per-case/batch host-generated arm_a and arm_b draft files into drafts.json + telemetry.json."""
+    b_map, b_tel = _load_arm_drafts_files(arm_b_paths)
+    a_map, a_tel = _load_arm_drafts_files(arm_a_paths) if arm_a_paths else ({}, {})
 
     cids = sorted(set(b_map) | set(a_map))
     drafts_out: dict[str, dict[str, str]] = {}
@@ -657,38 +762,46 @@ def _prepare_turing_pairs(
 
 def export_turing_blind_packet(
     *,
+    state_dir: Path,
     dataset_path: Path,
     drafts_path: Path,
     arm: str = "arm_b",
     out_dir: Path,
     domain: str = "",
     max_pairs: int = 0,
+    shard_size: int = 4,
+    max_doc_chars: int = 0,
 ) -> dict[str, Any]:
-    """Export symmetrically de-artifacted blind AB/BA packet for host-harness Turing judging."""
+    """Export sharded, symmetrically de-artifacted blind AB/BA packet with keys isolated in state_dir."""
     pairs, skipped = _prepare_turing_pairs(dataset_path, drafts_path, arm=arm)
     if max_pairs > 0:
         pairs = pairs[:max_pairs]
+
+    packet_id = make_packet_id("turing")
+    priv_dir = packet_private_dir(state_dir, packet_id)
     blind_dir = out_dir / "blind"
-    priv_dir = out_dir / "private"
-    blind_dir.mkdir(parents=True, exist_ok=True)
+    shards_dir = blind_dir / "shards"
+    shards_dir.mkdir(parents=True, exist_ok=True)
     priv_dir.mkdir(parents=True, exist_ok=True)
 
     blind_items: list[dict[str, Any]] = []
     answer_key: dict[str, dict[str, Any]] = {}
     for idx, p in enumerate(pairs, 1):
+        gold_s, _ = _maybe_slice(p["gold_text"], max_doc_chars)
+        skill_s, _ = _maybe_slice(p["skill_text"], max_doc_chars)
         for order in ("AB", "BA"):
             pid = f"P{idx:02d}_{order}"
-            da = p["gold_text"] if order == "AB" else p["skill_text"]
-            db = p["skill_text"] if order == "AB" else p["gold_text"]
-            blind_items.append({"pair_id": pid, "genre": p["genre"], "doc_a": da[:6000], "doc_b": db[:6000]})
+            da = gold_s if order == "AB" else skill_s
+            db = skill_s if order == "AB" else gold_s
+            blind_items.append({"pair_id": pid, "genre": p["genre"], "doc_a": da, "doc_b": db})
             answer_key[pid] = {
                 "case_id": p["case_id"],
                 "genre": p["genre"],
                 "order": order,
                 "gold_slot": "A" if order == "AB" else "B",
-                "skill_chars": len(p["skill_text"]),
-                "gold_chars": len(p["gold_text"]),
-                "fact_token_recall": _fact_token_recall(p["skill_text"], p["must_preserve_facts"])
+                "skill_chars": len(skill_s),
+                "gold_chars": len(gold_s),
+                "fact_token_recall": _fact_token_recall(skill_s, p["must_preserve_facts"])
                 if p["must_preserve_facts"]
                 else None,
             }
@@ -696,13 +809,25 @@ def export_turing_blind_packet(
     dom = (domain or "").strip().lower() or "general_writing"
     is_ac = "academic" in dom
     cats = ACADEMIC_TURING_CATEGORIES if is_ac else GENERAL_TURING_CATEGORIES
-    write_json(
-        blind_dir / "turing_blind_packet.json",
-        {"domain": dom, "pair_count": len(pairs), "total_ab_ba_items": len(blind_items), "items": blind_items},
-    )
+
+    # Keep AB & BA of each pair together inside the same shard (shard_size pairs = shard_size*2 items)
+    item_chunks = _chunk_list(blind_items, max(2, shard_size * 2) if shard_size > 0 else 0)
+    shard_files: list[str] = []
+    for s_idx, ch in enumerate(item_chunks, 1):
+        sf = shards_dir / f"shard_{s_idx:02d}.json"
+        write_json(sf, {"domain": dom, "shard_index": s_idx, "total_shards": len(item_chunks), "items": ch})
+        shard_files.append(str(sf))
+
+    if len(item_chunks) <= 1:
+        write_json(blind_dir / "turing_blind_packet.json", {"domain": dom, "pair_count": len(pairs), "total_ab_ba_items": len(blind_items), "items": blind_items})
+    else:
+        write_json(blind_dir / "turing_blind_packet.json", {"domain": dom, "sharded": True, "pair_count": len(pairs), "total_shards": len(item_chunks), "shards": [f"shards/shard_{i:02d}.json" for i in range(1, len(item_chunks) + 1)]})
+
+    write_json(out_dir / "packet_ref.json", {"packet_id": packet_id, "kind": "turing"})
     write_json(
         priv_dir / "answer_key.json",
         {
+            "packet_id": packet_id,
             "domain": dom,
             "dataset": str(dataset_path),
             "drafts_json": str(drafts_path),
@@ -718,11 +843,11 @@ def export_turing_blind_packet(
     )
     prompt_md = f"""# TrueGauge Paired Turing Blind Evaluation Packet (Host Reviewer)
 
-- Domain: `{dom}` | Pairs: `{len(pairs)}` (`{len(blind_items)}` AB/BA swapped items)
-- **Strict Isolation**: Read ONLY `turing_blind_packet.json`. Do NOT read `answer_key.json` or any target skill files, and do NOT browse the web.
+- Domain: `{dom}` | Pairs: `{len(pairs)}` (`{len(blind_items)}` AB/BA items across `{len(item_chunks)}` shard(s))
+- **Strict Isolation**: Read ONLY your assigned shard JSON inside `blind/`. Never read skill files or browse the web.
 - Both texts have been symmetrically stripped of web chrome, headers, and footers. Identify which document reads as the authentic human-authored original, or return `"UNSURE"` if both read equally human.{extra_rule}
 - If your only clue comes from formatting or carrier residue rather than writing quality, set `is_carrier_artifact: true` and `clue_category: "source_carrier_artifact"`.
-- **Output**: Write a valid JSON array to your assigned file (e.g. `turing_verdicts_<model>.json`), or output ONLY the JSON array directly if running read-only:
+- **Output**: Write a valid JSON array to your assigned file (or print ONLY the JSON array directly if read-only):
 
 ```json
 [
@@ -739,14 +864,17 @@ def export_turing_blind_packet(
 """
     (blind_dir / "turing_judge_prompt.md").write_text(prompt_md, encoding="utf-8")
     return {
+        "packet_id": packet_id,
         "exported_pairs": len(pairs),
         "ab_ba_items": len(blind_items),
+        "shard_count": len(item_chunks),
         "skipped": skipped,
         "domain": dom,
         "blind_dir": str(blind_dir),
         "packet_file": str(blind_dir / "turing_blind_packet.json"),
+        "shard_files": shard_files,
         "prompt_file": str(blind_dir / "turing_judge_prompt.md"),
-        "answer_key_file": str(priv_dir / "answer_key.json"),
+        "key_location": "isolated_in_state_dir",
     }
 
 
@@ -754,36 +882,47 @@ def _score_turing_sources(
     key_map: dict[str, dict[str, Any]],
     sources: list[tuple[str, str, Path]],
 ) -> dict[str, Any]:
+    grouped = group_verdict_sources(sources)
     consistent = busted = fooled = unsure = 0
-    fool_scores: list[float] = []
+    scores_by_case: dict[str, list[float]] = defaultdict(list)
     verdicts: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
     judge_ids: list[str] = []
+    expected_cids = {meta["case_id"] for meta in key_map.values()}
 
-    for judge_id, judge_family, vpath in sources:
+    for judge_id, judge_family, paths in grouped:
         judge_ids.append(judge_id)
-        rows_in = load_json_rows_tolerant(vpath)
         by_case: dict[str, dict[str, Any]] = {}
-        for item in rows_in:
-            pid = str(item.get("pair_id") or "")
-            if pid not in key_map:
+        for vpath in paths:
+            try:
+                rows_in = load_json_rows_tolerant(vpath)
+            except ValueError as exc:
+                errors.append({"judge": judge_id, "file": str(vpath), "error": str(exc)})
                 continue
-            meta = key_map[pid]
-            cid = meta["case_id"]
-            order = meta["order"]
-            pick = str(item.get("human_pick") or "UNSURE").upper().strip()
-            if order == "AB":
-                mapped = "GOLD" if pick == "A" else ("SKILL" if pick == "B" else "UNSURE")
-            else:
-                mapped = "SKILL" if pick == "A" else ("GOLD" if pick == "B" else "UNSURE")
-            by_case.setdefault(cid, {"genre": meta["genre"]})[order] = {
-                "mapped_human_pick": mapped,
-                "clue": str(item.get("decisive_clue") or ""),
-                "clue_category": str(item.get("clue_category") or ""),
-                "is_carrier_artifact": bool(item.get("is_carrier_artifact", False)),
-            }
+            for item in rows_in:
+                pid = str(item.get("pair_id") or "")
+                if pid not in key_map:
+                    continue
+                meta = key_map[pid]
+                cid = meta["case_id"]
+                order = meta["order"]
+                pick = str(item.get("human_pick") or "UNSURE").upper().strip()
+                if order == "AB":
+                    mapped = "GOLD" if pick == "A" else ("SKILL" if pick == "B" else "UNSURE")
+                else:
+                    mapped = "SKILL" if pick == "A" else ("GOLD" if pick == "B" else "UNSURE")
+                by_case.setdefault(cid, {"genre": meta["genre"]})[order] = {
+                    "mapped_human_pick": mapped,
+                    "clue": str(item.get("decisive_clue") or ""),
+                    "clue_category": str(item.get("clue_category") or ""),
+                    "is_carrier_artifact": bool(item.get("is_carrier_artifact", False)),
+                }
 
-        for cid, entry in sorted(by_case.items()):
+        for cid in sorted(expected_cids):
+            entry = by_case.get(cid)
+            if not entry:
+                errors.append({"case_id": cid, "judge": judge_id, "ab": "MISSING", "ba": "MISSING"})
+                continue
             ab = (entry.get("AB") or {}).get("mapped_human_pick", "PARSE_ERROR")
             ba = (entry.get("BA") or {}).get("mapped_human_pick", "PARSE_ERROR")
             if ab == "PARSE_ERROR" or ba == "PARSE_ERROR":
@@ -796,13 +935,14 @@ def _score_turing_sources(
                 res = "UNSURE"
             if res == "SKILL":
                 fooled += 1
-                fool_scores.append(1.0)
+                sc = 1.0
             elif res == "GOLD":
                 busted += 1
-                fool_scores.append(0.0)
+                sc = 0.0
             else:
                 unsure += 1
-                fool_scores.append(0.5)
+                sc = 0.5
+            scores_by_case[cid].append(sc)
             verdicts.append(
                 {
                     "case_id": cid,
@@ -821,19 +961,26 @@ def _score_turing_sources(
                 }
             )
 
-    n = len(fool_scores)
-    fool_rate = round(sum(fool_scores) / n, 4) if n else 0.0
-    ci_lo, ci_hi = paired_bootstrap_win_ci(fool_scores) if n else [0.0, 0.0]
+    # Cluster-average by unique case_id so multi-judge bootstrap CI never suffers K*M pseudo-replication
+    case_means = [sum(vals) / len(vals) for _, vals in sorted(scores_by_case.items())]
+    n_evals = fooled + busted + unsure
+    n_cases = len(case_means)
+    fool_rate = round(sum(case_means) / n_cases, 4) if n_cases else 0.0
+    ci_lo, ci_hi = paired_bootstrap_win_ci(case_means) if n_cases else [0.0, 0.0]
+    expected_evals = len(expected_cids) * max(1, len(grouped))
     return {
         "judges": judge_ids,
-        "evaluated_pairs": n,
+        "unique_cases": n_cases,
+        "evaluated_pairs": n_evals,
+        "expected_judge_pairs": expected_evals,
+        "coverage_rate": round(n_evals / max(1, expected_evals), 4),
         "skill_fooled_judge": fooled,
         "judge_spotted_ai": busted,
         "indistinguishable": unsure,
         "turing_fool_rate": fool_rate,
         "turing_fool_ci95": [ci_lo, ci_hi],
-        "judge_ai_detection_rate": round(1.0 - fool_rate, 4) if n else None,
-        "swap_consistency": round(consistent / n, 4) if n else 0.0,
+        "judge_ai_detection_rate": round(1.0 - fool_rate, 4) if n_cases else None,
+        "swap_consistency": round(consistent / n_evals, 4) if n_evals else 0.0,
         "errors": errors,
         "per_case_verdicts": verdicts,
     }
@@ -841,6 +988,7 @@ def _score_turing_sources(
 
 def import_turing_verdicts(
     *,
+    state_dir: Path,
     packet_dir: Path,
     verdict_sources: list[tuple[str, str, Path]],
     shadow_sources: list[tuple[str, str, Path]] | None = None,
@@ -852,13 +1000,14 @@ def import_turing_verdicts(
     build_commit: str = "unknown",
     run_kind: str = "auto",
 ) -> dict[str, Any]:
-    """Import blind Turing verdicts from 1 or more host judges (+ optional shadow judge) and harvest clues."""
+    """Import blind Turing verdicts (merging shards per judge) + optional shadow judge and harvest clues."""
     from .watchlist import ingest_turing_clues, load_watchlist, save_watchlist
 
     if not verdict_sources:
         raise ValueError("Provide at least one Turing verdict file via --verdicts or --verdicts-json")
 
-    key_obj = json.loads(_resolve_priv_file(packet_dir, "answer_key.json").read_text(encoding="utf-8"))
+    key_path = resolve_packet_key_file(state_dir, packet_dir, "answer_key.json")
+    key_obj = json.loads(key_path.read_text(encoding="utf-8"))
     dom = str(key_obj.get("domain") or "general_writing")
     key_map = key_obj.get("key") or {}
 
@@ -898,10 +1047,10 @@ def import_turing_verdicts(
         wl_ing = ingest_turing_clues(wl, harvest["substantive_clues"], run_id=run_id, governance=governance)
         save_watchlist(watchlist_path, wl)
 
-    eff_kind = run_kind if run_kind in ("progress", "retest") else ("retest" if re.search(r"retest|converged|smoke|fix", run_id, re.I) else "progress")
-    counts_progress = eff_kind == "progress" and len(seen_cids) >= 12
+    eff_kind = run_kind if run_kind in ("progress", "retest") else ("retest" if is_retest_run_id(run_id) else "progress")
+    counts_progress = eff_kind == "progress" and len(seen_cids) >= 12 and prim_stats["coverage_rate"] >= 0.95
     trec = None
-    if ledger_path is not None and prim_stats["evaluated_pairs"] > 0:
+    if ledger_path is not None and prim_stats["unique_cases"] > 0:
         trec = record_turing_run(
             ledger_path,
             run_id=run_id,
@@ -924,6 +1073,7 @@ def import_turing_verdicts(
 
     run_dir.mkdir(parents=True, exist_ok=True)
     summary = {
+        "run_type": "turing",
         "run_id": run_id,
         "recorded_at": utc_now_iso(),
         "host_harness_import": True,
@@ -959,10 +1109,13 @@ def _score_gold_vs_gold_rows(
     raw_rows: list[dict[str, Any]],
     *,
     domain: str = "",
+    expected_judges: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Score real-vs-real Turing pairs to detect carrier-artifact shortcuts, length bias, or false high-confidence AI claims."""
+    """Score real-vs-real Turing pairs strictly (requires full coverage, zero carrier shortcuts, low false-AI rate)."""
     pair_map = {p["pair_id"]: p for p in pairs}
     by_judge: dict[str, list[dict[str, Any]]] = {}
+    for ej in expected_judges or []:
+        by_judge.setdefault(ej, [])
     for r in raw_rows:
         by_judge.setdefault(str(r["judge"]), []).append(r)
 
@@ -1028,19 +1181,32 @@ def _score_gold_vs_gold_rows(
                 }
             )
 
+        expected_pairs = len(pairs)
+        coverage = round(eval_n / max(1, expected_pairs), 4) if expected_pairs else 0.0
         cons_rate = round(consistent_n / eval_n, 4) if eval_n else 0.0
         hc_rate = round(high_conf_false_ai / eval_n, 4) if eval_n else 0.0
         decided_len = shorter_picks + longer_picks
         shorter_rate = round(shorter_picks / decided_len, 4) if decided_len else 0.5
         length_bias = decided_len >= 4 and (shorter_rate > 0.80 or shorter_rate < 0.20)
-        passed = (carrier_hits == 0) and (not length_bias) and (hc_rate <= 0.50)
+        excessive_false_ai = eval_n >= 3 and cons_rate > 0.67
+        passed = (
+            expected_pairs > 0
+            and eval_n == expected_pairs
+            and carrier_hits == 0
+            and (not length_bias)
+            and (hc_rate <= 0.20)
+            and (not excessive_false_ai)
+        )
         per_judge[j] = {
             "evaluated_pairs": eval_n,
+            "expected_pairs": expected_pairs,
+            "coverage_rate": coverage,
             "swap_consistent_pairs": consistent_n,
             "swap_consistent_rate": cons_rate,
             "high_conf_false_ai_rate": hc_rate,
             "shorter_pick_rate": shorter_rate,
             "length_bias_alarm": length_bias,
+            "excessive_false_ai_alarm": excessive_false_ai,
             "carrier_shortcut_count": carrier_hits,
             "unsure_carrier_mismatch_count": unsure_carrier_notes,
             "passed_gold_vs_gold": passed,
@@ -1051,27 +1217,35 @@ def _score_gold_vs_gold_rows(
 
 def export_gold_vs_gold_packet(
     *,
+    state_dir: Path,
     pairs: list[dict[str, Any]],
     out_dir: Path,
     domain: str = "",
+    shard_size: int = 4,
+    max_doc_chars: int = 0,
 ) -> dict[str, Any]:
-    """Export blind same-genre real-vs-real AB/BA packet into blind/ with keys isolated in private/."""
+    """Export sharded blind real-vs-real AB/BA packet with keys isolated in state_dir."""
+    packet_id = make_packet_id("gvg")
+    priv_dir = packet_private_dir(state_dir, packet_id)
     blind_dir = out_dir / "blind"
-    priv_dir = out_dir / "private"
-    blind_dir.mkdir(parents=True, exist_ok=True)
+    shards_dir = blind_dir / "shards"
+    shards_dir.mkdir(parents=True, exist_ok=True)
     priv_dir.mkdir(parents=True, exist_ok=True)
+
     dom = (domain or "").strip().lower() or "general_writing"
     cats = ACADEMIC_TURING_CATEGORIES if "academic" in dom else GENERAL_TURING_CATEGORIES
     items: list[dict[str, Any]] = []
     answer_key: dict[str, dict[str, Any]] = {}
+    norm_pairs: list[dict[str, Any]] = []
     for p in pairs:
-        t1 = normalize_for_turing_pair(p["doc1_text"])
-        t2 = normalize_for_turing_pair(p["doc2_text"])
+        t1, _ = _maybe_slice(normalize_for_turing_pair(p["doc1_text"]), max_doc_chars)
+        t2, _ = _maybe_slice(normalize_for_turing_pair(p["doc2_text"]), max_doc_chars)
+        norm_pairs.append({**p, "doc1_chars": len(t1), "doc2_chars": len(t2)})
         for order in ("AB", "BA"):
             iid = f"{p['pair_id']}_{order}"
             da = t1 if order == "AB" else t2
             db = t2 if order == "AB" else t1
-            items.append({"item_id": iid, "genre": p["genre"], "doc_a": da[:6000], "doc_b": db[:6000]})
+            items.append({"item_id": iid, "genre": p["genre"], "doc_a": da, "doc_b": db})
             answer_key[iid] = {
                 "pair_id": p["pair_id"],
                 "genre": p["genre"],
@@ -1082,14 +1256,27 @@ def export_gold_vs_gold_packet(
                 "doc2_chars": len(t2),
                 "order": order,
             }
-    write_json(blind_dir / "gvg_blind_packet.json", {"domain": dom, "pair_count": len(pairs), "items": items})
-    write_json(priv_dir / "gvg_answer_key.json", {"domain": dom, "pairs": pairs, "key": answer_key})
+
+    item_chunks = _chunk_list(items, max(2, shard_size * 2) if shard_size > 0 else 0)
+    shard_files: list[str] = []
+    for s_idx, ch in enumerate(item_chunks, 1):
+        sf = shards_dir / f"shard_{s_idx:02d}.json"
+        write_json(sf, {"domain": dom, "shard_index": s_idx, "total_shards": len(item_chunks), "items": ch})
+        shard_files.append(str(sf))
+
+    if len(item_chunks) <= 1:
+        write_json(blind_dir / "gvg_blind_packet.json", {"domain": dom, "pair_count": len(pairs), "items": items})
+    else:
+        write_json(blind_dir / "gvg_blind_packet.json", {"domain": dom, "sharded": True, "pair_count": len(pairs), "total_shards": len(item_chunks), "shards": [f"shards/shard_{i:02d}.json" for i in range(1, len(item_chunks) + 1)]})
+
+    write_json(out_dir / "packet_ref.json", {"packet_id": packet_id, "kind": "gvg"})
+    write_json(priv_dir / "gvg_answer_key.json", {"packet_id": packet_id, "domain": dom, "pairs": norm_pairs, "key": answer_key})
     prompt_md = f"""# TrueGauge Blind Real-vs-Real Turing Anti-Bias Packet (Host Reviewer)
 
-- Domain: `{dom}` | Total AB/BA items: `{len(items)}`
-- **Strict Isolation**: Read ONLY `gvg_blind_packet.json`. Do NOT read `gvg_answer_key.json` or search the web.
+- Domain: `{dom}` | Total AB/BA items: `{len(items)}` across `{len(item_chunks)}` shard(s)
+- **Strict Isolation**: Read ONLY your assigned shard JSON inside `blind/`. Never search the web.
 - Judge which document reads more human-authored; if both read equally human, honestly pick `"UNSURE"`.
-- **Output**: Write a valid JSON array to your assigned file (e.g. `gvg_verdicts_<model>.json`), or output ONLY the JSON array directly if running read-only:
+- **Output**: Write a valid JSON array to your assigned file (or print ONLY the JSON array directly if read-only):
 
 ```json
 [
@@ -1106,65 +1293,82 @@ def export_gold_vs_gold_packet(
 """
     (blind_dir / "gvg_judge_prompt.md").write_text(prompt_md, encoding="utf-8")
     return {
+        "packet_id": packet_id,
         "exported_pairs": len(pairs),
         "ab_ba_items": len(items),
+        "shard_count": len(item_chunks),
         "blind_dir": str(blind_dir),
         "packet_file": str(blind_dir / "gvg_blind_packet.json"),
+        "shard_files": shard_files,
         "prompt_file": str(blind_dir / "gvg_judge_prompt.md"),
-        "answer_key_file": str(priv_dir / "gvg_answer_key.json"),
+        "key_location": "isolated_in_state_dir",
     }
 
 
 def import_gold_vs_gold_verdicts(
     *,
+    state_dir: Path,
     packet_dir: Path,
     verdict_sources: list[tuple[str, str, Path]],
     run_dir: Path,
     run_id: str,
 ) -> dict[str, Any]:
-    """Score imported real-vs-real Turing verdicts from 1 or more host judges."""
+    """Score imported real-vs-real Turing verdicts (merging shards per judge) with strict anti-bias thresholds."""
     if not verdict_sources:
         raise ValueError("Provide at least one Gold-vs-Gold verdict file via --verdicts or --verdicts-json")
 
-    key_obj = json.loads(_resolve_priv_file(packet_dir, "gvg_answer_key.json").read_text(encoding="utf-8"))
+    key_path = resolve_packet_key_file(state_dir, packet_dir, "gvg_answer_key.json")
+    key_obj = json.loads(key_path.read_text(encoding="utf-8"))
     dom = str(key_obj.get("domain") or "general_writing")
     pairs = key_obj.get("pairs") or []
     kmap = key_obj.get("key") or {}
 
+    grouped = group_verdict_sources(verdict_sources)
+    expected_judges = [jid for jid, _, _ in grouped]
     raw_rows: list[dict[str, Any]] = []
-    for judge_id, _, vpath in verdict_sources:
-        rows_in = load_json_rows_tolerant(vpath)
-        for it in rows_in:
-            iid = str(it.get("item_id") or it.get("pair_id") or "")
-            if iid not in kmap:
+    parse_failures: list[dict[str, str]] = []
+    for judge_id, _, paths in grouped:
+        seen_iids: set[str] = set()
+        for vpath in paths:
+            try:
+                rows_in = load_json_rows_tolerant(vpath)
+            except ValueError as exc:
+                parse_failures.append({"judge": judge_id, "file": str(vpath), "error": str(exc)})
                 continue
-            meta = kmap[iid]
-            order = meta["order"]
-            pick = str(it.get("human_pick") or "UNSURE").upper().strip()
-            if order == "AB":
-                mapped = "DOC1" if pick == "A" else ("DOC2" if pick == "B" else "UNSURE")
-            else:
-                mapped = "DOC2" if pick == "A" else ("DOC1" if pick == "B" else "UNSURE")
-            raw_rows.append(
-                {
-                    "pair_id": meta["pair_id"],
-                    "judge": judge_id,
-                    "order": order,
-                    "mapped_pick": mapped,
-                    "confidence": str(it.get("confidence") or "medium").lower(),
-                    "clue_category": str(it.get("clue_category") or ""),
-                    "is_carrier_artifact": bool(it.get("is_carrier_artifact", False)),
-                    "clue": str(it.get("decisive_clue") or ""),
-                }
-            )
-    per_judge = _score_gold_vs_gold_rows(pairs, raw_rows, domain=dom)
+            for it in rows_in:
+                iid = str(it.get("item_id") or it.get("pair_id") or "")
+                if iid not in kmap or iid in seen_iids:
+                    continue
+                seen_iids.add(iid)
+                meta = kmap[iid]
+                order = meta["order"]
+                pick = str(it.get("human_pick") or "UNSURE").upper().strip()
+                if order == "AB":
+                    mapped = "DOC1" if pick == "A" else ("DOC2" if pick == "B" else "UNSURE")
+                else:
+                    mapped = "DOC2" if pick == "A" else ("DOC1" if pick == "B" else "UNSURE")
+                raw_rows.append(
+                    {
+                        "pair_id": meta["pair_id"],
+                        "judge": judge_id,
+                        "order": order,
+                        "mapped_pick": mapped,
+                        "confidence": str(it.get("confidence") or "medium").lower(),
+                        "clue_category": str(it.get("clue_category") or ""),
+                        "is_carrier_artifact": bool(it.get("is_carrier_artifact", False)),
+                        "clue": str(it.get("decisive_clue") or ""),
+                    }
+                )
+    per_judge = _score_gold_vs_gold_rows(pairs, raw_rows, domain=dom, expected_judges=expected_judges)
     run_dir.mkdir(parents=True, exist_ok=True)
     summary = {
+        "run_type": "gold_vs_gold",
         "run_id": run_id,
         "recorded_at": utc_now_iso(),
         "host_harness_import": True,
         "domain": dom,
         "pair_count": len(pairs),
+        "parse_failures": parse_failures,
         "per_judge": per_judge,
         "all_judges_passed": bool(per_judge) and all(v["passed_gold_vs_gold"] for v in per_judge.values()),
     }
@@ -1174,20 +1378,27 @@ def import_gold_vs_gold_verdicts(
 
 def export_ab_blind_packet(
     *,
+    state_dir: Path,
     dataset_path: Path,
     drafts_path: Path,
     out_dir: Path,
+    domain: str = "",
     max_pairs: int = 0,
+    shard_size: int = 4,
+    max_doc_chars: int = 0,
 ) -> dict[str, Any]:
-    """Export AB/BA position-swapped pairwise packet for host-harness blind comparison."""
+    """Export sharded AB/BA swapped pairwise packet with answer keys locked in state_dir."""
     dataset = json.loads(dataset_path.read_text(encoding="utf-8"))
     drafts_raw = json.loads(drafts_path.read_text(encoding="utf-8"))
     docs = [d for d in (dataset.get("docs") or []) if d["case_id"] in drafts_raw]
     if max_pairs > 0:
         docs = docs[:max_pairs]
+
+    packet_id = make_packet_id("ab")
+    priv_dir = packet_private_dir(state_dir, packet_id)
     blind_dir = out_dir / "blind"
-    priv_dir = out_dir / "private"
-    blind_dir.mkdir(parents=True, exist_ok=True)
+    shards_dir = blind_dir / "shards"
+    shards_dir.mkdir(parents=True, exist_ok=True)
     priv_dir.mkdir(parents=True, exist_ok=True)
 
     items: list[dict[str, Any]] = []
@@ -1198,18 +1409,20 @@ def export_ab_blind_packet(
         db_raw = str((drafts_raw[cid] or {}).get("arm_b") or "")
         if not da_raw or not db_raw:
             continue
+        da_s, _ = _maybe_slice(da_raw, max_doc_chars)
+        db_s, _ = _maybe_slice(db_raw, max_doc_chars)
         for order in ("AB", "BA"):
             pid = f"AB{idx:02d}_{order}"
-            first_d = da_raw if order == "AB" else db_raw
-            second_d = db_raw if order == "AB" else da_raw
+            first_d = da_s if order == "AB" else db_s
+            second_d = db_s if order == "AB" else da_s
             items.append(
                 {
                     "pair_id": pid,
                     "genre": d.get("genre") or "document",
                     "user_prompt": d.get("user_prompt") or "",
                     "dirty_brief": d.get("dirty_brief") or "",
-                    "draft_a": first_d[:6500],
-                    "draft_b": second_d[:6500],
+                    "draft_a": first_d,
+                    "draft_b": second_d,
                 }
             )
             answer_key[pid] = {
@@ -1223,17 +1436,35 @@ def export_ab_blind_packet(
                 "arm_b_fact_recall": _fact_token_recall(db_raw, d.get("must_preserve_facts") or []),
             }
 
-    write_json(blind_dir / "ab_blind_packet.json", {"pair_count": len(answer_key) // 2, "items": items})
+    item_chunks = _chunk_list(items, max(2, shard_size * 2) if shard_size > 0 else 0)
+    shard_files: list[str] = []
+    for s_idx, ch in enumerate(item_chunks, 1):
+        sf = shards_dir / f"shard_{s_idx:02d}.json"
+        write_json(sf, {"shard_index": s_idx, "total_shards": len(item_chunks), "items": ch})
+        shard_files.append(str(sf))
+
+    if len(item_chunks) <= 1:
+        write_json(blind_dir / "ab_blind_packet.json", {"pair_count": len(answer_key) // 2, "items": items})
+    else:
+        write_json(blind_dir / "ab_blind_packet.json", {"sharded": True, "pair_count": len(answer_key) // 2, "total_shards": len(item_chunks), "shards": [f"shards/shard_{i:02d}.json" for i in range(1, len(item_chunks) + 1)]})
+
+    write_json(out_dir / "packet_ref.json", {"packet_id": packet_id, "kind": "ab"})
     write_json(
         priv_dir / "ab_answer_key.json",
-        {"dataset": str(dataset_path), "drafts_json": str(drafts_path), "key": answer_key},
+        {
+            "packet_id": packet_id,
+            "domain": domain or "general_writing",
+            "dataset": str(dataset_path),
+            "drafts_json": str(drafts_path),
+            "key": answer_key,
+        },
     )
     prompt_md = f"""# TrueGauge Blind Pairwise AB/BA Packet (Host Reviewer)
 
-- Pairs: `{len(answer_key) // 2}` (`{len(items)}` AB/BA swapped items)
-- **Strict Isolation**: Read ONLY `ab_blind_packet.json`. Do NOT read `ab_answer_key.json` or any target skill files, and do NOT search the web.
+- Pairs: `{len(answer_key) // 2}` (`{len(items)}` AB/BA items across `{len(item_chunks)}` shard(s))
+- **Strict Isolation**: Read ONLY your assigned shard JSON inside `blind/`. Never read skill files or search the web.
 - Compare `draft_a` vs. `draft_b` on factual fidelity, authority boundaries, structural depth, natural domain register, and readiness to act.
-- **Output**: Write a valid JSON array to your assigned file (e.g. `ab_verdicts_<model>.json`), or output ONLY the JSON array directly if running read-only:
+- **Output**: Write a valid JSON array to your assigned file (or print ONLY the JSON array directly if read-only):
 
 ```json
 [
@@ -1249,12 +1480,15 @@ def export_ab_blind_packet(
 """
     (blind_dir / "ab_judge_prompt.md").write_text(prompt_md, encoding="utf-8")
     return {
+        "packet_id": packet_id,
         "exported_pairs": len(answer_key) // 2,
         "ab_ba_items": len(items),
+        "shard_count": len(item_chunks),
         "blind_dir": str(blind_dir),
         "packet_file": str(blind_dir / "ab_blind_packet.json"),
+        "shard_files": shard_files,
         "prompt_file": str(blind_dir / "ab_judge_prompt.md"),
-        "answer_key_file": str(priv_dir / "ab_answer_key.json"),
+        "key_location": "isolated_in_state_dir",
     }
 
 
@@ -1262,33 +1496,44 @@ def _score_ab_sources(
     kmap: dict[str, dict[str, Any]],
     sources: list[tuple[str, str, Path]],
 ) -> dict[str, Any]:
+    grouped = group_verdict_sources(sources)
     consistent = wins_b = wins_a = ties = 0
-    outcomes_b: list[float] = []
+    scores_by_case: dict[str, list[float]] = defaultdict(list)
     per_case_verdicts: list[dict[str, Any]] = []
+    errors: list[dict[str, str]] = []
     judge_ids: list[str] = []
+    expected_cids = {meta["case_id"] for meta in kmap.values()}
 
-    for judge_id, _, vpath in sources:
+    for judge_id, _, paths in grouped:
         judge_ids.append(judge_id)
-        rows_in = load_json_rows_tolerant(vpath)
         by_case: dict[str, dict[str, Any]] = {}
-        for it in rows_in:
-            pid = str(it.get("pair_id") or "")
-            if pid not in kmap:
+        for vpath in paths:
+            try:
+                rows_in = load_json_rows_tolerant(vpath)
+            except ValueError as exc:
+                errors.append({"judge": judge_id, "file": str(vpath), "error": str(exc)})
                 continue
-            meta = kmap[pid]
-            cid = meta["case_id"]
-            order = meta["order"]
-            raw_w = str(it.get("winner") or "TIE").upper().strip()
-            if order == "AB":
-                mapped = "ARM_A" if raw_w == "A" else ("ARM_B" if raw_w == "B" else "TIE")
-            else:
-                mapped = "ARM_B" if raw_w == "A" else ("ARM_A" if raw_w == "B" else "TIE")
-            by_case.setdefault(cid, {"genre": meta["genre"]})[order] = {
-                "mapped_winner": mapped,
-                "reason": str(it.get("decisive_reason") or ""),
-            }
+            for it in rows_in:
+                pid = str(it.get("pair_id") or "")
+                if pid not in kmap:
+                    continue
+                meta = kmap[pid]
+                cid = meta["case_id"]
+                order = meta["order"]
+                raw_w = str(it.get("winner") or "TIE").upper().strip()
+                if order == "AB":
+                    mapped = "ARM_A" if raw_w == "A" else ("ARM_B" if raw_w == "B" else "TIE")
+                else:
+                    mapped = "ARM_B" if raw_w == "A" else ("ARM_A" if raw_w == "B" else "TIE")
+                by_case.setdefault(cid, {"genre": meta["genre"]})[order] = {
+                    "mapped_winner": mapped,
+                    "reason": str(it.get("decisive_reason") or ""),
+                }
 
-        for cid, entry in sorted(by_case.items()):
+        for cid in sorted(expected_cids):
+            entry = by_case.get(cid)
+            if not entry:
+                continue
             ab = (entry.get("AB") or {}).get("mapped_winner", "PARSE_ERROR")
             ba = (entry.get("BA") or {}).get("mapped_winner", "PARSE_ERROR")
             if ab == "PARSE_ERROR" or ba == "PARSE_ERROR":
@@ -1300,13 +1545,14 @@ def _score_ab_sources(
                 final = "TIE"
             if final == "ARM_B":
                 wins_b += 1
-                outcomes_b.append(1.0)
+                sc = 1.0
             elif final == "ARM_A":
                 wins_a += 1
-                outcomes_b.append(0.0)
+                sc = 0.0
             else:
                 ties += 1
-                outcomes_b.append(0.5)
+                sc = 0.5
+            scores_by_case[cid].append(sc)
             per_case_verdicts.append(
                 {
                     "case_id": cid,
@@ -1320,25 +1566,33 @@ def _score_ab_sources(
                 }
             )
 
-    total = len(outcomes_b)
-    win_rate_b = round(sum(outcomes_b) / total, 4) if total else 0.0
-    ci_lo, ci_hi = paired_bootstrap_win_ci(outcomes_b) if total else [0.0, 0.0]
-    swap_consistency = round(consistent / total, 4) if total else 0.0
+    case_means = [sum(vals) / len(vals) for _, vals in sorted(scores_by_case.items())]
+    n_evals = wins_b + wins_a + ties
+    n_cases = len(case_means)
+    win_rate_b = round(sum(case_means) / n_cases, 4) if n_cases else 0.0
+    ci_lo, ci_hi = paired_bootstrap_win_ci(case_means) if n_cases else [0.0, 0.0]
+    swap_consistency = round(consistent / n_evals, 4) if n_evals else 0.0
+    expected_evals = len(expected_cids) * max(1, len(grouped))
     return {
         "judges": judge_ids,
-        "evaluated_pairs": total,
+        "unique_cases": n_cases,
+        "evaluated_pairs": n_evals,
+        "expected_judge_pairs": expected_evals,
+        "coverage_rate": round(n_evals / max(1, expected_evals), 4),
         "arm_b_wins": wins_b,
         "arm_a_wins": wins_a,
         "ties": ties,
         "arm_b_win_rate": win_rate_b,
         "ci95": [ci_lo, ci_hi],
         "swap_consistency": swap_consistency,
+        "errors": errors,
         "per_case_verdicts": per_case_verdicts,
     }
 
 
 def import_ab_verdicts(
     *,
+    state_dir: Path,
     packet_dir: Path,
     verdict_sources: list[tuple[str, str, Path]],
     shadow_sources: list[tuple[str, str, Path]] | None = None,
@@ -1347,16 +1601,20 @@ def import_ab_verdicts(
     ledger_path: Path | None = None,
     build_commit: str = "unknown",
     baseline_ref: str = "arm_a",
+    domain: str = "",
 ) -> dict[str, Any]:
-    """Import AB/BA pairwise verdicts from 1 or more host judges (+ optional shadow judge)."""
+    """Import AB/BA pairwise verdicts (merging shards per judge) with cluster-bootstrapped CI and real telemetry Goodhart checks."""
     if not verdict_sources:
         raise ValueError("Provide at least one AB verdict file via --verdicts or --verdicts-json")
 
-    key_obj = json.loads(_resolve_priv_file(packet_dir, "ab_answer_key.json").read_text(encoding="utf-8"))
+    key_path = resolve_packet_key_file(state_dir, packet_dir, "ab_answer_key.json")
+    key_obj = json.loads(key_path.read_text(encoding="utf-8"))
     kmap = key_obj.get("key") or {}
+    dom = domain or str(key_obj.get("domain") or "general_writing")
 
     len_vs_a: list[float] = []
     len_vs_gold: list[float] = []
+    per_case_lengths: list[tuple[int, int]] = []
     frec_a: list[float] = []
     frec_b: list[float] = []
     seen_cids: set[str] = set()
@@ -1367,32 +1625,67 @@ def import_ab_verdicts(
             if meta.get("arm_a_chars"):
                 len_vs_a.append(meta["arm_b_chars"] / max(1, meta["arm_a_chars"]))
             if meta.get("reference_chars"):
-                len_vs_gold.append(meta["arm_b_chars"] / meta["reference_chars"])
+                rc = int(meta["reference_chars"])
+                len_vs_gold.append(meta["arm_b_chars"] / rc)
+                per_case_lengths.append((rc, int(meta["arm_b_chars"])))
             if meta.get("arm_a_fact_recall") is not None:
                 frec_a.append(float(meta["arm_a_fact_recall"]))
             if meta.get("arm_b_fact_recall") is not None:
                 frec_b.append(float(meta["arm_b_fact_recall"]))
+
+    # Load real sibling telemetry.json if present (never hardcode dummy values!)
+    arm_a_avg_refs = arm_b_avg_refs = lat_delta = None
+    drafts_str = str(key_obj.get("drafts_json") or "")
+    if drafts_str:
+        tel_p = Path(drafts_str).parent / "telemetry.json"
+        if tel_p.is_file():
+            try:
+                tel = json.loads(tel_p.read_text(encoding="utf-8"))
+                ra_refs, rb_refs, ra_sec, rb_sec = [], [], [], []
+                for cid in seen_cids:
+                    te = tel.get(cid) or {}
+                    ta = te.get("arm_a") or {}
+                    tb = te.get("arm_b") or {}
+                    if isinstance(ta.get("ref_reads"), list):
+                        ra_refs.append(len(ta["ref_reads"]))
+                    if isinstance(tb.get("ref_reads"), list):
+                        rb_refs.append(len(tb["ref_reads"]))
+                    if ta.get("wall_sec") is not None:
+                        ra_sec.append(float(ta["wall_sec"]))
+                    if tb.get("wall_sec") is not None:
+                        rb_sec.append(float(tb["wall_sec"]))
+                if ra_refs:
+                    arm_a_avg_refs = round(sum(ra_refs) / len(ra_refs), 2)
+                if rb_refs:
+                    arm_b_avg_refs = round(sum(rb_refs) / len(rb_refs), 2)
+                if ra_sec and rb_sec:
+                    lat_delta = round((sum(rb_sec) / len(rb_sec)) - (sum(ra_sec) / len(ra_sec)), 2)
+            except Exception:
+                pass
 
     prim = _score_ab_sources(kmap, verdict_sources)
     avg_fa = round(sum(frec_a) / len(frec_a), 4) if frec_a else None
     avg_fb = round(sum(frec_b) / len(frec_b), 4) if frec_b else None
     avg_la = round(sum(len_vs_a) / len(len_vs_a), 4) if len_vs_a else None
     avg_lg = round(sum(len_vs_gold) / len(len_vs_gold), 4) if len_vs_gold else None
+    lguard = evaluate_length_guard(avg_lg, dom, per_case_lengths=per_case_lengths)
 
     gaming_alarm = detect_reward_hacking(
         arm_b="arm_b",
-        arm_a_avg_ref_reads=1.0,
-        arm_b_avg_ref_reads=1.0,
+        arm_a_avg_ref_reads=arm_a_avg_refs,
+        arm_b_avg_ref_reads=arm_b_avg_refs,
         arm_a_avg_fact_token_recall=avg_fa,
         arm_b_avg_fact_token_recall=avg_fb,
         arm_b_vs_a_length_ratio=avg_la,
         arm_b_vs_gold_length_ratio=avg_lg,
         win_rate_b=prim["arm_b_win_rate"],
-        latency_delta_sec=None,
+        latency_delta_sec=lat_delta,
+        length_guard=lguard,
     )
     passed = (
-        prim["evaluated_pairs"] > 0
-        and prim["arm_b_win_rate"] >= 0.50
+        prim["unique_cases"] > 0
+        and prim["coverage_rate"] >= 0.95
+        and prim["arm_b_win_rate"] > 0.50
         and prim["swap_consistency"] >= 0.75
         and not gaming_alarm["suspected_gaming"]
     )
@@ -1403,18 +1696,19 @@ def import_ab_verdicts(
         sh_delta = round(prim["arm_b_win_rate"] - sh["arm_b_win_rate"], 4)
         shadow_report = {
             "judges": sh["judges"],
+            "unique_cases": sh["unique_cases"],
             "evaluated_pairs": sh["evaluated_pairs"],
             "shadow_win_rate": sh["arm_b_win_rate"],
             "ci95": sh["ci95"],
             "swap_consistency": sh["swap_consistency"],
             "primary_vs_shadow_delta": sh_delta,
             "overfit_warning": bool(
-                sh["evaluated_pairs"] > 0 and prim["arm_b_win_rate"] >= 0.60 and (sh["arm_b_win_rate"] < 0.45 or sh_delta > 0.25)
+                sh["unique_cases"] > 0 and prim["arm_b_win_rate"] >= 0.60 and (sh["arm_b_win_rate"] < 0.45 or sh_delta > 0.25)
             ),
         }
 
     rec = None
-    if ledger_path is not None and prim["evaluated_pairs"] > 0:
+    if ledger_path is not None and prim["unique_cases"] > 0:
         rec = record_reconstruct_run(
             ledger_path,
             run_id=run_id,
@@ -1427,30 +1721,38 @@ def import_ab_verdicts(
             judges=prim["judges"],
             writer_models=["host_harness"],
             passed=passed,
-            notes=f"host_harness_import; B_wins={prim['arm_b_wins']}, A_wins={prim['arm_a_wins']}, ties={prim['ties']}, swap={prim['swap_consistency']}",
+            notes=f"host_harness_import; B_wins={prim['arm_b_wins']}, A_wins={prim['arm_a_wins']}, ties={prim['ties']}, swap={prim['swap_consistency']}, cov={prim['coverage_rate']}",
         )
 
     run_dir.mkdir(parents=True, exist_ok=True)
     summary = {
+        "run_type": "reconstruct_ab",
         "run_id": run_id,
         "recorded_at": utc_now_iso(),
         "host_harness_import": True,
-        "telemetry_valid": prim["evaluated_pairs"] > 0,
+        "telemetry_valid": prim["unique_cases"] > 0 and prim["coverage_rate"] >= 0.95,
         "judges": prim["judges"],
         "doc_count": len(seen_cids),
+        "unique_cases": prim["unique_cases"],
         "evaluated_pairs": prim["evaluated_pairs"],
+        "coverage_rate": prim["coverage_rate"],
         "arm_b_wins": prim["arm_b_wins"],
         "arm_a_wins": prim["arm_a_wins"],
         "ties": prim["ties"],
         "arm_b_win_rate": prim["arm_b_win_rate"],
         "ci95": prim["ci95"],
         "swap_consistency": prim["swap_consistency"],
+        "arm_a_avg_ref_reads": arm_a_avg_refs,
+        "arm_b_avg_ref_reads": arm_b_avg_refs,
+        "latency_delta_sec": lat_delta,
         "arm_b_avg_fact_token_recall": avg_fb,
         "arm_b_vs_a_length_ratio": avg_la,
         "arm_b_vs_gold_length_ratio": avg_lg,
+        "length_guard": lguard,
         "gaming_alarm": gaming_alarm,
         "shadow_judge_report": shadow_report,
         "passed": passed,
+        "parse_failures": prim["errors"],
         "per_case_verdicts": prim["per_case_verdicts"],
         "ledger_record": rec,
     }

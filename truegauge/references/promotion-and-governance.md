@@ -13,7 +13,7 @@ Route every verified defect to the lowest-cost, highest-determinism carrier:
 ## 2. Two-Strike / Cross-Family Watchlist
 
 - **Deterministic Hard Defects (`P0` with `L1_engine_or_script`)**: Eligible for fast-track script fixes immediately, verified against an authoritative clean corpus (`corpus-gate`) to ensure zero false positives.
-- **Soft Prose or Structural Findings (`P1` / Turing Clues / Open Findings)**: Enter `watchlist.json` as `WATCHING` first. A failure mode reaches `READY_TO_PROMOTE` only after appearing across at least **2 distinct genres** OR being confirmed independently by at least **2 distinct model families**.
+- **Soft Prose or Structural Findings (`P1` / Turing Clues / Out-of-Rubric Open Findings)**: Enter `watchlist.json` as `WATCHING` first. A failure mode transitions automatically to `READY_TO_PROMOTE` once confirmed across at least **2 distinct genres** OR independently by at least **2 distinct model families** (configurable in `config.json` for single-genre / single-family workflows).
 
 ## 3. Recurrence Alarms & Stop Signals
 

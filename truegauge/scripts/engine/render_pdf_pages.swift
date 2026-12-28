@@ -64,7 +64,7 @@ for idx in 0..<pageCount {
         fputs("ERROR: Failed to encode PNG for page \(idx + 1)\n", stderr)
         exit(1)
     }
-    let fname = String(format: "page_%02d.png", idx + 1)
+    let fname = String(format: "page_%04d.png", idx + 1)
     let outFile = URL(fileURLWithPath: outDir).appendingPathComponent(fname)
     try pngData.write(to: outFile)
 

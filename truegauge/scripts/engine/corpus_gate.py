@@ -11,8 +11,6 @@ from typing import Any
 
 from .calibrator import strip_web_chrome
 
-_PUBLIC_GENRE_TOKENS = ("公示", "通告", "公告", "答复", "公开", "public", "advisory", "announcement")
-
 
 def _run_linter(linter_script: Path, target_file: Path, *, extra_args: list[str] | None = None) -> list[dict[str, Any]]:
     cmd = [sys.executable, "-B", "-X", "utf8", str(linter_script), "--json"]
@@ -100,8 +98,6 @@ def run_script_audit_bench(
             if is_clean:
                 txt = strip_web_chrome(txt)
             doc_args = list(extra_args or [])
-            if any(tok in genre.lower() or tok in cid.lower() for tok in _PUBLIC_GENRE_TOKENS) and "--public" not in doc_args:
-                doc_args.append("--public")
             fp_txt = tdir / f"{cid}.txt"
             fp_txt.write_text(txt, encoding="utf-8")
             findings = _run_linter(linter_script, fp_txt, extra_args=doc_args)
@@ -118,13 +114,15 @@ def run_script_audit_bench(
             else:
                 tn += 1
 
-    doc_recall = round(tp / (tp + fn), 4) if (tp + fn) else 1.0
-    clean_fpr = round(fp / (fp + tn), 4) if (fp + tn) else 0.0
+    pos_n = tp + fn
+    neg_n = fp + tn
+    doc_recall = round(tp / pos_n, 4) if pos_n else None
+    clean_fpr = round(fp / neg_n, 4) if neg_n else None
     return {
         "linter": str(linter_script),
         "dataset": str(dataset_path),
-        "defect_docs": tp + fn,
-        "clean_controls": fp + tn,
+        "defect_docs": pos_n,
+        "clean_controls": neg_n,
         "tp": tp,
         "fn": fn,
         "fp": fp,
@@ -133,5 +131,5 @@ def run_script_audit_bench(
         "clean_control_fpr": clean_fpr,
         "missed_defect_docs": missed,
         "false_positive_clean_docs": fp_cases,
-        "passed": doc_recall >= min_doc_recall and clean_fpr <= max_clean_fpr,
+        "passed": (pos_n >= 1) and (doc_recall is not None and doc_recall >= min_doc_recall) and (clean_fpr is None or clean_fpr <= max_clean_fpr),
     }

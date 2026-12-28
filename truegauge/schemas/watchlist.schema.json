@@ -13,11 +13,13 @@
         "properties": {
           "failure_mode_id": {"type": "string"},
           "status": {"type": "string", "enum": ["WATCHING", "READY_TO_PROMOTE", "PROMOTED", "RETIRED"]},
+          "source": {"type": "string"},
           "rubric_ids": {"type": "array", "items": {"type": "string"}},
           "genres": {"type": "array", "items": {"type": "string"}},
           "reviewer_families": {"type": "array", "items": {"type": "string"}},
           "severities": {"type": "array", "items": {"type": "string"}},
           "preferred_carrier": {"type": "string"},
+          "fast_track_l1_p0": {"type": "boolean"},
           "promoted_at": {"type": ["string", "null"]},
           "promoted_carrier": {"type": ["string", "null"]},
           "promoted_note": {"type": ["string", "null"]},
@@ -34,6 +36,7 @@
                 "reviewer_family": {"type": "string"},
                 "severity": {"type": "string"},
                 "rubric_id": {"type": "string"},
+                "recommended_carrier": {"type": "string"},
                 "evidence_quote": {"type": "string"},
                 "reason": {"type": "string"}
               }

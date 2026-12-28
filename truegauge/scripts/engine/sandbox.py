@@ -14,25 +14,46 @@ from .common import git_head_short, utc_now_iso, write_json
 _SKIP_DIRS = {".git", ".truegauge", "__pycache__", ".pytest_cache", "node_modules", ".venv", "venv"}
 
 
-def _copy_skill_tree(src: Path, dst: Path) -> int:
+def _is_within(path: Path, root: Path) -> bool:
+    try:
+        path.resolve().relative_to(root.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def _copy_skill_tree(src: Path, dst: Path) -> tuple[int, list[str]]:
+    """Copy skill files safely into dst, rejecting external/dangling symlinks so the sandbox stays 100% isolated."""
+    src_root = src.resolve()
     dst.mkdir(parents=True, exist_ok=True)
     copied = 0
-    for item in sorted(src.iterdir()):
-        if item.name in _SKIP_DIRS or item.name.endswith(".pyc"):
-            continue
-        target = dst / item.name
-        if item.is_dir():
-            shutil.copytree(
-                item,
-                target,
-                ignore=shutil.ignore_patterns(*_SKIP_DIRS, "*.pyc", ".DS_Store"),
-                dirs_exist_ok=True,
-            )
-            copied += sum(1 for p in target.rglob("*") if p.is_file())
-        elif item.is_file() and item.name != ".DS_Store":
-            shutil.copy2(item, target)
-            copied += 1
-    return copied
+    skipped_symlinks: list[str] = []
+
+    def _walk(cur_src: Path, cur_dst: Path) -> None:
+        nonlocal copied
+        cur_dst.mkdir(parents=True, exist_ok=True)
+        for item in sorted(cur_src.iterdir()):
+            if item.name in _SKIP_DIRS or item.name == ".DS_Store" or item.name.endswith(".pyc"):
+                continue
+            target = cur_dst / item.name
+            if item.is_symlink():
+                if not item.exists() or not _is_within(item, src_root):
+                    skipped_symlinks.append(item.relative_to(src_root).as_posix())
+                    continue
+                resolved = item.resolve()
+                if resolved.is_dir():
+                    _walk(resolved, target)
+                elif resolved.is_file():
+                    shutil.copy2(resolved, target)
+                    copied += 1
+            elif item.is_dir():
+                _walk(item, target)
+            elif item.is_file():
+                shutil.copy2(item, target)
+                copied += 1
+
+    _walk(src_root, dst)
+    return copied, skipped_symlinks
 
 
 def _export_git_ref_tree(repo: Path, git_ref: str, dst: Path) -> bool:
@@ -88,12 +109,20 @@ def create_sandbox(
     packets_dir.mkdir(parents=True, exist_ok=True)
 
     used_git_ref = False
+    baseline_warning = None
+    skipped_symlinks: list[str] = []
     if baseline_ref and baseline_ref.upper() != "WORKING_TREE":
         used_git_ref = _export_git_ref_tree(target, baseline_ref, arm_a)
         if not used_git_ref:
-            raise ValueError(f"Could not export git ref '{baseline_ref}' from {target}")
+            if baseline_ref.upper() == "HEAD":
+                baseline_warning = (
+                    f"Target '{target}' has no valid git HEAD; fell back cleanly to WORKING_TREE snapshot."
+                )
+                _, skipped_symlinks = _copy_skill_tree(target, arm_a)
+            else:
+                raise ValueError(f"Could not export git ref '{baseline_ref}' from {target}")
     else:
-        _copy_skill_tree(target, arm_a)
+        _, skipped_symlinks = _copy_skill_tree(target, arm_a)
 
     _copy_skill_tree(arm_a, arm_b)
     _init_local_git(arm_b)
@@ -104,6 +133,8 @@ def create_sandbox(
         "target_repo": str(target),
         "target_git_head": git_head_short(target),
         "baseline_ref": baseline_ref if used_git_ref else "WORKING_TREE",
+        "baseline_warning": baseline_warning,
+        "skipped_external_symlinks": skipped_symlinks,
         "sandbox_dir": str(sb),
         "arm_a_dir": str(arm_a),
         "arm_b_dir": str(arm_b),
@@ -185,7 +216,9 @@ def promote_sandbox(
     for rel in d["modified"] + d["deleted"]:
         t_file = target / rel
         a_file = arm_a / rel
-        if t_file.is_file() and a_file.is_file() and not filecmp.cmp(t_file, a_file, shallow=False):
+        if t_file.exists() != a_file.exists():
+            conflicts.append(rel)
+        elif t_file.is_file() and a_file.is_file() and not filecmp.cmp(t_file, a_file, shallow=False):
             conflicts.append(rel)
     for rel in d["added"]:
         if (target / rel).exists():
@@ -202,10 +235,12 @@ def promote_sandbox(
             src = arm_b / rel
             dst = target / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
+            if dst.is_symlink():
+                dst.unlink()
             shutil.copy2(src, dst)
         for rel in d["deleted"]:
             dst = target / rel
-            if dst.is_file():
+            if dst.is_symlink() or dst.is_file():
                 dst.unlink()
 
     return {

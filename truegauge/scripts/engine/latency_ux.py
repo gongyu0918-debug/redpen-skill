@@ -88,6 +88,7 @@ def evaluate_draft_latency(
     ref_reads: int | None = None,
     tool_calls: int | None = None,
     sla: dict[str, Any] | None = None,
+    use_zh: bool = False,
 ) -> dict[str, Any]:
     """Evaluate a single draft's end-to-end latency against its length-scaled UX budget."""
     budget = compute_length_budget(chars, has_docx=has_docx, sla=sla)
@@ -97,37 +98,48 @@ def evaluate_draft_latency(
     sev_s = budget["severe_sec"]
     overrun = round(w / fail_s, 3) if fail_s > 0 else 0.0
 
-    diag_bits = [f"{chars}字({budget['length_tier']})"]
-    if has_docx:
-        diag_bits.append("含DOCX生成")
-    if ref_reads is not None:
-        diag_bits.append(f"读参考{ref_reads}次")
-    if tool_calls is not None:
-        diag_bits.append(f"工具调用{tool_calls}次")
-    diag = "、".join(diag_bits)
-
-    if w > sev_s:
-        status = "SEVERE_SLOW"
-        severity = "P0"
-        feedback = (
-            f"成稿耗时 {w}s，严重超出 {budget['length_tier']} 档红线 {fail_s}s（{overrun}×；{diag}），"
-            "用户体感明显卡顿，请排查规则检索过重或工具循环。"
-        )
-    elif w > fail_s:
-        status = "SLOW_EXCEEDED"
-        severity = "P1"
-        feedback = (
-            f"成稿耗时 {w}s，超出 {budget['length_tier']} 档上限 {fail_s}s（{overrun}×；{diag}），"
-            "体感偏慢，建议精简无关参考读取或冗余校验轮次。"
-        )
-    elif w > warn_s:
-        status = "SLOW_WARN"
-        severity = "P2"
-        feedback = f"成稿耗时 {w}s，接近 {budget['length_tier']} 档上限 {fail_s}s（提醒线 {warn_s}s；{diag}）。"
+    if use_zh:
+        diag_bits = [f"{chars}字({budget['length_tier']})"]
+        if has_docx:
+            diag_bits.append("含DOCX生成")
+        if ref_reads is not None:
+            diag_bits.append(f"读参考{ref_reads}次")
+        if tool_calls is not None:
+            diag_bits.append(f"工具调用{tool_calls}次")
+        diag = "、".join(diag_bits)
+        if w > sev_s:
+            status, severity = "SEVERE_SLOW", "P0"
+            feedback = f"成稿耗时 {w}s，严重超出 {budget['length_tier']} 档红线 {fail_s}s（{overrun}×；{diag}），请排查规则检索过重或工具循环。"
+        elif w > fail_s:
+            status, severity = "SLOW_EXCEEDED", "P1"
+            feedback = f"成稿耗时 {w}s，超出 {budget['length_tier']} 档上限 {fail_s}s（{overrun}×；{diag}），建议精简无关参考读取或冗余校验轮次。"
+        elif w > warn_s:
+            status, severity = "SLOW_WARN", "P2"
+            feedback = f"成稿耗时 {w}s，接近 {budget['length_tier']} 档上限 {fail_s}s（提醒线 {warn_s}s；{diag}）。"
+        else:
+            status, severity = "OK", None
+            feedback = f"成稿耗时 {w}s，符合 {budget['length_tier']} 档体感预期（目标≤{budget['target_sec']}s）。"
     else:
-        status = "OK"
-        severity = None
-        feedback = f"成稿耗时 {w}s，符合 {budget['length_tier']} 档体感预期（目标≤{budget['target_sec']}s）。"
+        diag_bits = [f"{chars} chars ({budget['length_tier']})"]
+        if has_docx:
+            diag_bits.append("with DOCX")
+        if ref_reads is not None:
+            diag_bits.append(f"{ref_reads} ref reads")
+        if tool_calls is not None:
+            diag_bits.append(f"{tool_calls} tool calls")
+        diag = ", ".join(diag_bits)
+        if w > sev_s:
+            status, severity = "SEVERE_SLOW", "P0"
+            feedback = f"Draft latency {w}s severely exceeds {budget['length_tier']} ceiling {fail_s}s ({overrun}x; {diag}); inspect excessive reference loading or tool loops."
+        elif w > fail_s:
+            status, severity = "SLOW_EXCEEDED", "P1"
+            feedback = f"Draft latency {w}s exceeds {budget['length_tier']} ceiling {fail_s}s ({overrun}x; {diag}); trim unnecessary reference reads or validation passes."
+        elif w > warn_s:
+            status, severity = "SLOW_WARN", "P2"
+            feedback = f"Draft latency {w}s approaches {budget['length_tier']} ceiling {fail_s}s (warn {warn_s}s; {diag})."
+        else:
+            status, severity = "OK", None
+            feedback = f"Draft latency {w}s within {budget['length_tier']} target (<= {budget['target_sec']}s)."
 
     return {
         "case_id": case_id,
@@ -155,6 +167,7 @@ def evaluate_batch_latency(
     records: list[dict[str, Any]],
     *,
     sla: dict[str, Any] | None = None,
+    use_zh: bool = False,
 ) -> dict[str, Any]:
     """Evaluate a batch of drafts (each having case_id, chars, wall_sec, optional has_docx/ref_reads/tool_calls)."""
     evaluated: list[dict[str, Any]] = []
@@ -170,6 +183,7 @@ def evaluate_batch_latency(
                 ref_reads=rec.get("ref_reads_count"),
                 tool_calls=rec.get("tool_calls_count"),
                 sla=sla,
+                use_zh=use_zh,
             )
         )
 

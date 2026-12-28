@@ -1,7 +1,7 @@
 """Visual & Multimodal Artifact Inspection Ledger for TrueGauge.
 
-Provides zero-dependency inspection for DOCX (SHA256, embedded media, date consistency, LibreOffice PDF/PNG
-rendering + embedded font check) and XLSX (formulas, cached formula errors, page setup), plus visual verdict
+Provides zero-dependency inspection for DOCX (SHA256, embedded media, LibreOffice PDF/PNG rendering +
+embedded font check) and XLSX (formulas, cached formula errors, page setup), plus visual verdict
 validation, calibration scoring, and text + visual ledger merging.
 """
 from __future__ import annotations
@@ -16,6 +16,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 from typing import Any
 from xml.etree import ElementTree as ET
@@ -234,21 +235,27 @@ def score_visual_calibration(
                 rtot += len(exp["expected_rubric_ids"])
                 got = {f["rubric_id"] for f in r["findings"] if f["layer"] != "renderer_artifact"}
                 rhits += sum(1 for eid in exp["expected_rubric_ids"] if eid in got)
-        rec = round(tp / (tp + fn), 4) if (tp + fn) else 1.0
-        fpr = round(fp / (fp + tn), 4) if (fp + tn) else 0.0
+        pos_n = tp + fn
+        neg_n = fp + tn
+        cov = round((pos_n + neg_n) / max(1, len(gt)), 4)
+        rec = round(tp / pos_n, 4) if pos_n else None
+        fpr = round(fp / neg_n, 4) if neg_n else None
         per_rev[rev] = {
+            "evaluated_cases": pos_n + neg_n,
+            "expected_cases": len(gt),
+            "coverage_rate": cov,
             "tp": tp,
             "fn": fn,
             "fp": fp,
             "tn": tn,
             "defect_recall": rec,
-            "defect_recall_ci95": wilson_ci_95(tp, tp + fn),
+            "defect_recall_ci95": wilson_ci_95(tp, pos_n),
             "false_positive_rate": fpr,
-            "fpr_ci95": wilson_ci_95(fp, fp + tn),
+            "fpr_ci95": wilson_ci_95(fp, neg_n),
             "rubric_id_recall": round(rhits / rtot, 4) if rtot else 1.0,
             "missed_cases": missed,
             "false_positive_cases": fps,
-            "passed_gate": rec >= min_recall and fpr <= max_fpr,
+            "passed_gate": (cov >= 0.95) and (pos_n >= 1) and (neg_n >= 1) and (rec is not None and rec >= min_recall) and (fpr is not None and fpr <= max_fpr),
         }
     return {
         "all_reviewers_passed": bool(per_rev) and all(v["passed_gate"] for v in per_rev.values()),
@@ -298,17 +305,48 @@ def inspect_xlsx_artifact(xlsx_path: Path) -> dict[str, Any]:
     error_cells: list[dict[str, str]] = []
 
     with zipfile.ZipFile(xlsx_path, "r") as zf:
-        wb_names: list[str] = []
+        # Resolve exact sheet name -> worksheet XML path via workbook.xml + workbook.xml.rels (handles 10+ sheets!)
+        rel_map: dict[str, str] = {}
+        if "xl/_rels/workbook.xml.rels" in zf.namelist():
+            rels_root = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
+            for rel in rels_root.iter():
+                if rel.tag.endswith("}Relationship") or rel.tag == "Relationship":
+                    rid = rel.attrib.get("Id", "")
+                    tgt = rel.attrib.get("Target", "").lstrip("/")
+                    if rid and tgt:
+                        rel_map[rid] = tgt if tgt.startswith("xl/") else f"xl/{tgt}"
+
+        ordered_sheets: list[tuple[str, str]] = []
         if "xl/workbook.xml" in zf.namelist():
             wb_root = ET.fromstring(zf.read("xl/workbook.xml"))
             for el in wb_root.iter():
                 if el.tag.endswith("}sheet") or el.tag == "sheet":
-                    wb_names.append(el.attrib.get("name", ""))
+                    sname = el.attrib.get("name", "")
+                    rid = ""
+                    for k, v in el.attrib.items():
+                        if k.endswith("}id") or k == "r:id":
+                            rid = v
+                            break
+                    sfile = rel_map.get(rid, "")
+                    if sfile and sfile in zf.namelist():
+                        ordered_sheets.append((sname, sfile))
+                    else:
+                        ordered_sheets.append((sname, ""))
 
-        sheet_files = sorted(n for n in zf.namelist() if re.match(r"^xl/worksheets/sheet\d+\.xml$", n))
-        for idx, sfile in enumerate(sheet_files):
+        if not ordered_sheets or any(not sf for _, sf in ordered_sheets):
+            # Fallback: natural numeric sort on xl/worksheets/sheetN.xml
+            sheet_files = sorted(
+                (n for n in zf.namelist() if re.match(r"^xl/worksheets/sheet\d+\.xml$", n)),
+                key=lambda n: int(re.search(r"sheet(\d+)\.xml$", n).group(1)),
+            )
+            wb_names = [nm for nm, _ in ordered_sheets]
+            ordered_sheets = [
+                (wb_names[idx] if idx < len(wb_names) else Path(sf).stem, sf)
+                for idx, sf in enumerate(sheet_files)
+            ]
+
+        for sname, sfile in ordered_sheets:
             root = ET.fromstring(zf.read(sfile))
-            sname = wb_names[idx] if idx < len(wb_names) else Path(sfile).stem
             f_cnt = 0
             s_errs = 0
             page_setup: dict[str, str] = {}
@@ -422,10 +460,12 @@ def _render_docx_fallback(docx_path: Path, pages_dir: Path, *, dpi: int = 150) -
     pdf_path = pdfs[0]
     swift_script = Path(__file__).resolve().parent / "render_pdf_pages.swift"
     pages_text_json = pages_dir / "pages_text.json"
-    swift_bin = shutil.which("swift")
+    swift_bin = shutil.which("swift") if sys.platform == "darwin" else None
     pdftoppm_bin = shutil.which("pdftoppm")
+    pdftotext_bin = shutil.which("pdftotext")
     sproc_rc = 0
     pages_meta: list[dict[str, Any]] = []
+    text_extracted = False
     if swift_bin and swift_script.is_file():
         sproc = subprocess.run(
             [swift_bin, str(swift_script), str(pdf_path), str(pages_dir), str(dpi), str(pages_text_json)],
@@ -437,6 +477,7 @@ def _render_docx_fallback(docx_path: Path, pages_dir: Path, *, dpi: int = 150) -
         sproc_rc = sproc.returncode
         meta = json.loads(pages_text_json.read_text(encoding="utf-8")) if pages_text_json.is_file() else {}
         pages_meta = meta.get("pages") or []
+        text_extracted = bool(pages_meta)
     elif pdftoppm_bin:
         sproc = subprocess.run(
             [pdftoppm_bin, "-png", "-r", str(dpi), str(pdf_path), str(pages_dir / "page")],
@@ -446,24 +487,36 @@ def _render_docx_fallback(docx_path: Path, pages_dir: Path, *, dpi: int = 150) -
             timeout=90,
         )
         sproc_rc = sproc.returncode
-        for idx, raw_p in enumerate(sorted(pages_dir.glob("page-*.png")), 1):
-            norm_p = pages_dir / f"page_{idx:02d}.png"
+        raw_pngs = sorted(
+            pages_dir.glob("page-*.png"),
+            key=lambda p: int(re.search(r"(\d+)$", p.stem).group(1)) if re.search(r"(\d+)$", p.stem) else 0,
+        )
+        page_texts: list[str] = []
+        if pdftotext_bin:
+            tp = subprocess.run([pdftotext_bin, str(pdf_path), "-"], capture_output=True, text=True, encoding="utf-8", timeout=30)
+            if tp.returncode == 0 and tp.stdout:
+                page_texts = tp.stdout.split("\x0c")
+                text_extracted = True
+        for idx, raw_p in enumerate(raw_pngs, 1):
+            norm_p = pages_dir / f"page_{idx:04d}.png"
             raw_p.replace(norm_p)
-            pages_meta.append({"page": idx, "file": norm_p.name, "orientation": "unknown", "text": ""})
+            ptxt = page_texts[idx - 1].strip() if idx - 1 < len(page_texts) else ""
+            nel = len([ln for ln in ptxt.splitlines() if ln.strip()]) if text_extracted else None
+            pages_meta.append({"page": idx, "file": norm_p.name, "orientation": "unknown", "text": ptxt, "non_empty_lines": nel})
     pngs = sorted(str(p) for p in pages_dir.glob("page_*.png"))
     all_text = "\n".join(str(p.get("text") or p.get("text_preview") or "") for p in pages_meta)
-    has_cjk_text = bool(re.search(r"[\u4e00-\u9fff]", all_text))
+    has_cjk_text = bool(re.search(r"[\u4e00-\u9fff]", all_text)) if text_extracted else False
     font_report = inspect_pdf_fonts(pdf_path, has_cjk_text=has_cjk_text)
     anomalies: list[str] = []
-    if not font_report["cjk_fonts_ok"]:
+    if text_extracted and not font_report["cjk_fonts_ok"]:
         anomalies.append(
             "RENDERER_CJK_FONT_MISSING: PDF contains CJK text but embedded zero CJK fonts; inspect FONTCONFIG_FILE and installed fonts."
         )
-    if len(pages_meta) >= 2:
+    if text_extracted and len(pages_meta) >= 2:
         last_p = pages_meta[-1]
-        if int(last_p.get("non_empty_lines", 0)) <= 1:
+        if last_p.get("non_empty_lines") is not None and int(last_p["non_empty_lines"]) <= 1:
             anomalies.append(
-                f"orphan_tail_hint: page {last_p['page']} has only {last_p.get('non_empty_lines', 0)} non-empty line(s)"
+                f"orphan_tail_hint: page {last_p['page']} has only {last_p['non_empty_lines']} non-empty line(s)"
             )
     return {
         "fallback_renderer": True,

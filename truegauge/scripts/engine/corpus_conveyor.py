@@ -361,6 +361,34 @@ def summarize_conveyor(state_dir: Path) -> dict[str, Any]:
     }
 
 
+def _assign_stratified_cal_splits(docs: dict[str, dict[str, Any]], *, val_ratio: float = 0.5) -> bool:
+    """Assign permanent, disjoint dev/val splits stratified by (source_kind, quality_tier, genre) so dev and val NEVER overlap."""
+    changed = False
+    strata: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+    for d in sorted(docs.values(), key=lambda x: x["doc_id"]):
+        if d.get("pool") not in ("calibrate", "retired"):
+            continue
+        key = (str(d.get("source_kind", "real_clean")), str(d.get("quality_tier", "medium")), str(d.get("genre", "document")))
+        strata.setdefault(key, []).append(d)
+
+    for _, group in sorted(strata.items()):
+        # Preserve already-assigned splits; assign unassigned ones alternating val/dev to stay balanced & disjoint
+        val_cnt = sum(1 for d in group if d.get("cal_split") == "val")
+        dev_cnt = sum(1 for d in group if d.get("cal_split") == "dev")
+        for d in group:
+            if d.get("cal_split") in ("dev", "val"):
+                continue
+            # Prefer val first when a stratum has only 1 doc so val always has coverage
+            if val_cnt <= dev_cnt * (val_ratio / max(0.01, 1.0 - val_ratio)):
+                d["cal_split"] = "val"
+                val_cnt += 1
+            else:
+                d["cal_split"] = "dev"
+                dev_cnt += 1
+            changed = True
+    return changed
+
+
 def export_calibration_ground_truth(
     state_dir: Path,
     *,
@@ -370,21 +398,29 @@ def export_calibration_ground_truth(
     split: str = "val",
     max_per_tier: dict[str, int] | None = None,
     include_errata: bool = True,
+    default_rubric_id: str = "R1.1",
 ) -> dict[str, Any]:
-    """Export weighted ground_truth.json from the calibrate/retired pool (NEVER from sealed or eval)."""
+    """Export disjoint dev/val (or all) weighted ground_truth.json from calibrate/retired pools (NEVER sealed/eval)."""
     for p in pools:
         if p in ("sealed", "eval"):
             raise ValueError(f"Pool '{p}' is reserved for release/Skill eval and CANNOT be exported to calibrate calipers!")
     idx = load_conveyor_index(state_dir)
+    all_docs = idx.get("docs") or {}
+    if _assign_stratified_cal_splits(all_docs):
+        save_conveyor_index(state_dir, idx)
+
     docs = [
         d
-        for d in sorted((idx.get("docs") or {}).values(), key=lambda x: x["doc_id"])
-        if d["pool"] in pools and d["purpose"] not in exclude_purposes
+        for d in sorted(all_docs.values(), key=lambda x: x["doc_id"])
+        if d["pool"] in pools
+        and d["purpose"] not in exclude_purposes
+        and (split == "all" or d.get("cal_split") == split)
     ]
     limits = max_per_tier or {}
     items: list[dict[str, Any]] = []
     clean_by_tier: dict[str, list[dict[str, Any]]] = {"high": [], "medium": [], "low": []}
     for d in docs:
+        doc_split = str(d.get("cal_split") or ("val" if split == "all" else split))
         sk = d.get("source_kind", "real_clean")
         if sk == "official_errata":
             if not include_errata:
@@ -393,7 +429,7 @@ def export_calibration_ground_truth(
             items.append(
                 {
                     "case_id": d["doc_id"],
-                    "split": split,
+                    "split": doc_split,
                     "genre": es.get("original_genre") or d["genre"],
                     "purpose": "errata_correction",
                     "chars": d.get("chars", 0),
@@ -404,10 +440,10 @@ def export_calibration_ground_truth(
                     "issuer_name": d.get("issuer_name", ""),
                     "source_kind": "official_errata",
                     "expected_verdict": es.get("expected_verdict", "FAIL"),
-                    "expected_rubric_ids": es.get("expected_rubric_ids") or ["R1.1"],
+                    "expected_rubric_ids": es.get("expected_rubric_ids") or ([default_rubric_id] if default_rubric_id else []),
                     "text_file": d["text_file"],
                     "source_brief": es.get("source_brief", ""),
-                    "notes": f"[Official Errata] {es.get('error_summary') or d.get('notes', '')}",
+                    "notes": f"[Official Errata] {es.get('error_summary') or es.get('defect_description') or d.get('notes', '')}",
                 }
             )
             continue
@@ -431,10 +467,11 @@ def export_calibration_ground_truth(
         else:
             selected = cands
         for d in selected:
+            doc_split = str(d.get("cal_split") or ("val" if split == "all" else split))
             items.append(
                 {
                     "case_id": d["doc_id"],
-                    "split": split,
+                    "split": doc_split,
                     "genre": d["genre"],
                     "purpose": d["purpose"],
                     "chars": d.get("chars", 0),
@@ -454,7 +491,9 @@ def export_calibration_ground_truth(
     write_json(out_path, items)
     return {
         "exported": len(items),
+        "split": split,
         "out_path": str(out_path),
+        "by_split": dict(Counter(x["split"] for x in items)),
         "by_tier": dict(Counter(x["quality_tier"] for x in items)),
         "by_fine_length": dict(Counter(x["fine_length_bucket"] for x in items)),
         "by_source_kind": dict(Counter(x["source_kind"] for x in items)),
@@ -468,6 +507,7 @@ def export_gold_vs_gold_pairs(
     tiers: tuple[str, ...] = ("high", "medium"),
     exclude_purposes: tuple[str, ...] = ("media_commentary", "errata_correction"),
     max_pairs: int = 8,
+    max_chars: int = 0,
 ) -> list[dict[str, Any]]:
     """Pair two REAL unmodified documents of the same genre & tier to audit Turing judge bias / carrier shortcuts."""
     idx = load_conveyor_index(state_dir)
@@ -477,7 +517,7 @@ def export_gold_vs_gold_pairs(
             continue
         if d["purpose"] in exclude_purposes or d.get("source_kind", "real_clean") != "real_clean":
             continue
-        if d["chars"] < 150 or d["chars"] > 12000:
+        if d["chars"] < 150 or (max_chars > 0 and d["chars"] > max_chars):
             continue
         by_bucket.setdefault((d["genre"], d["quality_tier"]), []).append(d)
 

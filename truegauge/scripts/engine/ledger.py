@@ -365,6 +365,8 @@ def score_calibration(
     rubric_map: dict[str, dict[str, Any]],
     governance: dict[str, Any] | None = None,
     split: str | None = None,
+    expected_reviewers: list[str] | None = None,
+    policy_violations_by_reviewer: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     gov = dict(DEFAULT_GOVERNANCE)
     if governance:
@@ -377,10 +379,24 @@ def score_calibration(
     gt = {item["case_id"]: item for item in gt_items}
     scoped_rows = [r for r in rows if r["case_id"] in gt]
     by_reviewer: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for exp_rev in expected_reviewers or []:
+        by_reviewer.setdefault(exp_rev, [])
     for r in scoped_rows:
         if r.get("is_arbitration"):
             continue
         by_reviewer[r["reviewer_id"]].append(r)
+
+    # Deduplicate per (reviewer_id, case_id) in case a manual JSONL contains repeated lines
+    for rev in list(by_reviewer.keys()):
+        seen_rev_cids: set[str] = set()
+        deduped: list[dict[str, Any]] = []
+        for r in by_reviewer[rev]:
+            cid = r["case_id"]
+            if cid in seen_rev_cids:
+                continue
+            seen_rev_cids.add(cid)
+            deduped.append(r)
+        by_reviewer[rev] = deduped
 
     per_reviewer: dict[str, Any] = {}
     fp_by_rubric: Counter[str] = Counter()
@@ -391,7 +407,9 @@ def score_calibration(
 
     min_recall = float(gov["calibration_min_recall"])
     max_fpr = float(gov["calibration_max_fpr"])
+    min_coverage = float(gov.get("calibration_min_coverage", 0.95))
     allow_clean_p0 = bool(gov["calibration_allow_clean_p0"])
+    pv_map = policy_violations_by_reviewer or {}
 
     _TIER_DEFAULT_WEIGHTS = {"high": 1.0, "medium": 0.6, "low": 0.25}
     _FINE_LEN_ORDER = ("ultra_short", "short", "medium", "long", "extra_long")
@@ -510,6 +528,8 @@ def score_calibration(
                         }
                     )
                     for f in eff_p01:
+                        if f.get("failure_mode_id") == "invalid_rubric_citation":
+                            continue
                         rid = f["rubric_id"]
                         fp_by_rubric[rid] += 1
                         dim = rubric_map[rid]["dimension"] if rid in rubric_map else "OPEN"
@@ -532,7 +552,9 @@ def score_calibration(
 
             exp_rids = exp.get("expected_rubric_ids") or []
             if exp_rids:
-                got_rids = {f["rubric_id"] for f in real_p01}
+                got_rids = {
+                    f["rubric_id"] for f in real_p01 if f.get("failure_mode_id") != "invalid_rubric_citation"
+                }
                 got_dims = {rubric_map[rid]["dimension"] for rid in got_rids if rid in rubric_map}
                 for eid in exp_rids:
                     rubric_total += 1
@@ -549,10 +571,10 @@ def score_calibration(
         neg_n = fp + tn
         total_evaluated = pos_n + neg_n
         coverage = round(total_evaluated / max(1, len(gt)), 4)
-        recall = round(tp / pos_n, 4) if pos_n else 1.0
+        recall: float | None = round(tp / pos_n, 4) if pos_n else None
         errata_recall = round(errata_tp / (errata_tp + errata_fn), 4) if (errata_tp + errata_fn) else None
-        fpr = round(fp / neg_n, 4) if neg_n else 0.0
-        weighted_fpr = round(weighted_fp_sum / weighted_clean_total, 4) if weighted_clean_total > 0 else 0.0
+        fpr: float | None = round(fp / neg_n, 4) if neg_n else None
+        weighted_fpr: float | None = round(weighted_fp_sum / weighted_clean_total, 4) if weighted_clean_total > 0 else None
 
         per_tier_stats: dict[str, Any] = {}
         for tname in ("high", "medium", "low"):
@@ -624,7 +646,25 @@ def score_calibration(
         eff_fpr_for_gate = weighted_fpr if has_tiered else fpr
         high_ok = True if high_fpr is None else (high_fpr <= max_fpr)
         p0_ok = allow_clean_p0 or ((high_p0 == 0) if has_tiered else (clean_p0_cases == 0))
-        passed_gate = (recall >= min_recall) and (eff_fpr_for_gate <= max_fpr) and high_ok and p0_ok
+        pol_viols = int(pv_map.get(rev, 0))
+        gate_failure_reasons: list[str] = []
+        if coverage < min_coverage:
+            gate_failure_reasons.append(f"LOW_COVERAGE: {coverage:.1%} < {min_coverage:.1%} ({total_evaluated}/{len(gt)})")
+        if pos_n == 0:
+            gate_failure_reasons.append("NO_DEFECT_CASES_EVALUATED: split lacks defect/errata cases required to prove recall")
+        elif recall is not None and recall < min_recall:
+            gate_failure_reasons.append(f"LOW_RECALL: {recall:.1%} < {min_recall:.1%}")
+        if neg_n == 0:
+            gate_failure_reasons.append("NO_CLEAN_CONTROLS_EVALUATED: split lacks clean controls required to measure FPR")
+        elif eff_fpr_for_gate is not None and eff_fpr_for_gate > max_fpr:
+            gate_failure_reasons.append(f"HIGH_FPR: {eff_fpr_for_gate:.1%} > {max_fpr:.1%}")
+        if not high_ok:
+            gate_failure_reasons.append(f"HIGH_TIER_FPR_EXCEEDED: {high_fpr:.1%} > {max_fpr:.1%}")
+        if not p0_ok:
+            gate_failure_reasons.append(f"CLEAN_CONTROL_P0: {high_p0 if has_tiered else clean_p0_cases} blocking P0 false positive(s)")
+        if pol_viols > 0:
+            gate_failure_reasons.append(f"POLICY_OR_SCHEMA_VIOLATIONS: {pol_viols} finding(s) broke rubric ID or severity-cap rules")
+        passed_gate = len(gate_failure_reasons) == 0
         per_reviewer[rev] = {
             "evaluated_cases": total_evaluated,
             "expected_cases": len(gt),
@@ -642,6 +682,8 @@ def score_calibration(
             "high_tier_fpr": high_fpr,
             "high_tier_p0_cases": high_p0,
             "clean_control_p0_cases": clean_p0_cases,
+            "policy_violation_count": pol_viols,
+            "gate_failure_reasons": gate_failure_reasons,
             "per_tier_stats": per_tier_stats,
             "per_length_bucket_stats": per_length_bucket_stats,
             "length_distortion_alarm": bool(length_distortion_reasons),
@@ -687,6 +729,7 @@ def score_calibration(
         "gate_thresholds": {
             "min_recall": min_recall,
             "max_fpr": max_fpr,
+            "min_coverage": min_coverage,
             "allow_clean_p0": allow_clean_p0,
         },
         "all_reviewers_passed": all_passed,

@@ -9,7 +9,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-TrueGauge is a dedicated, zero-dependency Agent Skill for double-loop calibration and adversarial evaluation of **non-deterministic professional writing and document-generation Agent Skills**. It makes **zero external API calls** and requires **no pay-as-you-go API keys** — every review, adversarial test, and candidate draft runs directly on the models already included in your host agent harness via isolated subagents, clean sessions, and temporary sandbox workspaces.
+TrueGauge is a dedicated, zero-dependency Agent Skill for double-loop calibration and adversarial evaluation of **non-deterministic professional writing and document-generation Agent Skills**. Every review, adversarial test, and candidate draft runs natively on your host agent harness's models via sharded blind packets, isolated sessions, and temporary sandbox workspaces.
 
 ![TrueGauge Double-Loop Architecture](assets/double-loop-en.svg)
 
@@ -20,14 +20,14 @@ Most agent evaluation tools focus on coding and tool-use benchmarks where compil
 - **Designed for**: Non-deterministic text and professional document skills — official correspondence, academic papers, legal and compliance policies, incident postmortems, RFCs, audit reports, financial memos, and technical documentation in any language.
 - **Not designed for**: Replacing unit tests on coding skills, judging purely subjective fiction or poetry, or evaluating audio, video, or long-horizon GUI agents.
 
-## Host-Harness Native Design: Zero API Keys, Full Context Isolation
+## Host-Native Isolation & Scale Architecture
 
-Paying extra per-token API fees just to evaluate a skill you already run inside an AI subscription harness adds unnecessary friction. TrueGauge is packaged purely as a host-native Agent Skill that runs on **whatever models your host harness already provides** — compatible with Antigravity, Codex, OpenCode, DeepSeek Harness, WorkBuddy, Claude Code, Cursor, or any `SKILL.md`-compatible agent:
+TrueGauge ships as a standard Agent Skill compatible with Antigravity, Codex, OpenCode, DeepSeek Harness, WorkBuddy, Claude Code, Cursor, and any `SKILL.md`-compatible harness:
 
-- **Use Your Subscription Models Directly**: If your host subscription exposes multiple models — for example, selecting two distinct models inside Antigravity, WorkBuddy, OpenCode, or Claude Code — TrueGauge runs parallel blind reviewers across those host models and aggregates cross-family consensus automatically. On single-model hosts, every command works cleanly with one model too.
-- **Physical `blind/` vs. `private/` Isolation**: Every exported evaluation packet puts only the anonymized texts and judge instructions inside `blind/` — and physically splits `blind_checklist/` from `blind_open/` during dual-channel audits — while answer keys remain locked inside `private/`. Fresh subagents or clean new sessions read only `blind/` with web search disabled.
-- **Temporary `sandbox` Repository for Safe Skill Evolution**: `sandbox create` clones your target skill into an isolated temporary workspace with a frozen `arm_a_baseline/` snapshot and an editable `arm_b_candidate/` copy. The writer edits candidate rules inside `arm_b_candidate/` using only `--writer-view` aggregate feedback, compares both arms blindly, and calls `sandbox promote` only after all gates pass — leaving your main repository untouched whenever an experiment regresses.
-- **Zero Network Calls in the Engine**: `truegauge/scripts/truegauge.py` uses Python 3.10+ standard library only, makes zero outbound HTTP requests, and tolerantly parses raw JSON, Markdown code fences, CLI JSON envelopes, or NDJSON streams from any host.
+- **Multi-Model Cross-Family Cold Review**: When your host exposes multiple models — for example, selecting two distinct models inside Antigravity, WorkBuddy, OpenCode, or Claude Code — TrueGauge runs parallel blind reviewers across those models and aggregates cross-family consensus automatically. On single-model hosts, every workflow runs cleanly with one model as well.
+- **Physical Answer-Key & Sharded Blind Isolation**: Every exported packet puts only label-free sharded review files inside `--out-dir/blind/` — splitting `blind_checklist/` from `blind_open/` on dual-channel audits — while all answer keys and `holdout.json` stay locked inside external `~/.config/truegauge/profiles/<skill>/`. Automatic sharding (`--shard-size 5`, zero mid-document truncation) prevents context-window and tool-read truncation cliffs on full 30–50 document workloads, and repeatable `--verdicts` flags merge shards per host judge seamlessly.
+- **Temporary `sandbox` Repository & Clean Writer Separation**: `sandbox create` copies your target skill into an isolated temporary workspace with a frozen `arm_a_baseline/` snapshot and an editable `arm_b_candidate/` copy. Each case is drafted in a fresh session (`draft-export`), candidate edits run in an uncontaminated writer session reading only `--writer-view` aggregate feedback, and `sandbox promote` updates your main repository only after all gates pass.
+- **Zero-Dependency Local Engine**: `truegauge/scripts/truegauge.py` uses Python 3.10+ standard library only and tolerantly parses raw JSON, Markdown code fences, CLI JSON envelopes, or NDJSON streams from any host.
 
 ## Why Conventional LLM-as-a-Judge Fails on Writing Skills
 
@@ -102,7 +102,7 @@ Even though Open-Weight Model B passed overall weighted FPR in open mode, the fi
 
 ## Installation & Quickstart
 
-Requires Python 3.10+ with zero third-party packages and zero external API keys.
+Requires Python 3.10+ with zero third-party packages.
 
 ### 1. Install the Skill Into Your Host Harness
 
@@ -110,29 +110,29 @@ Copy the `truegauge/` directory into your agent's skill folder — compatible wi
 
 > Install the `truegauge` skill from https://github.com/gongyu0918-debug/truegauge into my skills directory.
 
-### 2. Run Calibration & Sandbox Evolution Using Only Your Host Models
+### 2. Run Calibration & Sandbox Evolution Inside Your Host
 
-Once installed, ask your host agent to run TrueGauge using your preferred host models — for example, two different models under your subscription for cross-family cold review — or invoke the offline CLI directly:
+Once installed, ask your host agent to run TrueGauge using your preferred models — for example, two different models under your host for cross-family cold review — or invoke the local CLI directly:
 
 ```bash
-# 1. Initialize external sidecar profile (~/.config/truegauge/profiles/<skill>/)
-python3 truegauge/scripts/truegauge.py --target /path/to/your-writing-skill init --domain general_writing
+# 1. Initialize external sidecar profile (~/.config/truegauge/profiles/<skill>/) with 4-dimension starter rubric
+python3 <SKILL_DIR>/scripts/truegauge.py --target /path/to/your-writing-skill init --domain general_writing
 
-# 2. Export blind calibration packet (label-free inputs in blind/, keys locked in private/)
-python3 truegauge/scripts/truegauge.py --target /path/to/your-writing-skill calibrate export \
-  --split val --mode open --open-persona strict_recipient --ground-truth cal_val.json --out-dir /tmp/tg_cal
+# 2. Export sharded blind calibration packet (only label-free shards in blind/; keys stay locked in sidecar state)
+python3 <SKILL_DIR>/scripts/truegauge.py --target /path/to/your-writing-skill calibrate export \
+  --split val --mode open --open-persona strict_recipient --ground-truth cal_val.json --shard-size 5 --out-dir /tmp/tg_cal
 
-# 3. Have isolated host subagent(s) or clean sessions read ONLY /tmp/tg_cal/blind/ and import their verdicts:
-python3 truegauge/scripts/truegauge.py --target /path/to/your-writing-skill calibrate import \
+# 3. Have isolated host subagent(s) or clean sessions read ONE shard at a time inside /tmp/tg_cal/blind/shards/ and import:
+python3 <SKILL_DIR>/scripts/truegauge.py --target /path/to/your-writing-skill calibrate import \
   --packet-dir /tmp/tg_cal \
-  --verdicts model_a@family_a=/tmp/tg_cal/verdicts_a.json \
-  --verdicts model_b@family_b=/tmp/tg_cal/verdicts_b.json
+  --verdicts model_a@family_a=/tmp/tg_cal/verdicts_a_s1.json \
+  --verdicts model_b@family_b=/tmp/tg_cal/verdicts_b_s1.json
 
 # 4. Generate unified Caliper Health Scorecard
-python3 truegauge/scripts/truegauge.py --target /path/to/your-writing-skill caliper-health --markdown
+python3 <SKILL_DIR>/scripts/truegauge.py --target /path/to/your-writing-skill caliper-health --markdown
 
 # 5. Create an isolated temporary sandbox repo to evolve and verify candidate skill edits safely
-python3 truegauge/scripts/truegauge.py --target /path/to/your-writing-skill sandbox create --baseline HEAD --out-dir /tmp/tg_sandbox
+python3 <SKILL_DIR>/scripts/truegauge.py --target /path/to/your-writing-skill sandbox create --baseline HEAD --out-dir /tmp/tg_sandbox
 ```
 
 See [truegauge/SKILL.md](truegauge/SKILL.md) and `truegauge/references/` for the complete end-to-end workflow covering `conveyor`, `calibrate`, `audit-export` / `audit-import`, `reconstruct`, `sandbox`, `watchlist`, and `anchor-diff`.

@@ -9,7 +9,7 @@
 
 [English](README.md) | 简体中文
 
-TrueGauge 是一款专有的零依赖 Agent Skill，面向**非确定性专业文本与文档生成类 Agent Skill**，用于执行双环校准与对抗评测。引擎本身完全离线，**不需要输入任何外部 API 密钥**，所有盲审、对抗测试与成稿对比均直接复用你当前宿主订阅内的模型，通过干净子代理、独立新会话与临时隔离仓库完成全流程。
+TrueGauge 是一款专有的零依赖 Agent Skill，面向**非确定性专业文本与文档生成类 Agent Skill**，用于执行双环校准与对抗评测。所有盲审、对抗测试与成稿对比均直接在当前 AI 宿主中完成，依托自动分片盲评包、干净子代理、独立新会话与临时隔离仓库跑通全流程。
 
 ![TrueGauge 双环校准架构](assets/double-loop-zh.png)
 
@@ -20,14 +20,14 @@ TrueGauge 是一款专有的零依赖 Agent Skill，面向**非确定性专业�
 - **适用场景**：各类非确定性专业文本与文档生成类 Skill，包括政务公文、学术论文、合规与法律文书、事故复盘、技术方案、审计整改报告、商业研报与对外公告，不限语言。
 - **不适用场景**：不替代代码类 Skill 的编译与单元测试，不评价纯主观审美的小说或诗歌创作，也不覆盖音视频生成或长程界面操作类 Agent。
 
-## 纯宿主原生运行：零外部 API，双向隔离上下文
+## 宿主原生隔离与分片架构
 
-既然用户已经订阅了 AI 助手宿主，就不应该为了评测写作技能再去额外购买按量付费 API。TrueGauge 以标准专有 Skill 形式交付，直接调度宿主已有的模型能力，兼容 Antigravity、Codex、OpenCode、DeepSeek Harness、WorkBuddy、Claude Code、Cursor 以及任意支持 `SKILL.md` 的宿主环境：
+TrueGauge 以标准专有 Skill 形式交付，直接调度宿主内的模型能力，兼容 Antigravity、Codex、OpenCode、DeepSeek Harness、WorkBuddy、Claude Code、Cursor 以及任意支持 `SKILL.md` 的宿主环境：
 
-- **直接复用宿主订阅模型**：如果你的宿主提供多个可选模型，例如在 Antigravity 中分别选用 Carbon 与 Neon 作为两路冷审模型，或在 WorkBuddy、OpenCode、Claude Code 中指定不同模型，TrueGauge 支持将多路盲审结果一次性导入并自动计算跨家族共识；单模型宿主同样可以开箱即用。
-- **盲审输入与答案物理分目录隔离**：每次导出盲评包时，引擎仅将去标签文本与审稿提示放入 `blind/` 目录，双通道审稿时还会把清单评审 `blind_checklist/` 与对抗评审 `blind_open/` 拆成两个互不可见的文件夹，答案与真值单独锁在 `private/` 中。宿主新开独立子代理或干净新会话时只读取 `blind/` 且关闭联网，彻底隔绝上下文污染。
-- **临时隔离仓库验证技能改动**：执行 `sandbox create` 可在临时目录生成冻结基线 `arm_a_baseline/` 与独立可编辑副本 `arm_b_candidate/`。写手会话只看脱敏汇总指标并在临时副本中改写规则，待新旧两臂盲评、配对图灵与双通道审计全部过线后，再通过 `sandbox promote` 将验证通过的改动回写到正式技能仓库；若改动回退则一键清理，零污染主仓。
-- **引擎纯本地零联网**：核心脚本仅依赖 Python 3.10 及以上标准库，不发起任何外部网络请求，并内置宽容 JSON 提取器，可直接解析任意宿主输出的纯 JSON、Markdown 代码块、命令行信封格式或流式日志。
+- **支持多模型跨家族冷审**：如果你的宿主提供多个可选模型，例如在 Antigravity 中分别选用 Carbon 与 Neon 担任两路冷审模型，或在 WorkBuddy、OpenCode、Claude Code 中指定不同模型，TrueGauge 支持将多路盲审结果一次性导入并自动计算跨家族共识；单模型宿主同样可以开箱即用。
+- **答案锁在外部状态目录并自动分片盲审**：每次导出盲评包时，引擎仅将去标签分片文件放入 `--out-dir/blind/` 目录，双通道审稿还会把清单评审 `blind_checklist/` 与对抗评审 `blind_open/` 拆成两个互不可见的文件夹，所有答案与留出考卷单独锁在外部 `~/.config/truegauge/profiles/` 目录中。面对三五十篇长文真实体量时，引擎自动按 `--shard-size` 分片且不做半路截断，避免撑爆宿主读取或输出上限，回填时按模型自动合并全部分片。
+- **临时隔离仓库与洁净写手会话**：执行 `sandbox create` 可在临时目录生成冻结基线 `arm_a_baseline/` 与独立可编辑副本 `arm_b_candidate/`。按单篇独立会话起草对照稿件，改写规则时在未接触逐篇盲审原话的洁净写手会话中仅依据脱敏汇总指标修改临时副本，待新旧两臂盲评、配对图灵与双通道审计全部过线后，再通过 `sandbox promote` 将验证通过的改动回写到正式技能仓库；若改动回退则一键清理，零污染主仓。
+- **零依赖本地确定性引擎**：核心脚本仅依赖 Python 3.10 及以上标准库，内置宽容 JSON 提取器，可直接解析任意宿主输出的纯 JSON、Markdown 代码块、命令行信封格式或流式日志。
 
 ## 为什么常规模型自审在写作类 Skill 上会失效
 
@@ -102,7 +102,7 @@ TrueGauge 已作为评测底座持续服务于两款真实写作类 Skill，具�
 
 ## 安装与快速上手
 
-仅需 Python 3.10 及以上版本，零第三方依赖，零外部 API 密钥。
+仅需 Python 3.10 及以上版本，零第三方依赖。
 
 ### 1. 安装到你的宿主技能目录
 
@@ -110,29 +110,29 @@ TrueGauge 已作为评测底座持续服务于两款真实写作类 Skill，具�
 
 > 帮我把 https://github.com/gongyu0918-debug/truegauge 里的 truegauge 安装到技能目录
 
-### 2. 全程使用宿主模型完成校准与隔离改稿
+### 2. 在宿主内完成校准与隔离改稿
 
-安装完成后，直接告诉你的宿主指定哪几个订阅内模型担任冷审员即可，例如在 Antigravity 里用 Carbon 与 Neon 并行盲审，或直接按下方命令流执行：
+安装完成后，直接告诉你的宿主指定哪几个模型担任冷审员即可，例如在 Antigravity 里用 Carbon 与 Neon 并行盲审，或按下方命令流执行：
 
 ```bash
-# 1. 初始化外置隔离配置，考卷与账本默认存放在 ~/.config/truegauge/profiles/
-python3 truegauge/scripts/truegauge.py --target /你的技能仓库路径 init --domain general_writing
+# 1. 初始化外置隔离配置与四维起步清单，考卷与答案默认存放在 ~/.config/truegauge/profiles/
+python3 <技能目录>/scripts/truegauge.py --target /你的技能仓库路径 init --domain general_writing
 
-# 2. 导出盲评校准包，去标签材料在 blind/，答案锁在 private/
-python3 truegauge/scripts/truegauge.py --target /你的技能仓库路径 calibrate export \
-  --split val --mode open --open-persona strict_recipient --ground-truth cal_val.json --out-dir /tmp/tg_cal
+# 2. 导出自动分片的盲评校准包，盲审目录仅含去标签分片，答案锁在外部状态目录
+python3 <技能目录>/scripts/truegauge.py --target /你的技能仓库路径 calibrate export \
+  --split val --mode open --open-persona strict_recipient --ground-truth cal_val.json --shard-size 5 --out-dir /tmp/tg_cal
 
-# 3. 宿主新开干净子代理或独立会话，仅读取 /tmp/tg_cal/blind/ 输出 JSON 后回填计分
-python3 truegauge/scripts/truegauge.py --target /你的技能仓库路径 calibrate import \
+# 3. 宿主新开干净子代理或独立会话，逐片读取 /tmp/tg_cal/blind/shards/ 输出 JSON 后合并回填计分
+python3 <技能目录>/scripts/truegauge.py --target /你的技能仓库路径 calibrate import \
   --packet-dir /tmp/tg_cal \
-  --verdicts model_a@family_a=/tmp/tg_cal/verdicts_a.json \
-  --verdicts model_b@family_b=/tmp/tg_cal/verdicts_b.json
+  --verdicts model_a@family_a=/tmp/tg_cal/verdicts_a_s1.json \
+  --verdicts model_b@family_b=/tmp/tg_cal/verdicts_b_s1.json
 
 # 4. 生成外环卡尺健康表
-python3 truegauge/scripts/truegauge.py --target /你的技能仓库路径 caliper-health --markdown
+python3 <技能目录>/scripts/truegauge.py --target /你的技能仓库路径 caliper-health --markdown
 
 # 5. 创建临时隔离仓库验证规则改动，全部过线后再回写主仓
-python3 truegauge/scripts/truegauge.py --target /你的技能仓库路径 sandbox create --baseline HEAD --out-dir /tmp/tg_sandbox
+python3 <技能目录>/scripts/truegauge.py --target /你的技能仓库路径 sandbox create --baseline HEAD --out-dir /tmp/tg_sandbox
 ```
 
 完整命令手册见 [truegauge/SKILL.md](truegauge/SKILL.md) 与 `truegauge/references/`。

@@ -4,9 +4,9 @@ TrueGauge splits evaluation into two complementary channels that operate under s
 
 ## 1. Writer-Reviewer Isolation
 
-- Store rubrics, calibration sets, holdout corpora, and per-case verdicts in an external sidecar directory (`~/.config/truegauge/profiles/<skill>/`), and isolate candidate edits inside a temporary `sandbox` workspace (`arm_a_baseline/` vs `arm_b_candidate/`) until verified.
-- Every packet export separates label-free review files (`blind/`, `blind_checklist/`, `blind_open/`) from answer keys (`private/`). Run each blind reviewer in a fresh isolated host subagent or clean session with web search disabled and zero access to `private/`, `SKILL.md`, rule files, or writer reasoning traces.
-- Pass `--writer-view` when returning results to the skill-editing thread so it sees aggregate metrics, failure clusters, and alarms without memorizing specific exam cases.
+- Store rubrics, calibration sets, holdout datasets, answer keys (`packets/`), and per-case verdicts strictly inside the external sidecar directory (`~/.config/truegauge/profiles/<skill>/`), and isolate candidate edits inside a temporary `sandbox` workspace (`arm_a_baseline/` vs `arm_b_candidate/`) until verified.
+- Every packet export writes ONLY label-free sharded review files (`blind/shards/`, `blind_checklist/shards/`, `blind_open/shards/`) into `--out-dir` with zero answer keys or latency telemetry inside the blind packet. Run each shard in a fresh isolated host subagent or clean session with web search disabled and zero access to `<state_dir>`, `SKILL.md`, rule files, or writer reasoning traces.
+- Pass `--writer-view` when returning results to the skill-editing thread. If the orchestrator handled raw replies from read-only subagents, spawn a separate uncontaminated writer subagent given ONLY `--writer-view` output to edit `arm_b_candidate/`.
 
 ## 2. In-Rubric Floor vs. Out-of-Rubric Discovery
 

@@ -152,11 +152,19 @@ def ingest_open_findings(
     *,
     run_id: str,
     genre_by_case: dict[str, str] | None = None,
+    governance: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Track checklist-missed open-review P0/P1 findings as WATCHING out-of-rubric candidates."""
+    """Track out-of-rubric open-review P0/P1 findings and transition to READY_TO_PROMOTE under two-strike gate."""
+    gov = dict(DEFAULT_GOVERNANCE)
+    if governance:
+        gov.update(governance)
+    min_genres = int(gov["watchlist_min_genres"])
+    min_families = int(gov["watchlist_min_families"])
+
     items = watchlist.setdefault("items", {})
     added = 0
     tracked: list[str] = []
+    newly_ready: list[str] = []
     gmap = genre_by_case or {}
     for f in open_findings:
         sev = str(f.get("severity") or "")
@@ -216,7 +224,15 @@ def ingest_open_findings(
         for field, val in (("genres", genre), ("reviewer_families", fam), ("severities", sev)):
             if val not in entry[field]:
                 entry[field].append(val)
-    return {"added_open_sightings": added, "open_modes_tracked": sorted(set(tracked))}
+        if entry["status"] == "WATCHING":
+            if (len(entry["genres"]) >= min_genres) or (len(entry["reviewer_families"]) >= min_families):
+                entry["status"] = "READY_TO_PROMOTE"
+                newly_ready.append(fmid)
+    return {
+        "added_open_sightings": added,
+        "open_modes_tracked": sorted(set(tracked)),
+        "open_newly_ready_to_promote": sorted(set(newly_ready)),
+    }
 
 
 def ingest_turing_clues(

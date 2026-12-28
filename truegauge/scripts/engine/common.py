@@ -1,6 +1,7 @@
-"""Shared offline utilities for TrueGauge (sidecar state isolation, tolerant host-output parsing, multi-judge specs)."""
+"""Shared offline utilities for TrueGauge (sidecar isolation, tolerant host-output parsing, shard merging)."""
 from __future__ import annotations
 
+from collections import OrderedDict
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -8,6 +9,7 @@ import math
 import os
 from pathlib import Path
 import re
+import secrets
 import subprocess
 from typing import Any
 
@@ -25,6 +27,7 @@ VALID_CARRIERS = {
 DEFAULT_GOVERNANCE: dict[str, Any] = {
     "calibration_min_recall": 0.80,
     "calibration_max_fpr": 0.10,
+    "calibration_min_coverage": 0.95,
     "calibration_allow_clean_p0": False,
     "watchlist_min_genres": 2,
     "watchlist_min_families": 2,
@@ -42,6 +45,8 @@ _ROW_SIGNAL_KEYS = {
     "dirty_brief",
     "draft",
 }
+_CAL_TOKEN_RE = re.compile(r"(?:^|[-_])cal(?:$|[-_])", re.I)
+_RETEST_TOKEN_RE = re.compile(r"(?:^|[-_])(?:retest|converged|smoke|fix)(?:$|[-_])", re.I)
 
 
 def get_user_state_home() -> Path:
@@ -53,6 +58,39 @@ def get_user_state_home() -> Path:
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def make_run_id(prefix: str) -> str:
+    """Generate a collision-free UTC timestamped run ID so same-day runs never overwrite each other."""
+    stamp = utc_now_iso().replace("-", "").replace(":", "")
+    return f"{prefix}-{stamp}-{secrets.token_hex(2)}"
+
+
+def make_packet_id(kind: str) -> str:
+    stamp = utc_now_iso().replace("-", "").replace(":", "")
+    return f"{kind}-{stamp}-{secrets.token_hex(3)}"
+
+
+def is_calibration_run_dir(run_dir: Path) -> bool:
+    """Detect whether a recorded run directory is a calibration run (by artifact/metadata, not naive substring)."""
+    if any(run_dir.glob("calibration_summary_*.json")):
+        return True
+    sum_p = run_dir / "draft_audit_summary.json"
+    if sum_p.is_file():
+        try:
+            obj = json.loads(sum_p.read_text(encoding="utf-8"))
+            if obj.get("run_type") == "calibration":
+                return True
+            if obj.get("run_type") == "audit":
+                return False
+        except Exception:
+            pass
+    return bool(_CAL_TOKEN_RE.search(run_dir.name))
+
+
+def is_retest_run_id(run_id: str) -> bool:
+    """Detect retest/smoke/fix runs using token boundaries (avoids matching 'prefix-01' or 'fixture')."""
+    return bool(_RETEST_TOKEN_RE.search(run_id or ""))
 
 
 def sha256_text(text: str) -> str:
@@ -102,7 +140,7 @@ def parse_verdict_specs(
     default_id: str = "host_judge",
     default_family: str = "",
 ) -> list[tuple[str, str, Path]]:
-    """Parse repeatable `judge@family=path` / `judge=path` / `path` specs plus optional legacy single-file flags."""
+    """Parse repeatable `judge@family=path` / `judge=path` / `path` specs plus optional single-file flags."""
     out: list[tuple[str, str, Path]] = []
     raw_items: list[str] = []
     for item in specs or []:
@@ -125,10 +163,23 @@ def parse_verdict_specs(
                 fam = infer_family_from_judge_id(jid)
         else:
             path = Path(raw).expanduser().resolve()
-            jid = default_id if len(raw_items) == 1 else f"{default_id}_{idx}"
+            jid = default_id
             fam = default_family.strip() if (default_family and default_family.strip()) else infer_family_from_judge_id(jid)
         out.append((jid, fam, path))
     return out
+
+
+def group_verdict_sources(
+    sources: list[tuple[str, str, Path]],
+) -> list[tuple[str, str, list[Path]]]:
+    """Group multiple shard verdict files belonging to the same judge_id while preserving order."""
+    grouped: OrderedDict[str, tuple[str, list[Path]]] = OrderedDict()
+    for jid, fam, path in sources:
+        if jid not in grouped:
+            grouped[jid] = (fam, [path])
+        else:
+            grouped[jid][1].append(path)
+    return [(jid, fam, paths) for jid, (fam, paths) in grouped.items()]
 
 
 def wilson_ci_95(successes: int, total: int) -> list[float]:
@@ -191,6 +242,47 @@ def resolve_state_path(target_repo: Path, state_dir: Path, raw: str) -> Path:
     return (target_repo.expanduser().resolve() / raw).resolve()
 
 
+def resolve_cli_input_path(target_repo: Path, state_dir: Path, raw: str) -> Path:
+    """Resolve user-supplied CLI paths: check $PWD-relative / absolute FIRST, then state_dir, then target_repo."""
+    p = Path(raw).expanduser()
+    if p.is_absolute():
+        return p
+    cwd_cand = p.resolve()
+    if cwd_cand.exists():
+        return cwd_cand
+    return resolve_state_path(target_repo, state_dir, raw)
+
+
+def packet_private_dir(state_dir: Path, packet_id: str) -> Path:
+    """Private answer-key storage strictly inside external state_dir (never inside blind --out-dir or sandbox)."""
+    return state_dir / "packets" / packet_id
+
+
+def resolve_packet_key_file(state_dir: Path, packet_dir: Path, filename: str) -> Path:
+    """Locate private answer key via packet_ref.json -> state_dir/packets/<id>/, with legacy fallback."""
+    for ref_cand in (
+        packet_dir / "packet_ref.json",
+        packet_dir / "blind" / "packet_ref.json",
+        packet_dir / "blind_checklist" / "packet_ref.json",
+    ):
+        if ref_cand.is_file():
+            try:
+                ref = json.loads(ref_cand.read_text(encoding="utf-8"))
+                pid = str(ref.get("packet_id") or "").strip()
+                if pid:
+                    cand = packet_private_dir(state_dir, pid) / filename
+                    if cand.is_file():
+                        return cand
+            except Exception:
+                pass
+    for legacy in (packet_dir / "private" / filename, packet_dir / filename):
+        if legacy.is_file():
+            return legacy
+    raise FileNotFoundError(
+        f"Private packet key '{filename}' not found in state_dir/packets/ (via packet_ref.json) or {packet_dir}"
+    )
+
+
 def load_config(target_repo: Path, *, config_path: Path | None = None) -> dict[str, Any]:
     state_dir = state_dir_for_target(target_repo, config_path=config_path)
     cfg_path = state_dir / "config.json"
@@ -211,7 +303,10 @@ def load_config(target_repo: Path, *, config_path: Path | None = None) -> dict[s
 
 def load_rubric(target_repo: Path, cfg: dict[str, Any], rubric_path: Path | None = None) -> dict[str, Any]:
     state_dir = Path(cfg.get("_state_dir") or state_dir_for_target(target_repo))
-    path = rubric_path if rubric_path is not None else resolve_state_path(target_repo, state_dir, cfg["rubric"]["path"])
+    if rubric_path is not None:
+        path = resolve_cli_input_path(target_repo, state_dir, str(rubric_path))
+    else:
+        path = resolve_state_path(target_repo, state_dir, cfg["rubric"]["path"])
     if not path.is_file():
         raise FileNotFoundError(f"Rubric file not found: {path}")
     return json.loads(path.read_text(encoding="utf-8"))
@@ -267,7 +362,6 @@ def _extract_rows_from_obj(obj: Any, *, depth: int = 0) -> list[dict[str, Any]]:
                     return dicts
         if any(k in obj for k in _ROW_SIGNAL_KEYS):
             return [obj]
-        # Unwrap host CLI JSON envelopes (e.g. {"type":"result","result":"```json [...]```"})
         for k in ("result", "content", "text", "output", "message", "part", "response"):
             val = obj.get(k)
             if isinstance(val, str) and val.strip():
@@ -283,7 +377,7 @@ def _extract_rows_from_obj(obj: Any, *, depth: int = 0) -> list[dict[str, Any]]:
 
 
 def extract_json_rows_from_text(raw: str, *, _depth: int = 0) -> list[dict[str, Any]]:
-    """Tolerantly extract a list of verdict/brief dicts from any host agent output (raw JSON, fences, prose, or NDJSON)."""
+    """Tolerantly extract verdict/brief dicts from raw JSON, fences, prose, envelopes, NDJSON, or truncated arrays."""
     text = (raw or "").strip()
     if not text or _depth > 4:
         return []
@@ -309,7 +403,7 @@ def extract_json_rows_from_text(raw: str, *, _depth: int = 0) -> list[dict[str, 
     except json.JSONDecodeError:
         pass
 
-    # 2. Markdown code fences (prefer last matching fence)
+    # 2. Markdown code fences (collect best fence; do NOT return early in case a later fence was truncated)
     for block in reversed(re.findall(r"```(?:json)?\s*([\s\S]*?)```", text, flags=re.I)):
         b = block.strip()
         if not b:
@@ -319,10 +413,8 @@ def extract_json_rows_from_text(raw: str, *, _depth: int = 0) -> list[dict[str, 
             _consider(_extract_rows_from_obj(parsed, depth=_depth))
         except json.JSONDecodeError:
             continue
-    if best_score[0] > 0:
-        return best
 
-    # 3. NDJSON lines (e.g. CLI --format json event streams)
+    # 3. NDJSON event streams (collect rows; do NOT return early in case input is a truncated compact array)
     nd_lines = [ln.strip() for ln in text.splitlines() if ln.strip().startswith("{") and ln.strip().endswith("}")]
     if nd_lines:
         direct_rows: list[dict[str, Any]] = []
@@ -338,25 +430,41 @@ def extract_json_rows_from_text(raw: str, *, _depth: int = 0) -> list[dict[str, 
                     _consider(_extract_rows_from_obj(obj, depth=_depth + 1))
         if direct_rows:
             _consider(direct_rows)
-        if best_score[0] > 0:
-            return best
 
-    # 4. Scan embedded JSON arrays / objects with raw_decode (survives [notes] in surrounding prose)
+    # 4. Scan embedded JSON arrays & non-overlapping top-level objects (recovers truncated pretty or compact arrays!)
     decoder = json.JSONDecoder()
-    for idx, ch in enumerate(text):
+    idx = 0
+    n = len(text)
+    collected_dicts: list[dict[str, Any]] = []
+    while idx < n:
+        ch = text[idx]
         if ch not in "[{":
+            idx += 1
             continue
         try:
-            parsed, _ = decoder.raw_decode(text, idx)
+            parsed, end_idx = decoder.raw_decode(text, idx)
         except json.JSONDecodeError:
+            idx += 1
             continue
-        _consider(_extract_rows_from_obj(parsed, depth=_depth))
+        extracted = _extract_rows_from_obj(parsed, depth=_depth)
+        if isinstance(parsed, list):
+            _consider(extracted)
+        elif isinstance(parsed, dict):
+            if len(extracted) > 1:
+                _consider(extracted)
+            elif len(extracted) == 1 and any(k in extracted[0] for k in _ROW_SIGNAL_KEYS):
+                collected_dicts.append(extracted[0])
+            else:
+                _consider(extracted)
+        idx = max(idx + 1, end_idx)
 
+    if collected_dicts:
+        _consider(collected_dicts)
     return best
 
 
 def load_json_rows_tolerant(path: Path) -> list[dict[str, Any]]:
-    """Load a JSON array or wrapper from raw host-agent output (handles prose, markdown fences, envelopes & NDJSON)."""
+    """Load a JSON array or wrapper from raw host-agent output (handles prose, fences, envelopes, NDJSON & truncation)."""
     raw = path.read_text(encoding="utf-8").strip()
     if not raw:
         return []
@@ -390,8 +498,12 @@ def git_head_short(target_repo: Path) -> str:
 
 
 def git_show_text(target_repo: Path, git_ref: str, rel_posix_path: str) -> str | None:
+    """Read a file at git_ref relative to target_repo (uses ./ prefix so subdirectory targets resolve correctly)."""
+    rel = rel_posix_path.lstrip("/")
+    if not rel.startswith("./"):
+        rel = f"./{rel}"
     proc = subprocess.run(
-        ["git", "-C", str(target_repo), "show", f"{git_ref}:{rel_posix_path}"],
+        ["git", "-C", str(target_repo), "show", f"{git_ref}:{rel}"],
         capture_output=True,
         text=True,
         encoding="utf-8",

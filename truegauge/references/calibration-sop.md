@@ -20,18 +20,21 @@ sealed (release holdout) -> eval (skill evaluation) -> calibrate (caliper tuning
 
 ## 2. Strict Dev/Val Calibration Split
 
-Split calibration cases into disjoint `--split dev` and `--split val` subsets:
+`conveyor export-calibration` assigns permanent, disjoint stratified `dev` and `val` splits by `(source_kind, quality_tier, genre)` so `dev` and `val` never overlap:
 
 - Tune rubric wording and false-positive guards exclusively on `--split dev`.
-- Certify models exclusively on `--split val`:
+- Certify host models exclusively on `--split val`, requiring:
+  - `coverage_rate >= 0.95`
+  - `pos_n >= 1` (real errata / defect controls present) and `neg_n >= 1`
   - `defect_recall >= 0.80`
   - `weighted_clean_fpr <= 0.10`
   - `high_tier_p0 == 0`
+  - zero rubric-ID or severity-cap policy violations
 - If a rubric clause triggers repeated false positives on high-tier real documents, tighten or delete the rubric clause first — never weaken the skill to appease a broken rubric.
 
 ## 3. Gold-vs-Gold Anti-Bias Audit & Length Distortion Check
 
-- Pair two unmodified real documents of the same genre and quality tier using `reconstruct gvg-export` and `reconstruct gvg-import` in a fresh isolated host session. A trustworthy Turing judge should avoid high-confidence false AI claims, stay near 50% on shorter-vs-longer picks, and make zero carrier-artifact shortcuts.
+- Pair two unmodified real documents of the same genre and quality tier using `reconstruct gvg-export` and `reconstruct gvg-import` in a fresh isolated host session. A trustworthy Turing judge must cover 100% of pairs, keep `high_conf_false_ai_rate <= 0.20`, avoid excessive swap-consistent false AI claims (`<= 0.67`), stay balanced on shorter-vs-longer picks, and make zero carrier-artifact shortcuts.
 - Inspect the 5-bucket length distribution (`ultra_short`, `short`, `medium`, `long`, `extra_long`) in `caliper-health --markdown` to catch judges that unfairly penalize very short or very long documents.
 
 ## 4. Human Edit Diff Weighting

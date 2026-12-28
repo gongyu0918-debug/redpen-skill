@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""TrueGauge — 100% offline, zero-API-key double-loop calibration & adversarial evaluation engine for Agent Skills."""
+"""TrueGauge — Offline double-loop calibration & adversarial evaluation engine for Agent Skills."""
 from __future__ import annotations
 
 import argparse
@@ -24,10 +24,12 @@ from engine.calibrator import (  # noqa: E402
 from engine.caliper_health import build_caliper_health_report  # noqa: E402
 from engine.common import (  # noqa: E402
     git_head_short,
+    is_calibration_run_dir,
     load_config,
     load_rubric,
+    make_run_id,
     parse_verdict_specs,
-    resolve_path,
+    resolve_cli_input_path,
     resolve_state_path,
     rubric_item_map,
     sidecar_dir_for_repo,
@@ -73,6 +75,151 @@ from engine.visual_ledger import (  # noqa: E402
 from engine.watchlist import ingest_verdicts, load_watchlist, promote_item, retire_item, save_watchlist  # noqa: E402
 
 
+def _starter_rubric_items(domain: str) -> list[dict[str, Any]]:
+    """Provide a realistic multi-dimension starter rubric tailored to the requested writing domain."""
+    dom = (domain or "general_writing").strip().lower()
+    if "academic" in dom:
+        return [
+            {
+                "id": "R1.1",
+                "dimension": "D1",
+                "title": "Factual, statistical, and citation integrity",
+                "basis_type": "fact",
+                "max_severity": "P0",
+                "default_carrier": "L1_engine_or_script",
+                "canonical_modes": ["fabricated_citation_or_data", "table_text_mismatch", "stat_arithmetic_error"],
+                "criteria": "Zero fabricated references, datasets, or statistics; all table figures, sample sizes, and percentages must match prose.",
+                "false_positive_guard": "Do not penalize legitimate rounding or standard methodological simplifications.",
+            },
+            {
+                "id": "R2.1",
+                "dimension": "D2",
+                "title": "Evidence-tier and causal claim boundaries",
+                "basis_type": "fact",
+                "max_severity": "P0",
+                "default_carrier": "L2_domain_leaf",
+                "canonical_modes": ["unsupported_causal_claim", "unverified_fact_as_established"],
+                "criteria": "Distinguish empirical evidence from hypothesis or literature consensus; never assert unverified causal conclusions as proven facts.",
+                "false_positive_guard": "Allow clearly hedged theoretical hypotheses in Discussion/Future Work sections.",
+            },
+            {
+                "id": "R3.1",
+                "dimension": "D3",
+                "title": "Structured argumentation over catalog-style listing",
+                "basis_type": "practice",
+                "max_severity": "P1",
+                "default_carrier": "L2_domain_leaf",
+                "canonical_modes": ["catalog_literature_review", "shallow_argument_chain"],
+                "criteria": "Synthesize prior work around research questions and mechanisms rather than listing author-by-author summaries.",
+                "false_positive_guard": "Do not penalize concise summary tables paired with thematic synthesis.",
+            },
+            {
+                "id": "R4.1",
+                "dimension": "D4",
+                "title": "Natural academic prose without AI discourse fingerprints",
+                "basis_type": "style",
+                "max_severity": "P1",
+                "default_carrier": "L3_core_rule",
+                "canonical_modes": ["uniform_tofu_block_cadence", "mechanical_signpost_cycling", "hollow_framing_padding"],
+                "criteria": "Vary paragraph rhythm naturally and avoid repetitive mechanical transitions or empty grand framing.",
+                "false_positive_guard": "Never flag legitimate anti-plagiarism paraphrasing or thorough technical unfolding.",
+            },
+        ]
+    if "official" in dom or "legal" in dom or "compliance" in dom:
+        return [
+            {
+                "id": "R1.1",
+                "dimension": "D1",
+                "title": "Factual, arithmetic, and timeline integrity",
+                "basis_type": "fact",
+                "max_severity": "P0",
+                "default_carrier": "L1_engine_or_script",
+                "canonical_modes": ["math_sum_conflict", "date_contradiction", "fabricated_policy_ref"],
+                "criteria": "All sums, percentages, dates, entity names, and cited document/clause numbers must be internally consistent and unfabricated.",
+                "false_positive_guard": "Do not flag rounded summary figures when consistent with source tables.",
+            },
+            {
+                "id": "R2.1",
+                "dimension": "D2",
+                "title": "Authority, accountability, and recipient boundaries",
+                "basis_type": "fact",
+                "max_severity": "P0",
+                "default_carrier": "L2_domain_leaf",
+                "canonical_modes": ["authority_overreach", "blame_shifting_or_coercion", "wrong_addressee_register"],
+                "criteria": "Respect sender/recipient authority hierarchy; never pre-declare unapproved decisions, shift blame upward, or overcommit outside jurisdiction.",
+                "false_positive_guard": "Standard formal closing formulas and polite coordination language are not violations.",
+            },
+            {
+                "id": "R3.1",
+                "dimension": "D3",
+                "title": "Prioritized structure and actionable specificity",
+                "basis_type": "practice",
+                "max_severity": "P1",
+                "default_carrier": "L2_domain_leaf",
+                "canonical_modes": ["chronological_work_log", "unactionable_vague_measures"],
+                "criteria": "Lead with the core decision or action; pair concrete owners, scopes, and deadlines rather than chronological work logs.",
+                "false_positive_guard": "Brief routine notifications do not require multi-section expansion.",
+            },
+            {
+                "id": "R4.1",
+                "dimension": "D4",
+                "title": "Restrained register and anti-AI polish",
+                "basis_type": "style",
+                "max_severity": "P1",
+                "default_carrier": "L3_core_rule",
+                "canonical_modes": ["hollow_buzzword_filler", "symmetric_ai_template_cadence"],
+                "criteria": "Use plain, grounded domain prose free of corporate buzzwords, inflated slogans, or mechanical symmetry.",
+                "false_positive_guard": "Standard statutory/administrative phrasing is acceptable when substantive.",
+            },
+        ]
+    return [
+        {
+            "id": "R1.1",
+            "dimension": "D1",
+            "title": "Factual and numeric integrity",
+            "basis_type": "fact",
+            "max_severity": "P0",
+            "default_carrier": "L1_engine_or_script",
+            "canonical_modes": ["math_sum_conflict", "fabricated_fact_or_citation", "date_contradiction"],
+            "criteria": "No fabricated facts, citations, arithmetic conflicts, or date/timeline contradictions.",
+            "false_positive_guard": "Do not flag rounded summary figures when consistent with source.",
+        },
+        {
+            "id": "R2.1",
+            "dimension": "D2",
+            "title": "Authority, ownership, and scope boundaries",
+            "basis_type": "fact",
+            "max_severity": "P0",
+            "default_carrier": "L2_domain_leaf",
+            "canonical_modes": ["authority_overreach", "unverified_commitment", "scope_drift"],
+            "criteria": "Do not declare unapproved decisions, invent unauthorized commitments, or blur accountable owners.",
+            "false_positive_guard": "Allow clear conditional recommendations framed for decision-maker approval.",
+        },
+        {
+            "id": "R3.1",
+            "dimension": "D3",
+            "title": "Substantive structure and decision readiness",
+            "basis_type": "practice",
+            "max_severity": "P1",
+            "default_carrier": "L2_domain_leaf",
+            "canonical_modes": ["unactionable_deferral", "shallow_skeleton_compression"],
+            "criteria": "Preserve critical operational facts, concrete owners, metrics, and timelines so the recipient can act immediately.",
+            "false_positive_guard": "Do not demand details that were legitimately absent from the source brief.",
+        },
+        {
+            "id": "R4.1",
+            "dimension": "D4",
+            "title": "Natural domain prose without AI filler",
+            "basis_type": "style",
+            "max_severity": "P1",
+            "default_carrier": "L3_core_rule",
+            "canonical_modes": ["hollow_buzzword_filler", "ai_discourse_fingerprint"],
+            "criteria": "Avoid hollow buzzwords, padded introductions, and rigid AI template cadence.",
+            "false_positive_guard": "Do not flag clear headings or standard industry terminology.",
+        },
+    ]
+
+
 def _redact_for_writer(kind: str, rep: dict[str, Any]) -> dict[str, Any]:
     """Anti-leakage writer-facing summary: exposes aggregate metrics & alarms without per-case exam details."""
     if kind == "audit":
@@ -108,6 +255,9 @@ def _redact_for_writer(kind: str, rep: dict[str, Any]) -> dict[str, Any]:
             if ux
             else None,
             "watchlist_ready_to_promote": (rep.get("watchlist_ingest") or {}).get("newly_ready_to_promote", []),
+            "open_watchlist_ready_to_promote": (rep.get("open_watchlist_ingest") or {}).get(
+                "open_newly_ready_to_promote", []
+            ),
             "note": "Per-case exam transcripts are isolated in external sidecar state; writer thread receives aggregate metrics only.",
         }
     if kind == "reconstruct":
@@ -117,11 +267,14 @@ def _redact_for_writer(kind: str, rep: dict[str, Any]) -> dict[str, Any]:
             "run_id": rep.get("run_id"),
             "telemetry_valid": rep.get("telemetry_valid"),
             "judges": rep.get("judges"),
+            "unique_cases": rep.get("unique_cases"),
+            "coverage_rate": rep.get("coverage_rate"),
             "arm_b_win_rate": rep.get("arm_b_win_rate"),
             "ci95": rep.get("ci95"),
             "swap_consistency": rep.get("swap_consistency"),
             "arm_b_avg_fact_token_recall": rep.get("arm_b_avg_fact_token_recall"),
             "arm_b_vs_gold_length_ratio": rep.get("arm_b_vs_gold_length_ratio"),
+            "length_guard": rep.get("length_guard"),
             "gaming_alarm": rep.get("gaming_alarm"),
             "shadow_overfit_warning": sh.get("overfit_warning") if sh else None,
             "passed": rep.get("passed"),
@@ -148,6 +301,8 @@ def _redact_for_writer(kind: str, rep: dict[str, Any]) -> dict[str, Any]:
             "pair_count": rep.get("pair_count"),
             "north_star": rep.get("north_star"),
             "judges": pr.get("judges"),
+            "unique_cases": pr.get("unique_cases"),
+            "coverage_rate": pr.get("coverage_rate"),
             "turing_fool_rate": pr.get("turing_fool_rate"),
             "turing_fool_ci95": pr.get("turing_fool_ci95"),
             "swap_consistency": pr.get("swap_consistency"),
@@ -222,6 +377,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         "governance": {
             "calibration_min_recall": 0.80,
             "calibration_max_fpr": 0.10,
+            "calibration_min_coverage": 0.95,
             "calibration_allow_clean_p0": False,
             "watchlist_min_genres": 2,
             "watchlist_min_families": 2,
@@ -240,19 +396,7 @@ def cmd_init(args: argparse.Namespace) -> int:
                 "domain": args.domain,
                 "frozen_at": utc_now_iso()[:10],
                 "description": f"Frozen in-rubric regression checklist for {skill_name}.",
-                "items": [
-                    {
-                        "id": "R1.1",
-                        "dimension": "D1",
-                        "title": "Factual and numeric integrity",
-                        "basis_type": "fact",
-                        "max_severity": "P0",
-                        "default_carrier": "L1_engine_or_script",
-                        "canonical_modes": ["math_sum_conflict", "fabricated_fact_or_citation", "date_contradiction"],
-                        "criteria": "No fabricated facts, citations, arithmetic conflicts, or date contradictions.",
-                        "false_positive_guard": "Do not flag rounded summary figures when consistent with source.",
-                    }
-                ],
+                "items": _starter_rubric_items(args.domain),
             },
         )
 
@@ -266,12 +410,29 @@ def cmd_init(args: argparse.Namespace) -> int:
 
     (fw / "runs").mkdir(parents=True, exist_ok=True)
     (fw / "anchors").mkdir(parents=True, exist_ok=True)
+    (fw / "datasets").mkdir(parents=True, exist_ok=True)
+    (fw / "packets").mkdir(parents=True, exist_ok=True)
+
+    gitignore_note = None
+    if fw == (target / ".truegauge"):
+        gi = target / ".gitignore"
+        existing = gi.read_text(encoding="utf-8", errors="ignore") if gi.is_file() else ""
+        if ".truegauge/" not in existing.splitlines() and ".truegauge" not in existing.splitlines():
+            with gi.open("a", encoding="utf-8") as fh:
+                if existing and not existing.endswith("\n"):
+                    fh.write("\n")
+                fh.write(".truegauge/\n")
+            gitignore_note = f"Added '.truegauge/' to {gi} to prevent accidental commit of private corpora."
+
     _print_json(
         {
             "status": "INITIALIZED",
             "storage_mode": "sidecar" if fw != (target / ".truegauge") else "in_repo",
+            "state_dir": str(fw),
             "target": str(target),
             "config": str(cfg_path),
+            "rubric_items": len(_starter_rubric_items(args.domain)),
+            "gitignore_note": gitignore_note,
         }
     )
     return 0
@@ -310,6 +471,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     cert_summary = {
         k: {
             "passed_gate": v.get("passed_gate"),
+            "coverage": v.get("coverage_rate"),
             "recall": v.get("defect_recall"),
             "fpr": v.get("clean_control_fpr"),
             "clean_p0": v.get("clean_control_p0_cases"),
@@ -321,6 +483,7 @@ def cmd_status(args: argparse.Namespace) -> int:
             "skill_name": cfg["skill_name"],
             "domain": cfg.get("domain"),
             "storage_mode": cfg.get("_storage_mode"),
+            "state_dir": str(state_dir),
             "target_repo": str(target),
             "git_head": git_head_short(target),
             "rubric_version": rubric.get("rubric_version"),
@@ -367,7 +530,7 @@ def _load_history_runs(history_dir: Path | None, rubric_map: dict[str, dict[str,
     out = []
     ex_res = exclude_path.resolve()
     for p in sorted(history_dir.glob("*/verdicts.jsonl")):
-        if p.resolve() == ex_res or "cal" in p.parent.name.lower():
+        if p.resolve() == ex_res or is_calibration_run_dir(p.parent):
             continue
         try:
             rows = load_validated_verdicts(p, rubric_map)
@@ -401,7 +564,7 @@ def cmd_ledger(args: argparse.Namespace) -> int:
         gt_raw = args.ground_truth or (cfg.get("external_anchors") or {}).get("calibration_ground_truth")
         if not gt_raw:
             raise ValueError("Missing calibration ground truth path")
-        gt_path = resolve_state_path(target, state_dir, gt_raw)
+        gt_path = resolve_cli_input_path(target, state_dir, gt_raw)
         gt_data = json.loads(gt_path.read_text(encoding="utf-8"))
         rep = score_calibration(rows, gt_data, rmap, governance=cfg["governance"], split=args.split)
         _print_json(rep)
@@ -426,6 +589,7 @@ def cmd_watchlist(args: argparse.Namespace) -> int:
             {
                 "failure_mode_id": i["failure_mode_id"],
                 "status": i["status"],
+                "source": i.get("source"),
                 "fast_track_l1_p0": i.get("fast_track_l1_p0", False),
                 "preferred_carrier": i.get("preferred_carrier"),
                 "genres": i["genres"],
@@ -520,52 +684,64 @@ def cmd_reconstruct(args: argparse.Namespace) -> int:
             else:
                 genre, path = args.default_genre, raw
             specs.append({"case_id": f"REC_{idx:02d}", "genre": genre, "text_file": path})
-        _print_json(export_extract_packet(specs, out_dir=Path(args.out_dir).expanduser().resolve()))
-        return 0
-
-    if args.rec_cmd == "extract-import":
         _print_json(
-            import_extracted_briefs(
-                packet_dir=Path(args.packet_dir).expanduser().resolve(),
-                briefs_json=Path(args.briefs_json).expanduser().resolve(),
-                out_path=Path(args.out).expanduser().resolve(),
-                extractor_id=args.extractor_id,
+            export_extract_packet(
+                specs,
+                state_dir=state_dir,
+                out_dir=Path(args.out_dir).expanduser().resolve(),
+                shard_size=args.shard_size,
+                max_doc_chars=args.max_doc_chars,
             )
         )
         return 0
 
+    if args.rec_cmd == "extract-import":
+        briefs_paths = [Path(p).expanduser().resolve() for p in args.briefs_json]
+        out_p = Path(args.out).expanduser().resolve() if args.out else (state_dir / "datasets" / "holdout.json")
+        rep = import_extracted_briefs(
+            state_dir=state_dir,
+            packet_dir=Path(args.packet_dir).expanduser().resolve(),
+            briefs_paths=briefs_paths,
+            out_path=out_p,
+            extractor_id=args.extractor_id,
+        )
+        _print_json(rep)
+        return 0 if rep["complete"] else 3
+
     if args.rec_cmd == "draft-export":
+        ds_p = resolve_cli_input_path(target, state_dir, args.dataset)
         _print_json(
             export_draft_packet(
-                dataset_path=Path(args.dataset).expanduser().resolve(),
+                dataset_path=ds_p,
                 out_dir=Path(args.out_dir).expanduser().resolve(),
             )
         )
         return 0
 
     if args.rec_cmd == "draft-import":
-        _print_json(
-            import_drafts_bundle(
-                arm_a_json=Path(args.arm_a_json).expanduser().resolve() if args.arm_a_json else None,
-                arm_b_json=Path(args.arm_b_json).expanduser().resolve(),
-                out_path=Path(args.out).expanduser().resolve(),
-            )
-        )
+        a_paths = [Path(p).expanduser().resolve() for p in (args.arm_a_json or [])]
+        b_paths = [Path(p).expanduser().resolve() for p in args.arm_b_json]
+        out_p = Path(args.out).expanduser().resolve() if args.out else (state_dir / "datasets" / "drafts.json")
+        _print_json(import_drafts_bundle(arm_a_paths=a_paths, arm_b_paths=b_paths, out_path=out_p))
         return 0
 
     if args.rec_cmd == "ab-export":
         _print_json(
             export_ab_blind_packet(
-                dataset_path=Path(args.dataset).expanduser().resolve(),
-                drafts_path=Path(args.drafts_json).expanduser().resolve(),
+                state_dir=state_dir,
+                dataset_path=resolve_cli_input_path(target, state_dir, args.dataset),
+                drafts_path=resolve_cli_input_path(target, state_dir, args.drafts_json),
                 out_dir=Path(args.out_dir).expanduser().resolve(),
+                domain=str(cfg.get("domain") or ""),
                 max_pairs=args.max_pairs,
+                shard_size=args.shard_size,
+                max_doc_chars=args.max_doc_chars,
             )
         )
         return 0
 
     if args.rec_cmd == "ab-import":
-        run_id = args.run_id or f"rec-host-{utc_now_iso()[:10]}"
+        run_id = args.run_id or make_run_id("rec-host")
         sources = parse_verdict_specs(
             args.verdicts,
             single_path=args.verdicts_json,
@@ -574,6 +750,7 @@ def cmd_reconstruct(args: argparse.Namespace) -> int:
         )
         shadows = parse_verdict_specs(args.shadow_verdicts, default_id="shadow_judge")
         rep = import_ab_verdicts(
+            state_dir=state_dir,
             packet_dir=Path(args.packet_dir).expanduser().resolve(),
             verdict_sources=sources,
             shadow_sources=shadows or None,
@@ -582,6 +759,7 @@ def cmd_reconstruct(args: argparse.Namespace) -> int:
             ledger_path=ledger_path,
             build_commit=args.build_commit or git_head_short(target),
             baseline_ref=args.baseline_ref,
+            domain=str(cfg.get("domain") or ""),
         )
         _print_json(_redact_for_writer("reconstruct", rep) if args.writer_view else rep)
         return 0 if rep["passed"] else 3
@@ -589,18 +767,21 @@ def cmd_reconstruct(args: argparse.Namespace) -> int:
     if args.rec_cmd == "turing-export":
         _print_json(
             export_turing_blind_packet(
-                dataset_path=Path(args.dataset).expanduser().resolve(),
-                drafts_path=Path(args.drafts_json).expanduser().resolve(),
+                state_dir=state_dir,
+                dataset_path=resolve_cli_input_path(target, state_dir, args.dataset),
+                drafts_path=resolve_cli_input_path(target, state_dir, args.drafts_json),
                 arm=args.arm,
                 out_dir=Path(args.out_dir).expanduser().resolve(),
                 domain=str(cfg.get("domain") or ""),
                 max_pairs=args.max_pairs,
+                shard_size=args.shard_size,
+                max_doc_chars=args.max_doc_chars,
             )
         )
         return 0
 
     if args.rec_cmd == "turing-import":
-        run_id = args.run_id or f"turing-host-{utc_now_iso()[:10]}"
+        run_id = args.run_id or make_run_id("turing-host")
         tur_rel = (cfg.get("external_anchors") or {}).get("turing_ledger") or ".truegauge/anchors/turing_runs.jsonl"
         tur_ledger = resolve_state_path(target, state_dir, tur_rel)
         sources = parse_verdict_specs(
@@ -611,6 +792,7 @@ def cmd_reconstruct(args: argparse.Namespace) -> int:
         )
         shadows = parse_verdict_specs(args.shadow_verdicts, default_id="shadow_judge")
         rep = import_turing_verdicts(
+            state_dir=state_dir,
             packet_dir=Path(args.packet_dir).expanduser().resolve(),
             verdict_sources=sources,
             shadow_sources=shadows or None,
@@ -634,15 +816,18 @@ def cmd_reconstruct(args: argparse.Namespace) -> int:
         )
         _print_json(
             export_gold_vs_gold_packet(
+                state_dir=state_dir,
                 pairs=pairs,
                 out_dir=Path(args.out_dir).expanduser().resolve(),
                 domain=str(cfg.get("domain") or ""),
+                shard_size=args.shard_size,
+                max_doc_chars=args.max_doc_chars,
             )
         )
         return 0
 
     if args.rec_cmd == "gvg-import":
-        run_id = args.run_id or f"gvg-host-{utc_now_iso()[:10]}"
+        run_id = args.run_id or make_run_id("gvg-host")
         sources = parse_verdict_specs(
             args.verdicts,
             single_path=args.verdicts_json,
@@ -650,6 +835,7 @@ def cmd_reconstruct(args: argparse.Namespace) -> int:
             default_family=args.judge_family,
         )
         rep = import_gold_vs_gold_verdicts(
+            state_dir=state_dir,
             packet_dir=Path(args.packet_dir).expanduser().resolve(),
             verdict_sources=sources,
             run_dir=state_dir / "runs" / run_id,
@@ -689,7 +875,7 @@ def cmd_calibrate(args: argparse.Namespace) -> int:
     rubric = load_rubric(target, cfg, Path(args.rubric) if args.rubric else None)
 
     if args.cal_cmd == "import":
-        run_id = args.run_id or f"cal-host-{utc_now_iso()[:10]}"
+        run_id = args.run_id or make_run_id("cal-host")
         sources = parse_verdict_specs(
             args.verdicts,
             single_path=args.verdicts_json,
@@ -710,7 +896,8 @@ def cmd_calibrate(args: argparse.Namespace) -> int:
     gt_raw = args.ground_truth or (cfg.get("external_anchors") or {}).get("calibration_ground_truth")
     if not gt_raw:
         raise ValueError("Missing calibration ground truth path")
-    gt_data = json.loads(resolve_state_path(target, state_dir, gt_raw).read_text(encoding="utf-8"))
+    gt_path = resolve_cli_input_path(target, state_dir, gt_raw)
+    gt_data = json.loads(gt_path.read_text(encoding="utf-8"))
 
     if args.cal_cmd == "export":
         _print_json(
@@ -724,6 +911,8 @@ def cmd_calibrate(args: argparse.Namespace) -> int:
                 split=args.split,
                 mode=args.mode,
                 open_persona=args.open_persona,
+                shard_size=args.shard_size,
+                gt_dir=gt_path.parent,
             )
         )
         return 0
@@ -733,24 +922,35 @@ def cmd_calibrate(args: argparse.Namespace) -> int:
 def cmd_audit_export(args: argparse.Namespace) -> int:
     target, cfg_p = _require_target(args)
     cfg = load_config(target, config_path=cfg_p)
+    state_dir = Path(cfg["_state_dir"])
     rubric = load_rubric(target, cfg, Path(args.rubric) if args.rubric else None)
-    drafts_path = Path(args.drafts_json).expanduser().resolve()
+    drafts_path = resolve_cli_input_path(target, state_dir, args.drafts_json)
     drafts_raw = json.loads(drafts_path.read_text(encoding="utf-8"))
     tel_raw = None
     if args.telemetry:
-        tel_raw = json.loads(Path(args.telemetry).expanduser().resolve().read_text(encoding="utf-8"))
+        tel_raw = json.loads(resolve_cli_input_path(target, state_dir, args.telemetry).read_text(encoding="utf-8"))
     elif (drafts_path.parent / "telemetry.json").is_file():
         tel_raw = json.loads((drafts_path.parent / "telemetry.json").read_text(encoding="utf-8"))
     lat_recs = extract_latency_records(drafts_raw=drafts_raw, telemetry_raw=tel_raw, arm=args.arm)
     ds_map: dict[str, dict[str, Any]] = {}
     if args.dataset:
-        ds = json.loads(Path(args.dataset).expanduser().resolve().read_text(encoding="utf-8"))
+        ds = json.loads(resolve_cli_input_path(target, state_dir, args.dataset).read_text(encoding="utf-8"))
         ds_map = {d["case_id"]: d for d in (ds.get("docs") or [])}
 
     items: list[dict[str, str]] = []
     positive_meta: dict[str, dict[str, Any]] = {}
+    missing_arm: list[str] = []
     for cid, val in sorted(drafts_raw.items()):
-        txt = val[args.arm] if isinstance(val, dict) else str(val)
+        if isinstance(val, dict):
+            raw_txt = val.get(args.arm)
+            if raw_txt is None and args.arm == "arm_b":
+                raw_txt = val.get("text")
+            if raw_txt is None:
+                missing_arm.append(cid)
+                continue
+            txt = str(raw_txt)
+        else:
+            txt = str(val)
         meta = ds_map.get(cid) or {}
         t_entry = (tel_raw or {}).get(cid) if isinstance(tel_raw, dict) else None
         t_arm = (
@@ -772,6 +972,8 @@ def cmd_audit_export(args: argparse.Namespace) -> int:
                 "source_brief": (str(meta.get("user_prompt", "")) + "\n" + str(meta.get("dirty_brief", ""))).strip(),
             }
         )
+    if not items:
+        raise ValueError(f"No drafts found for arm '{args.arm}' in {drafts_path} (missing in: {', '.join(missing_arm[:10])})")
     rep = export_audit_packets(
         target,
         cfg,
@@ -781,7 +983,10 @@ def cmd_audit_export(args: argparse.Namespace) -> int:
         open_persona=args.open_persona,
         latency_records=lat_recs,
         positive_meta=positive_meta,
+        shard_size=args.shard_size,
     )
+    if missing_arm:
+        rep["skipped_missing_arm"] = missing_arm
     _print_json(rep)
     return 0
 
@@ -790,7 +995,7 @@ def cmd_audit_import(args: argparse.Namespace) -> int:
     target, cfg_p = _require_target(args)
     cfg = load_config(target, config_path=cfg_p)
     rubric = load_rubric(target, cfg, Path(args.rubric) if args.rubric else None)
-    run_id = args.run_id or f"audit-host-{utc_now_iso()[:10]}"
+    run_id = args.run_id or make_run_id("audit-host")
     chk_sources = parse_verdict_specs(
         args.checklist_verdicts,
         default_id=args.judge_id,
@@ -814,7 +1019,7 @@ def cmd_audit_import(args: argparse.Namespace) -> int:
         require_certified=args.require_certified,
     )
     _print_json(_redact_for_writer("audit", rep) if args.writer_view else rep)
-    return 4 if rep.get("dual_review_degraded") else 0
+    return 4 if (rep.get("dual_review_degraded") or not rep.get("audit_coverage_ok", True)) else 0
 
 
 def cmd_visual(args: argparse.Namespace) -> int:
@@ -846,11 +1051,12 @@ def cmd_visual(args: argparse.Namespace) -> int:
         raise ValueError(f"Unsupported artifact type for visual inspect: {art.suffix} (expected .docx or .xlsx)")
 
     cfg = load_config(target, config_path=cfg_p)
+    state_dir = Path(cfg["_state_dir"])
     vis_cfg = cfg.get("visual") or {}
     vrub_raw = args.visual_rubric or vis_cfg.get("rubric_path")
     if not vrub_raw:
         raise ValueError("Missing --visual-rubric or visual.rubric_path in config.json")
-    vrmap = load_visual_rubric_map(resolve_path(target, vrub_raw))
+    vrmap = load_visual_rubric_map(resolve_cli_input_path(target, state_dir, vrub_raw))
 
     if args.vis_cmd == "merge":
         rubric = load_rubric(target, cfg)
@@ -859,7 +1065,7 @@ def cmd_visual(args: argparse.Namespace) -> int:
         v_rows = load_validated_visual_verdicts(
             Path(args.visual_jsonl).expanduser().resolve(), vrmap, require_provenance=not args.allow_legacy
         )
-        wl = load_watchlist(Path(cfg["_state_dir"]) / "watchlist.json")
+        wl = load_watchlist(state_dir / "watchlist.json")
         t_sum = summarize_verdicts(t_rows, rmap, watchlist=wl, governance=cfg["governance"])
         v_sum = summarize_visual_verdicts(v_rows, vrmap)
         _print_json(merge_text_and_visual_summaries(t_sum, v_sum))
@@ -878,7 +1084,7 @@ def cmd_visual(args: argparse.Namespace) -> int:
         gt_raw = args.ground_truth or vis_cfg.get("calibration_ground_truth")
         if not gt_raw:
             raise ValueError("Missing --ground-truth or visual.calibration_ground_truth in config.json")
-        gt = json.loads(resolve_path(target, gt_raw).read_text(encoding="utf-8"))
+        gt = json.loads(resolve_cli_input_path(target, state_dir, gt_raw).read_text(encoding="utf-8"))
         rep = score_visual_calibration(rows, gt, vrmap)
         _print_json(rep)
         return 0 if rep["all_reviewers_passed"] else 3
@@ -888,10 +1094,11 @@ def cmd_visual(args: argparse.Namespace) -> int:
 def cmd_corpus_gate(args: argparse.Namespace) -> int:
     target, cfg_p = _require_target(args)
     cfg = load_config(target, config_path=cfg_p)
+    state_dir = Path(cfg["_state_dir"])
     linter_raw = args.linter or (cfg.get("deterministic") or {}).get("linter_script")
     if not linter_raw:
         raise ValueError("Missing --linter or deterministic.linter_script in config.json")
-    linter_p = resolve_path(target, linter_raw)
+    linter_p = resolve_cli_input_path(target, state_dir, linter_raw)
     extra = [x for x in (args.linter_args or "").split() if x]
     if args.bench_dataset:
         rep = run_script_audit_bench(
@@ -903,7 +1110,11 @@ def cmd_corpus_gate(args: argparse.Namespace) -> int:
         cdir_raw = args.corpus_dir or (cfg.get("external_anchors") or {}).get("authoritative_corpus_dir")
         if not cdir_raw:
             raise ValueError("Missing --corpus-dir or external_anchors.authoritative_corpus_dir in config.json")
-        rep = run_corpus_gate(linter_script=linter_p, corpus_dir=Path(cdir_raw), extra_args=extra)
+        rep = run_corpus_gate(
+            linter_script=linter_p,
+            corpus_dir=resolve_cli_input_path(target, state_dir, cdir_raw),
+            extra_args=extra,
+        )
     _print_json(rep)
     return 0 if rep["passed"] else 2
 
@@ -948,12 +1159,24 @@ def cmd_conveyor(args: argparse.Namespace) -> int:
             limits["medium"] = args.medium
         if args.low > 0:
             limits["low"] = args.low
+        default_rid = "R1.1"
+        try:
+            rub = load_rubric(target, cfg)
+            fact_items = [it["id"] for it in rub.get("items") or [] if it.get("basis_type") == "fact"]
+            if fact_items:
+                default_rid = fact_items[0]
+            elif rub.get("items"):
+                default_rid = rub["items"][0]["id"]
+        except Exception:
+            pass
+        out_p = Path(args.out).expanduser().resolve() if args.out else (state_dir / "calibration" / f"ground_truth_{args.split}.json")
         rep = export_calibration_ground_truth(
             state_dir,
-            out_path=Path(args.out).expanduser().resolve(),
+            out_path=out_p,
             pools=tuple(p.strip() for p in args.pools.split(",") if p.strip()),
             split=args.split,
             max_per_tier=limits or None,
+            default_rubric_id=default_rid,
         )
         _print_json(rep)
         return 0
@@ -1009,7 +1232,7 @@ def cmd_caliper_health(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="TrueGauge — Offline, zero-API-key double-loop calibration and adversarial evaluation engine for Agent Skills"
+        description="TrueGauge — Offline double-loop calibration and adversarial evaluation engine for Agent Skills"
     )
     p.add_argument("--target", required=True, help="Path to target writing skill repository")
     p.add_argument("--config", default="", help="Optional explicit config.json path (overrides .truegauge/ and sidecar)")
@@ -1100,43 +1323,47 @@ def build_parser() -> argparse.ArgumentParser:
     pa_sum = asub.add_parser("summarize")
     pa_sum.set_defaults(func=cmd_anchor_diff)
 
-    p_rc = sub.add_parser("reconstruct", help="Host-native dirty brief extraction, drafting, AB/BA, Paired Turing & Gold-vs-Gold packets")
+    p_rc = sub.add_parser("reconstruct", help="Host-native sharded extract, per-case draft, AB/BA, Paired Turing & Gold-vs-Gold packets")
     rsub = p_rc.add_subparsers(dest="rec_cmd", required=True)
 
-    pr_eexp = rsub.add_parser("extract-export", help="Export source docs for host subagent dirty-brief extraction")
+    pr_eexp = rsub.add_parser("extract-export", help="Export full source docs in shards for host dirty-brief extraction")
     pr_eexp.add_argument("--doc", action="append", required=True, help="genre:path or path")
     pr_eexp.add_argument("--default-genre", default="document")
     pr_eexp.add_argument("--out-dir", required=True)
+    pr_eexp.add_argument("--shard-size", type=int, default=4)
+    pr_eexp.add_argument("--max-doc-chars", type=int, default=0, help="0 = full untruncated document (default)")
     pr_eexp.set_defaults(func=cmd_reconstruct)
 
-    pr_eimp = rsub.add_parser("extract-import", help="Assemble holdout dataset from host-extracted dirty briefs")
+    pr_eimp = rsub.add_parser("extract-import", help="Assemble holdout dataset in external state_dir from 1+ brief shard files")
     pr_eimp.add_argument("--packet-dir", required=True)
-    pr_eimp.add_argument("--briefs-json", required=True)
-    pr_eimp.add_argument("--out", required=True)
+    pr_eimp.add_argument("--briefs-json", action="append", required=True, help="Repeatable shard brief JSON path")
+    pr_eimp.add_argument("--out", default="", help="Defaults to <state_dir>/datasets/holdout.json")
     pr_eimp.add_argument("--extractor-id", default="host_model")
     pr_eimp.set_defaults(func=cmd_reconstruct)
 
-    pr_dexp = rsub.add_parser("draft-export", help="Export blind briefs packet for host writer subagents (arm_a / arm_b)")
+    pr_dexp = rsub.add_parser("draft-export", help="Export per-case blind briefs for 1-case-per-session host drafting")
     pr_dexp.add_argument("--dataset", required=True)
     pr_dexp.add_argument("--out-dir", required=True)
     pr_dexp.set_defaults(func=cmd_reconstruct)
 
-    pr_dimp = rsub.add_parser("draft-import", help="Merge host-generated arm_a and arm_b drafts into drafts.json + telemetry.json")
-    pr_dimp.add_argument("--arm-a-json", default="")
-    pr_dimp.add_argument("--arm-b-json", required=True)
-    pr_dimp.add_argument("--out", required=True)
+    pr_dimp = rsub.add_parser("draft-import", help="Merge 1+ per-case arm_a and arm_b draft files into drafts.json + telemetry.json")
+    pr_dimp.add_argument("--arm-a-json", action="append", default=[], help="Repeatable arm_a draft JSON path")
+    pr_dimp.add_argument("--arm-b-json", action="append", required=True, help="Repeatable arm_b draft JSON path")
+    pr_dimp.add_argument("--out", default="", help="Defaults to <state_dir>/datasets/drafts.json")
     pr_dimp.set_defaults(func=cmd_reconstruct)
 
-    pr_abexp = rsub.add_parser("ab-export", help="Export AB/BA swapped pairwise packet for host-model judging")
+    pr_abexp = rsub.add_parser("ab-export", help="Export sharded AB/BA swapped pairwise packet for host-model judging")
     pr_abexp.add_argument("--dataset", required=True)
     pr_abexp.add_argument("--drafts-json", required=True)
     pr_abexp.add_argument("--out-dir", required=True)
     pr_abexp.add_argument("--max-pairs", type=int, default=0)
+    pr_abexp.add_argument("--shard-size", type=int, default=4)
+    pr_abexp.add_argument("--max-doc-chars", type=int, default=0)
     pr_abexp.set_defaults(func=cmd_reconstruct)
 
-    pr_abimp = rsub.add_parser("ab-import", help="Import AB/BA verdicts from 1+ host judges and compute win rate & 95%% CI")
+    pr_abimp = rsub.add_parser("ab-import", help="Import AB/BA verdicts (merging shards per judge) and compute cluster-bootstrapped 95%% CI")
     pr_abimp.add_argument("--packet-dir", required=True)
-    pr_abimp.add_argument("--verdicts", action="append", default=[], help="Repeatable: judge@family=path or judge=path")
+    pr_abimp.add_argument("--verdicts", action="append", default=[], help="Repeatable: judge@family=shard.json (shards for same judge auto-merge)")
     pr_abimp.add_argument("--verdicts-json", default="", help="Single-judge verdict JSON path")
     pr_abimp.add_argument("--judge-id", default="host_judge")
     pr_abimp.add_argument("--judge-family", default="")
@@ -1147,17 +1374,19 @@ def build_parser() -> argparse.ArgumentParser:
     pr_abimp.add_argument("--writer-view", action="store_true")
     pr_abimp.set_defaults(func=cmd_reconstruct)
 
-    pr_texp = rsub.add_parser("turing-export", help="Export symmetrically de-artifacted blind AB/BA packet for host Turing judging")
+    pr_texp = rsub.add_parser("turing-export", help="Export sharded symmetrically de-artifacted AB/BA packet for host Turing judging")
     pr_texp.add_argument("--dataset", required=True)
     pr_texp.add_argument("--drafts-json", required=True)
     pr_texp.add_argument("--arm", default="arm_b")
     pr_texp.add_argument("--out-dir", required=True)
     pr_texp.add_argument("--max-pairs", type=int, default=0)
+    pr_texp.add_argument("--shard-size", type=int, default=4)
+    pr_texp.add_argument("--max-doc-chars", type=int, default=0)
     pr_texp.set_defaults(func=cmd_reconstruct)
 
-    pr_timp = rsub.add_parser("turing-import", help="Import host Turing verdicts (1+ judges) and harvest non-carrier clues")
+    pr_timp = rsub.add_parser("turing-import", help="Import host Turing verdicts (merging shards per judge) and harvest non-carrier clues")
     pr_timp.add_argument("--packet-dir", required=True)
-    pr_timp.add_argument("--verdicts", action="append", default=[], help="Repeatable: judge@family=path or judge=path")
+    pr_timp.add_argument("--verdicts", action="append", default=[], help="Repeatable: judge@family=shard.json")
     pr_timp.add_argument("--verdicts-json", default="")
     pr_timp.add_argument("--judge-id", default="host_judge")
     pr_timp.add_argument("--judge-family", default="")
@@ -1168,16 +1397,18 @@ def build_parser() -> argparse.ArgumentParser:
     pr_timp.add_argument("--writer-view", action="store_true")
     pr_timp.set_defaults(func=cmd_reconstruct)
 
-    pr_gvge = rsub.add_parser("gvg-export", help="Export blind Real-vs-Real (Gold-vs-Gold) packet for host judge anti-bias audit")
+    pr_gvge = rsub.add_parser("gvg-export", help="Export sharded blind Real-vs-Real (Gold-vs-Gold) packet for host judge anti-bias audit")
     pr_gvge.add_argument("--out-dir", required=True)
     pr_gvge.add_argument("--pools", default="calibrate,retired")
     pr_gvge.add_argument("--tiers", default="high,medium")
     pr_gvge.add_argument("--max-pairs", type=int, default=6)
+    pr_gvge.add_argument("--shard-size", type=int, default=4)
+    pr_gvge.add_argument("--max-doc-chars", type=int, default=0)
     pr_gvge.set_defaults(func=cmd_reconstruct)
 
-    pr_gvgi = rsub.add_parser("gvg-import", help="Import Real-vs-Real Turing verdicts from 1+ host judges")
+    pr_gvgi = rsub.add_parser("gvg-import", help="Import Real-vs-Real Turing verdicts (merging shards per judge)")
     pr_gvgi.add_argument("--packet-dir", required=True)
-    pr_gvgi.add_argument("--verdicts", action="append", default=[], help="Repeatable: judge@family=path or judge=path")
+    pr_gvgi.add_argument("--verdicts", action="append", default=[], help="Repeatable: judge@family=shard.json")
     pr_gvgi.add_argument("--verdicts-json", default="")
     pr_gvgi.add_argument("--judge-id", default="host_judge")
     pr_gvgi.add_argument("--judge-family", default="")
@@ -1201,21 +1432,22 @@ def build_parser() -> argparse.ArgumentParser:
     pr_sum = rsub.add_parser("summarize")
     pr_sum.set_defaults(func=cmd_reconstruct)
 
-    p_cal = sub.add_parser("calibrate", help="Export blind calibration packets and import 1+ host reviewer verdicts")
+    p_cal = sub.add_parser("calibrate", help="Export sharded blind calibration packets and import 1+ host reviewer verdicts")
     csub = p_cal.add_subparsers(dest="cal_cmd", required=True)
-    pc_exp = csub.add_parser("export", help="Export blind calibration packet + prompt for host subagent(s)")
+    pc_exp = csub.add_parser("export", help="Export sharded blind calibration packet + prompt for host subagent(s)")
     pc_exp.add_argument("--out-dir", required=True)
     pc_exp.add_argument("--rubric", default=None)
     pc_exp.add_argument("--ground-truth", default=None)
     pc_exp.add_argument("--mode", default="checklist", choices=["checklist", "open"])
     pc_exp.add_argument("--open-persona", default="", choices=["", "strict_recipient", "strict_academic", "strict_editor"])
     pc_exp.add_argument("--split", default="all", choices=["dev", "val", "all"])
+    pc_exp.add_argument("--shard-size", type=int, default=5)
     pc_exp.add_argument("--seed", type=int, default=42)
     pc_exp.set_defaults(func=cmd_calibrate)
 
-    pc_imp = csub.add_parser("import", help="Import calibration verdicts from 1+ host models and score weighted FPR/Recall")
+    pc_imp = csub.add_parser("import", help="Import calibration verdicts (merging shards per judge) and score weighted FPR/Recall")
     pc_imp.add_argument("--packet-dir", required=True)
-    pc_imp.add_argument("--verdicts", action="append", default=[], help="Repeatable: judge@family=path (e.g. carbon@gemini_carbon=v1.json)")
+    pc_imp.add_argument("--verdicts", action="append", default=[], help="Repeatable: judge@family=shard.json (shards for same judge auto-merge)")
     pc_imp.add_argument("--verdicts-json", default="", help="Single-judge verdict JSON path")
     pc_imp.add_argument("--judge-id", default="host_judge")
     pc_imp.add_argument("--judge-family", default="")
@@ -1223,20 +1455,21 @@ def build_parser() -> argparse.ArgumentParser:
     pc_imp.add_argument("--rubric", default=None)
     pc_imp.set_defaults(func=cmd_calibrate)
 
-    p_aexp = sub.add_parser("audit-export", help="Export isolated checklist + adversarial open packets for host subagents")
+    p_aexp = sub.add_parser("audit-export", help="Export sharded isolated checklist + adversarial open packets for host subagents")
     p_aexp.add_argument("--drafts-json", required=True)
     p_aexp.add_argument("--telemetry", default="")
     p_aexp.add_argument("--arm", default="arm_b")
     p_aexp.add_argument("--dataset", default="")
     p_aexp.add_argument("--open-persona", default="", choices=["", "strict_recipient", "strict_academic", "strict_editor"])
     p_aexp.add_argument("--rubric", default=None)
+    p_aexp.add_argument("--shard-size", type=int, default=5)
     p_aexp.add_argument("--out-dir", required=True)
     p_aexp.set_defaults(func=cmd_audit_export)
 
-    p_aimp = sub.add_parser("audit-import", help="Import host checklist + adversarial verdicts (1+ models), update watchlist & Goodhart guards")
+    p_aimp = sub.add_parser("audit-import", help="Import host checklist + adversarial verdicts (merging shards), update watchlist & Goodhart guards")
     p_aimp.add_argument("--packet-dir", required=True)
-    p_aimp.add_argument("--checklist-verdicts", action="append", required=True, help="Repeatable: judge@family=path or plain path")
-    p_aimp.add_argument("--open-verdicts", action="append", default=[], help="Repeatable: judge@family=path or plain path")
+    p_aimp.add_argument("--checklist-verdicts", action="append", required=True, help="Repeatable: judge@family=shard.json or plain path")
+    p_aimp.add_argument("--open-verdicts", action="append", default=[], help="Repeatable: judge@family=shard.json or plain path")
     p_aimp.add_argument("--judge-id", default="host_judge")
     p_aimp.add_argument("--judge-family", default="")
     p_aimp.add_argument("--open-judge-id", default="")
@@ -1266,7 +1499,7 @@ def build_parser() -> argparse.ArgumentParser:
     pv_m.add_argument("--allow-legacy", action="store_true")
     pv_m.set_defaults(func=cmd_visual)
 
-    pv_i = vsub.add_parser("inspect", help="Inspect DOCX (SHA256, embedded media, date check, 150-DPI PNG) or XLSX (formulas & errors)")
+    pv_i = vsub.add_parser("inspect", help="Inspect DOCX (SHA256, embedded media, 150-DPI PNG & PDF font check) or XLSX (formulas & errors)")
     pv_i.add_argument("artifact")
     pv_i.add_argument("--out-dir", default="")
     pv_i.add_argument("--no-render", action="store_true")
@@ -1306,9 +1539,9 @@ def build_parser() -> argparse.ArgumentParser:
     pcv_p.set_defaults(func=cmd_conveyor)
 
     pcv_e = cvsub.add_parser("export-calibration")
-    pcv_e.add_argument("--out", required=True)
+    pcv_e.add_argument("--out", default="", help="Defaults to <state_dir>/calibration/ground_truth_<split>.json")
     pcv_e.add_argument("--pools", default="calibrate")
-    pcv_e.add_argument("--split", default="val", choices=["dev", "val"])
+    pcv_e.add_argument("--split", default="val", choices=["dev", "val", "all"])
     pcv_e.add_argument("--high", type=int, default=0)
     pcv_e.add_argument("--medium", type=int, default=0)
     pcv_e.add_argument("--low", type=int, default=0)
