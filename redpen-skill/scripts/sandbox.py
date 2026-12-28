@@ -46,6 +46,8 @@ _EXAM_FILE_GLOBS = (
     "eval_batch*.json",
     "holdout*.json",
     "*answer_key*.json",
+    "drafts.json",
+    "telemetry.json",
 )
 
 
@@ -77,6 +79,20 @@ def _dir_contains_exam_markers(path: Path) -> bool:
         return False
 
 
+def _path_under_exam_marker_dir(resolved_target: Path, src_root: Path) -> bool:
+    """Return True if resolved_target (or any ancestor inside src_root) sits inside a marker-excluded exam dir."""
+    cur = resolved_target if resolved_target.is_dir() else resolved_target.parent
+    root_res = src_root.resolve()
+    while True:
+        if cur == root_res:
+            return False
+        if _dir_contains_exam_markers(cur):
+            return True
+        if cur.parent == cur or not _is_within(cur.parent, root_res):
+            return False
+        cur = cur.parent
+
+
 def _assert_no_symlink_escape(dst: Path, root: Path) -> None:
     """Verify every ancestor component between root and dst is contained inside root with no escaping symlink."""
     root_res = root.resolve()
@@ -93,12 +109,14 @@ def _assert_no_symlink_escape(dst: Path, root: Path) -> None:
 
 
 def max_tree_mtime_ns(root: Path) -> int:
-    """Return maximum st_mtime_ns across all non-skipped regular files under root."""
+    """Return maximum st_mtime_ns across all non-skipped files (including symlink target mtime) under root."""
     mx = 0
     for rel in _collect_rel_files(root):
         fp = root / rel
         try:
             mx = max(mx, fp.lstat().st_mtime_ns)
+            if fp.is_symlink() and fp.exists():
+                mx = max(mx, fp.stat().st_mtime_ns)
         except OSError:
             pass
     return mx
@@ -142,7 +160,11 @@ def _copy_skill_tree(
                     continue
                 resolved = item.resolve()
                 res_rel = resolved.relative_to(src_root).as_posix()
-                if _is_excluded_rel(res_rel, exclude_paths) or _is_exam_filename(resolved.name):
+                if (
+                    _is_excluded_rel(res_rel, exclude_paths)
+                    or _is_exam_filename(resolved.name)
+                    or _path_under_exam_marker_dir(resolved, src_root)
+                ):
                     excluded_exam_dirs.append(rel_posix)
                     continue
                 if resolved.is_dir():
@@ -228,7 +250,7 @@ def _export_git_ref_tree(
 
 
 def _find_external_symlinks(root: Path) -> list[str]:
-    """Detect any symlink under root pointing outside root or dangling."""
+    """Detect any unsafe symlink under root (external, dangling, or resolving into skipped/exam dirs such as .git/)."""
     root_res = root.resolve()
     bad: list[str] = []
     for p in root.rglob("*"):
@@ -239,36 +261,41 @@ def _find_external_symlinks(root: Path) -> list[str]:
             continue
         if not p.exists() or not _is_within(p, root_res):
             bad.append(p.relative_to(root).as_posix())
+            continue
+        target_rel = p.resolve().relative_to(root_res).as_posix()
+        if _is_excluded_rel(target_rel, _DEFAULT_EXAM_REL_EXCLUDES) or _is_exam_filename(p.resolve().name):
+            bad.append(p.relative_to(root).as_posix())
     return sorted(bad)
 
 
 def compute_tree_hash(root: Path) -> str:
-    """Compute a deterministic SHA-256 hash over all non-skipped regular files in a sandbox directory."""
+    """Compute a deterministic SHA-256 hash over all non-skipped files (hashing resolved target bytes for symlinks too)."""
     parts: list[str] = []
     for rel in sorted(_collect_rel_files(root)):
         fp = root / rel
         if fp.is_symlink():
-            parts.append(f"{rel}:SYMLINK:{fp.readlink()}")
+            if fp.is_file():
+                digest = sha256_text(fp.read_bytes().decode("latin1"))
+                parts.append(f"{rel}:SYMLINK:{fp.readlink()}:{digest}")
+            else:
+                parts.append(f"{rel}:SYMLINK:{fp.readlink()}")
         else:
             digest = sha256_text(fp.read_bytes().decode("latin1"))
             parts.append(f"{rel}:{digest}")
     return sha256_text("\n".join(parts))
 
 
-def record_sandbox_evaluation(
+def verify_sandbox_binding(
     sandbox_dir: Path,
     *,
     kind: str,
-    run_id: str,
-    passed: bool,
     expected_target: Path | None = None,
     bound_tree_sha256: str = "",
     bound_sandbox_dir: str = "",
     packet_created_at_ns: int = 0,
     require_export_binding: bool = True,
-    details: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Bind an evaluation outcome to arm_b_candidate's exact snapshot, rejecting target/pre-import mutation drift."""
+) -> tuple[Path, Path, dict[str, Any], str]:
+    """Validate sandbox target, symlink hygiene, snapshot hash & mtime BEFORE any import writes state."""
     sb = sandbox_dir.expanduser().resolve()
     meta_path = sb / "sandbox_meta.json"
     if not meta_path.is_file():
@@ -287,10 +314,13 @@ def record_sandbox_evaluation(
                 f"Sandbox directory mismatch on {kind} import: packet was exported for '{bound_sb}', "
                 f"cannot certify different sandbox '{sb}'."
             )
+    arm_a = Path(meta["arm_a_dir"])
+    if meta.get("arm_a_tree_sha256") and compute_tree_hash(arm_a) != meta["arm_a_tree_sha256"]:
+        raise ValueError("Sandbox arm_a_baseline was tampered with after sandbox creation.")
     arm_b = Path(meta["arm_b_dir"])
     ext_links = _find_external_symlinks(arm_b)
     if ext_links:
-        raise ValueError(f"Refusing to certify sandbox with external/dangling symlinks in arm_b_candidate: {ext_links}")
+        raise ValueError(f"Refusing to certify sandbox with unsafe symlinks in arm_b_candidate: {ext_links}")
     if require_export_binding and not bound_tree_sha256:
         raise ValueError(
             f"Refusing to certify sandbox on {kind} import: packet was not bound to --sandbox at draft-import or export time. "
@@ -309,6 +339,32 @@ def record_sandbox_evaluation(
                 "Sandbox arm_b_candidate has files modified AFTER the evaluation packet was exported. "
                 "Re-draft and re-evaluate the updated candidate before stamping."
             )
+    return sb, meta_path, meta, cur_hash
+
+
+def record_sandbox_evaluation(
+    sandbox_dir: Path,
+    *,
+    kind: str,
+    run_id: str,
+    passed: bool,
+    expected_target: Path | None = None,
+    bound_tree_sha256: str = "",
+    bound_sandbox_dir: str = "",
+    packet_created_at_ns: int = 0,
+    require_export_binding: bool = True,
+    details: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Bind an evaluation outcome to arm_b_candidate's exact snapshot, rejecting target/pre-import mutation drift."""
+    _, meta_path, meta, cur_hash = verify_sandbox_binding(
+        sandbox_dir,
+        kind=kind,
+        expected_target=expected_target,
+        bound_tree_sha256=bound_tree_sha256,
+        bound_sandbox_dir=bound_sandbox_dir,
+        packet_created_at_ns=packet_created_at_ns,
+        require_export_binding=require_export_binding,
+    )
     rec = {
         "kind": kind,
         "run_id": run_id,
@@ -386,6 +442,7 @@ def create_sandbox(
         "target_repo": str(target),
         "target_git_head": git_head_short(target),
         "baseline_ref": baseline_ref if used_git_ref else "WORKING_TREE",
+        "arm_a_tree_sha256": compute_tree_hash(arm_a),
         "baseline_warning": baseline_warning,
         "skipped_external_symlinks": skipped_symlinks,
         "excluded_exam_paths": excluded_exam_paths,
@@ -424,6 +481,10 @@ def diff_sandbox(sandbox_dir: Path, cfg: dict[str, Any] | None = None) -> dict[s
     meta = json.loads((sb / "sandbox_meta.json").read_text(encoding="utf-8"))
     arm_a = Path(meta["arm_a_dir"])
     arm_b = Path(meta["arm_b_dir"])
+    if meta.get("arm_a_tree_sha256") and compute_tree_hash(arm_a) != meta["arm_a_tree_sha256"]:
+        raise ValueError(
+            "Sandbox arm_a_baseline was tampered with after sandbox creation (refusing diff/promotion)."
+        )
 
     files_a = _collect_rel_files(arm_a)
     files_b = _collect_rel_files(arm_b)
@@ -487,6 +548,10 @@ def promote_sandbox(
         )
     arm_a = Path(meta["arm_a_dir"])
     arm_b = Path(meta["arm_b_dir"])
+    if meta.get("arm_a_tree_sha256") and compute_tree_hash(arm_a) != meta["arm_a_tree_sha256"]:
+        raise ValueError(
+            "Sandbox arm_a_baseline was tampered with after sandbox creation (refusing diff/promotion)."
+        )
 
     ext_links = _find_external_symlinks(arm_b)
     if ext_links:
@@ -528,6 +593,9 @@ def promote_sandbox(
             raise ValueError(
                 f"Promotion refused: candidate failed rule character budget ({b_delta.get('candidate_violations')})."
             )
+        # Even without config.json, never silently allow deleting the skill entry SKILL.md!
+        if (arm_a / "SKILL.md").is_file() and not (arm_b / "SKILL.md").is_file():
+            raise ValueError("Promotion refused: candidate deleted required entry file SKILL.md.")
 
     conflicts: list[str] = []
     for rel in d["modified"] + d["deleted"]:

@@ -1,6 +1,10 @@
 """Shared offline utilities for RedPen (sidecar isolation, tolerant host-output parsing, shard merging)."""
 from __future__ import annotations
 
+import sys
+
+sys.dont_write_bytecode = True
+
 from collections import OrderedDict
 from datetime import datetime, timezone
 import hashlib

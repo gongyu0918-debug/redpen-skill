@@ -42,6 +42,8 @@ def validate_visual_verdict(
     *,
     require_provenance: bool = True,
 ) -> list[str]:
+    if not isinstance(rec, dict):
+        return ["visual verdict record must be a JSON object"]
     errs: list[str] = []
     req_str = ["case_id", "reviewer_id", "verdict"]
     if require_provenance:
@@ -52,6 +54,8 @@ def validate_visual_verdict(
     for k in ("measured_pages", "findings", "score_1_5"):
         if k not in rec:
             errs.append(f"missing required field: {k}")
+    if "is_arbitration" in rec and not isinstance(rec["is_arbitration"], bool):
+        errs.append(f"invalid is_arbitration (must be boolean): {rec['is_arbitration']!r}")
     if rec.get("docx_sha256") and (not isinstance(rec["docx_sha256"], str) or not _SHA256_RE.match(rec["docx_sha256"])):
         errs.append(f"invalid docx_sha256: {rec['docx_sha256']}")
     if errs:
@@ -61,8 +65,9 @@ def validate_visual_verdict(
         errs.append(f"invalid verdict: {rec['verdict']}")
     if isinstance(rec["score_1_5"], bool) or not isinstance(rec["score_1_5"], int) or not (1 <= rec["score_1_5"] <= 5):
         errs.append(f"invalid score_1_5: {rec['score_1_5']}")
-    if isinstance(rec["measured_pages"], bool) or not isinstance(rec["measured_pages"], int) or rec["measured_pages"] < 0:
-        errs.append(f"invalid measured_pages: {rec['measured_pages']}")
+    min_pages = 1 if require_provenance else 0
+    if isinstance(rec["measured_pages"], bool) or not isinstance(rec["measured_pages"], int) or rec["measured_pages"] < min_pages:
+        errs.append(f"invalid measured_pages (must be integer >= {min_pages}): {rec['measured_pages']}")
     if not isinstance(rec["findings"], list):
         return ["findings must be a list"]
 
@@ -141,10 +146,20 @@ def summarize_visual_verdicts(rows: list[dict[str, Any]], rubric_map: dict[str, 
     needs_arb: list[dict[str, Any]] = []
 
     for (rid, cid), crecs in sorted(by_key.items()):
-        primaries = [r for r in crecs if not r.get("is_arbitration")]
-        arbs = [r for r in crecs if r.get("is_arbitration")]
+        primaries = [r for r in crecs if r.get("is_arbitration") is not True]
+        arbs = [r for r in crecs if r.get("is_arbitration") is True]
         eval_recs = primaries if primaries else crecs
-        resolved = [arbs[-1]] if arbs else eval_recs
+        # Only honor arbitration when >=2 distinct primary reviewers disagreed (never let forged arbitration erase an uncontested P0!)
+        primary_verdicts = {r["verdict"] for r in primaries}
+        primary_revs = {r.get("reviewer_id") for r in primaries}
+        arb_revs = {r.get("reviewer_id") for r in arbs}
+        valid_arb = (
+            bool(arbs)
+            and len(primary_revs) >= 2
+            and len(primary_verdicts) >= 2
+            and bool(arb_revs - primary_revs)
+        )
+        resolved = [arbs[-1]] if valid_arb else eval_recs
 
         c_p0 = c_p1 = c_fail = c_cond = False
         for r in resolved:
@@ -189,6 +204,7 @@ def summarize_visual_verdicts(rows: list[dict[str, Any]], rubric_map: dict[str, 
         "run_ids": sorted(run_ids),
         "total_verdicts": len(rows),
         "unique_cases": n,
+        "case_ids": sorted({cid for _, cid in by_key}),
         "p0_cases": p0_cases,
         "p0_rate": round(p0_cases / n, 4) if n else 0.0,
         "p1_cases": p1_cases,
@@ -275,9 +291,11 @@ def score_visual_calibration(
 
 
 def merge_text_and_visual_summaries(text_summary: dict[str, Any], visual_summary: dict[str, Any]) -> dict[str, Any]:
-    """Unify text verdict ledger + visual verdict ledger into a release readiness scorecard (rejects empty layers)."""
+    """Unify text verdict ledger + visual verdict ledger into a release readiness scorecard (rejects empty or mismatched case sets)."""
     text_cases = int(text_summary.get("unique_cases") or 0)
     vis_cases = int(visual_summary.get("unique_cases") or 0)
+    text_cids = set(str(x) for x in (text_summary.get("case_ids") or []))
+    vis_cids = set(str(x) for x in (visual_summary.get("case_ids") or []))
     combined_p0 = int(text_summary.get("p0_cases") or 0) + int(visual_summary.get("p0_cases") or 0)
     combined_fail = int(text_summary.get("fail_cases") or 0) + int(visual_summary.get("fail_cases") or 0)
     dims = dict(text_summary.get("dimension_counts") or {})
@@ -288,6 +306,10 @@ def merge_text_and_visual_summaries(text_summary: dict[str, Any], visual_summary
         release_blockers.append("NO_TEXT_CASES_EVALUATED")
     if vis_cases <= 0:
         release_blockers.append("NO_VISUAL_CASES_EVALUATED")
+    elif text_cids and vis_cids:
+        missing_vis = sorted(text_cids - vis_cids)
+        if missing_vis:
+            release_blockers.append(f"MISSING_VISUAL_CASE_IDS:{','.join(missing_vis[:10])}")
     elif text_cases > 0 and vis_cases < text_cases:
         release_blockers.append(f"INCOMPLETE_VISUAL_COVERAGE:{vis_cases}/{text_cases}")
     if combined_p0 > 0:
@@ -517,7 +539,7 @@ def _render_docx_fallback(
     """Universal LibreOffice (with user-font FONTCONFIG_FILE) + macOS PDFKit / pdftoppm fallback renderer."""
     soffice = _find_soffice_bin()
     if not soffice:
-        return {"fallback_renderer": True, "error": "LibreOffice soffice not found"}
+        return {"fallback_renderer": True, "ok": False, "returncode": 127, "error": "LibreOffice soffice not found"}
     pages_dir.mkdir(parents=True, exist_ok=True)
     for stale in list(pages_dir.glob("page_*.png")) + list(pages_dir.glob("*.pdf")):
         stale.unlink(missing_ok=True)
@@ -554,7 +576,7 @@ def _render_docx_fallback(
         )
     pdfs = sorted(pages_dir.glob("*.pdf"))
     if not pdfs:
-        return {"fallback_renderer": True, "returncode": proc.returncode, "stderr": proc.stderr[:300]}
+        return {"fallback_renderer": True, "ok": False, "returncode": proc.returncode or 1, "stderr": proc.stderr[:300]}
     pdf_path = pdfs[0]
     swift_script = Path(__file__).resolve().parent / "render_pdf_pages.swift"
     pages_text_json = pages_dir / "pages_text.json"
@@ -724,9 +746,11 @@ def inspect_docx_artifact(
         pages_dir = out_dir / "pages"
         pages_dir.mkdir(parents=True, exist_ok=True)
         if render_cmd.strip():
-            # Always remove stale render_manifest.json so a crashing renderer can NEVER inherit old output!
+            # Remove stale render_manifest.json and stale PNGs so a crashing or non-JSON renderer can NEVER inherit old output!
             manifest_p = pages_dir / "render_manifest.json"
             manifest_p.unlink(missing_ok=True)
+            for stale_png in pages_dir.glob("*.png"):
+                stale_png.unlink(missing_ok=True)
             rcmd = [
                 part.replace("{input}", str(docx_path)).replace("{out_dir}", str(pages_dir))
                 for part in shlex.split(render_cmd)
@@ -753,7 +777,12 @@ def inspect_docx_artifact(
                     render_result = parsed_rr
                 except json.JSONDecodeError:
                     pngs = sorted(str(p) for p in pages_dir.glob("*.png"))
-                    render_result = {"returncode": proc.returncode, "png_paths": pngs, "measured_pages": len(pngs)}
+                    render_result = {
+                        "ok": bool(pngs),
+                        "returncode": proc.returncode,
+                        "png_paths": pngs,
+                        "measured_pages": len(pngs),
+                    }
         else:
             render_result = _render_docx_fallback(
                 docx_path,

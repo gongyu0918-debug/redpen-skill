@@ -18,7 +18,7 @@
           "id": {"type": "string", "minLength": 1},
           "dimension": {"type": "string", "minLength": 1},
           "title": {"type": "string", "minLength": 1},
-          "basis_type": {"type": "string", "enum": ["fact", "statute", "logic", "security", "format_spec", "practice", "style"]},
+          "basis_type": {"type": "string", "minLength": 1},
           "max_severity": {"type": "string", "enum": ["P0", "P1", "P2"]},
           "default_carrier": {"type": "string", "enum": ["L1_engine_or_script", "L2_domain_leaf", "L3_core_rule"]},
           "canonical_modes": {"type": "array", "items": {"type": "string"}},

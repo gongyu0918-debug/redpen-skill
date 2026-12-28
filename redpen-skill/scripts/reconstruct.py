@@ -32,10 +32,13 @@ from common import (
     write_packet_index,
 )
 
-_FACT_NUM_RE = re.compile(r"\d{1,3}(?:,\d{3})+(?:\.\d+)?%?|\d+(?:\.\d+)?%?")
+_FACT_NUM_RE = re.compile(
+    r"(?<![0-9.])-\d{1,3}(?:,\d{3})+(?:\.\d+)?%?|(?<![0-9.])-\d+(?:\.\d+)?%?|\d{1,3}(?:,\d{3})+(?:\.\d+)?%?|\d+(?:\.\d+)?%?"
+)
 _FACT_DOCNO_RE = re.compile(r"〔20\d{2}〕\d+号")
-_FACT_ZH_DATE_RE = re.compile(r"20\d{2}年\d{1,2}月(?:\d{1,2}日)?")
-_FACT_ZH_UNIT_NUM_RE = re.compile(r"(?<![0-9.\-])\d(?:万元|亿元|千元|元|天|日|个月|年|人|名|家|个|项|次|倍)")
+_FACT_ZH_DATE_RE = re.compile(r"(?:20\d{2}年)?\d{1,2}月\d{1,2}日|20\d{2}年\d{1,2}月")
+_FACT_ZH_SCALE_UNIT_RE = re.compile(r"(?<![0-9.])(?:-)?\d+(?:\.\d+)?(?:万元|亿元|千元|万余元|亿余元)")
+_FACT_ZH_UNIT_NUM_RE = re.compile(r"(?<![0-9.\-])\d(?:元|天|日|个月|年|人|名|家|个|项|次|倍)")
 _FACT_QUOTED_RE = re.compile(r"《([^》]{2,30})》|“([^”]{2,24})”|「([^」]{2,24})」")
 _FACT_LATIN_RE = re.compile(r"[A-Za-z][A-Za-z0-9_#./-]{3,}")
 _FACT_CJK_META_PREFIX_RE = re.compile(
@@ -222,10 +225,11 @@ def paired_bootstrap_win_ci(outcomes: list[float], *, n_boot: int = 1000, seed: 
 
 
 def _fact_token_recall(draft: str, must_preserve_facts: list[str]) -> float | None:
-    """Measure retention of critical numbers, doc numbers, dates, quantities, org entities & content tokens (CJK + English safe)."""
+    """Measure retention of critical numbers, signed quantities, scale units, dates, docnos & org entities (CJK + EN safe)."""
     if not must_preserve_facts:
         return None
-    draft_raw = draft or ""
+    # Normalize Unicode minus (− U+2212) and en-dash (– U+2013) before digits to ASCII '-'
+    draft_raw = re.sub(r"[\u2212\u2013](?=\d)", "-", draft or "")
     draft_low = draft_raw.lower()
     # Comma-normalize numbers even when directly followed by CJK units (e.g. '1,200万元' -> '1200万元')
     draft_nocomma = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", draft_low)
@@ -235,13 +239,13 @@ def _fact_token_recall(draft: str, must_preserve_facts: list[str]) -> float | No
         r"[\u4e00-\u9fff]{2,14}(?:人民政府办公厅|人民政府|办公厅|委员会|财政局|教育局|公安局|卫健委|管理局|税务局|办公室|研究院|研究所|出版社|人民法院|人民检察院)"
     )
     _org_prefix_trim_re = re.compile(
-        r"^(?:发文机关为|发文机关|发文单位为|发文单位|发文主体为|发文主体|主送机关为|主送机关|主办单位为|主办单位|牵头单位为|牵头单位|印发机关为|印发机关|由|为|经|向|报|送|在|对)+"
+        r"^(?:发文机关为|发文机关|发文单位为|发文单位|发文主体为|发文主体|批复主体为|批复主体|主送机关为|主送机关|主办单位为|主办单位|牵头单位为|牵头单位|印发机关为|印发机关|落款机关为|落款为|落款|主送|抄送|依据|根据|按照|方案经|办法经|通知经|报告经|意见经|请示经|由|为|经|向|报|送|在|对)+"
     )
 
     checks: list[tuple[str, str]] = []
     seen: set[str] = set()
     for raw_f in must_preserve_facts:
-        s = str(raw_f or "").strip()
+        s = re.sub(r"[\u2212\u2013](?=\d)", "-", str(raw_f or "").strip())
         if not s:
             continue
         s_nocomma = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", s)
@@ -254,7 +258,7 @@ def _fact_token_recall(draft: str, must_preserve_facts: list[str]) -> float | No
                 checks.append(("exact", docno))
             entry_anchored = True
 
-        # 1b. Exact Chinese dates (2026年3月5日) & unit-bound quantities (8万元, 3天) so single-digit dates/amounts are preserved
+        # 1b. Exact Chinese dates (2026年3月5日 or 3月5日), scale-unit quantities (18万元/3.5亿元/1200万元), & single-digit quantities (3天)
         date_covered_nums: set[str] = set()
         for dt_s in _FACT_ZH_DATE_RE.findall(s_nocomma):
             if dt_s not in seen:
@@ -265,7 +269,15 @@ def _fact_token_recall(draft: str, must_preserve_facts: list[str]) -> float | No
             entry_anchored = True
         s_for_units = _FACT_DOCNO_RE.sub(" ", _FACT_ZH_DATE_RE.sub(" ", s_nocomma))
         unit_covered_nums: set[str] = set()
-        for un_s in _FACT_ZH_UNIT_NUM_RE.findall(s_for_units):
+        for su_s in _FACT_ZH_SCALE_UNIT_RE.findall(s_for_units):
+            if su_s not in seen:
+                seen.add(su_s)
+                checks.append(("exact_num_unit", su_s))
+            for un in _FACT_NUM_RE.findall(su_s):
+                unit_covered_nums.add(un.lower())
+            entry_anchored = True
+        s_for_small_units = _FACT_ZH_SCALE_UNIT_RE.sub(" ", s_for_units)
+        for un_s in _FACT_ZH_UNIT_NUM_RE.findall(s_for_small_units):
             if un_s not in seen:
                 seen.add(un_s)
                 checks.append(("exact_num_unit", un_s))
@@ -273,7 +285,7 @@ def _fact_token_recall(draft: str, must_preserve_facts: list[str]) -> float | No
                 unit_covered_nums.add(un.lower())
             entry_anchored = True
 
-        # 2. Exact standalone numbers/percentages (comma-normalized)
+        # 2. Exact standalone numbers/percentages (comma-normalized, preserving unary minus!)
         nums = [n.replace(",", "").lower() for n in _FACT_NUM_RE.findall(s_nocomma)]
         strong_nums = [n for n in nums if len(n) >= 2 or n.endswith("%")]
         for num in strong_nums:
@@ -294,15 +306,14 @@ def _fact_token_recall(draft: str, must_preserve_facts: list[str]) -> float | No
                 checks.append(("exact", q.lower()))
                 entry_anchored = True
 
-        # 3b. Unquoted Chinese institutional entities in mixed clauses (e.g. '发文机关为广州市人民政府办公厅，发文字号...')
-        for clause in re.split(r"[，,；;。]", s):
-            if _FACT_DOCNO_RE.search(clause) or _FACT_QUOTED_RE.search(clause):
-                continue
+        # 3b. Exact unquoted Chinese institutional entities outside quoted titles/docnos (prevents 广州市 -> 深圳市 swap!)
+        s_outside_quotes = _FACT_DOCNO_RE.sub(" ", _FACT_QUOTED_RE.sub(" ", s))
+        for clause in re.split(r"[，,；;。]", s_outside_quotes):
             for om in _org_entity_re.findall(clause):
                 ent = _org_prefix_trim_re.sub("", om).strip()
                 if len(ent) >= 4 and ent not in seen and not any(ent in qv for qv in quoted_vals):
                     seen.add(ent)
-                    checks.append(("cjk_bigram", ent))
+                    checks.append(("exact", ent))
                     entry_anchored = True
 
         # 4. Distinctive Latin tokens (for English facts without >=2 strong numeric/docno anchors, or alphanumeric codes)
@@ -375,8 +386,8 @@ def normalize_for_turing_pair(text: str) -> str:
         # Strip Markdown wrappers FIRST so '**来源：网站**' and '**Source: Portal**' match metadata rules properly!
         s = re.sub(r"^#{1,6}\s+", "", raw_s)
         s = re.sub(r"^\s*[-*•]\s+", "", s)
-        s = re.sub(r"\*\*(.+?)\*\*", r"\1", s)
-        s = re.sub(r"__(.+?)__", r"\1", s)
+        s = re.sub(r"\*{1,3}(.+?)\*{1,3}", r"\1", s)
+        s = re.sub(r"_{1,2}(.+?)_{1,2}", r"\1", s)
         s = re.sub(r"`([^`]+)`", r"\1", s)
         s = re.sub(r"\s{2,}", " ", s).strip()
         if not s:
@@ -839,7 +850,7 @@ def export_draft_packet(*, dataset_path: Path, out_dir: Path, state_dir: Path | 
             item_count=len(briefs),
             shard_count=len(case_files),
             shard_files=case_files,
-            extra={"dataset_path": str(dataset_path)},
+            extra={"dataset_path": str(dataset_path), "expected_case_ids": [b["case_id"] for b in briefs]},
         )
     prompt_md = f"""# RedPen Blind Reconstruction Drafting Packet (Host Writer Subagent)
 
@@ -909,10 +920,14 @@ def _load_arm_drafts_files(paths: list[Path]) -> tuple[dict[str, str], dict[str,
             if cid in drafts_map:
                 warnings.append(f"duplicate_case_id_overwritten:{cid}")
             drafts_map[cid] = txt
+            ws_raw = r.get("wall_sec")
+            if ws_raw is not None:
+                if isinstance(ws_raw, bool) or not isinstance(ws_raw, (int, float)) or not math.isfinite(float(ws_raw)) or float(ws_raw) <= 0.0:
+                    raise ValueError(f"Invalid embedded wall_sec for {cid}: {ws_raw!r} (must be finite number > 0)")
             has_self_rep = (r.get("skill_triggered") is not None) or isinstance(r.get("ref_reads"), list)
             tel_map[cid] = {
                 "chars": len(txt),
-                "wall_sec": r.get("wall_sec"),
+                "wall_sec": float(ws_raw) if ws_raw is not None else None,
                 "skill_triggered": r.get("skill_triggered"),
                 "ref_reads": r.get("ref_reads") if isinstance(r.get("ref_reads"), list) else None,
                 "scripts_run": r.get("scripts_run") if isinstance(r.get("scripts_run"), list) else None,
@@ -923,7 +938,7 @@ def _load_arm_drafts_files(paths: list[Path]) -> tuple[dict[str, str], dict[str,
 
 
 def _has_valid_host_telemetry_metrics(td: dict[str, Any]) -> bool:
-    """Verify a host telemetry arm dict actually contains at least one real valid measurement (never empty {} or negative time)."""
+    """Verify a host telemetry arm dict contains real positive wall_sec or non-empty host tool trace (never {} or empty ref_reads:[])."""
     if not isinstance(td, dict):
         return False
     ws = td.get("wall_sec")
@@ -934,7 +949,8 @@ def _has_valid_host_telemetry_metrics(td: dict[str, Any]) -> bool:
     if isinstance(td.get("skill_triggered"), bool):
         return True
     for list_k in ("ref_reads", "tool_seq", "scripts_run"):
-        if isinstance(td.get(list_k), list):
+        lv = td.get(list_k)
+        if isinstance(lv, list) and len(lv) > 0:
             return True
     return False
 
@@ -984,6 +1000,31 @@ def import_drafts_bundle(
         if isinstance(sec_val, bool) or not isinstance(sec_val, (int, float)) or not math.isfinite(float(sec_val)) or float(sec_val) <= 0.0:
             raise ValueError(f"Invalid --wall-sec value for {key_spec}: {sec_val!r} (must be finite number > 0)")
 
+    sb_res_path: Path | None = None
+    sb_target_str = ""
+    sb_cur_hash = ""
+    if sandbox_dir is not None:
+        from sandbox import _find_external_symlinks, compute_tree_hash
+
+        sb_res_path = sandbox_dir.expanduser().resolve()
+        sb_meta = json.loads((sb_res_path / "sandbox_meta.json").read_text(encoding="utf-8"))
+        sb_target = Path(sb_meta["target_repo"]).expanduser().resolve()
+        if expected_target is not None and expected_target.expanduser().resolve() != sb_target:
+            raise ValueError(
+                f"Sandbox target mismatch on draft-import: target is '{expected_target.expanduser().resolve()}', "
+                f"but sandbox belongs to '{sb_target}'."
+            )
+        ext_links = _find_external_symlinks(Path(sb_meta["arm_b_dir"]))
+        if ext_links:
+            raise ValueError(f"Refusing to bind sandbox with unsafe symlinks in arm_b_candidate: {ext_links}")
+        sb_target_str = str(sb_target)
+        sb_cur_hash = compute_tree_hash(Path(sb_meta["arm_b_dir"]))
+        if not b_map:
+            raise ValueError(
+                "Refusing to bind --sandbox on draft-import with zero newly loaded arm_b drafts "
+                "(prevents recertifying older drafts against a changed candidate)."
+            )
+
     cids = sorted(set(drafts_out) | set(b_map) | set(a_map))
     for cid in cids:
         entry: dict[str, str] = dict(drafts_out.get(cid) or {})
@@ -993,7 +1034,10 @@ def import_drafts_bundle(
             t_entry["arm_a"] = dict(a_tel.get(cid, {"chars": len(a_map[cid]), "telemetry_source": "missing"}))
         if cid in b_map:
             entry["arm_b"] = b_map[cid]
-            t_entry["arm_b"] = dict(b_tel.get(cid, {"chars": len(b_map[cid]), "telemetry_source": "missing"}))
+            tb_new = dict(b_tel.get(cid, {"chars": len(b_map[cid]), "telemetry_source": "missing"}))
+            if sb_cur_hash:
+                tb_new["sandbox_tree_sha256"] = sb_cur_hash
+            t_entry["arm_b"] = tb_new
         # Merge host-measured telemetry ONLY when real valid measurements exist (reject empty {} or negative wall_sec!)
         h_case = host_tel_raw.get(cid) if isinstance(host_tel_raw, dict) else None
         if isinstance(h_case, dict):
@@ -1017,22 +1061,26 @@ def import_drafts_bundle(
         drafts_out[cid] = entry
         tel_out[cid] = t_entry
 
-    write_json(out_path, drafts_out)
-    if sandbox_dir is not None:
-        from sandbox import compute_tree_hash
-
-        sb_res = sandbox_dir.expanduser().resolve()
-        sb_meta = json.loads((sb_res / "sandbox_meta.json").read_text(encoding="utf-8"))
-        sb_target = Path(sb_meta["target_repo"]).expanduser().resolve()
-        if expected_target is not None and expected_target.expanduser().resolve() != sb_target:
+    if sb_res_path is not None:
+        # Per-case provenance check: NEVER allow --merge --sandbox to recertify older arm_b drafts against a modified candidate!
+        stale_b_cases = [
+            cid
+            for cid, e in sorted(drafts_out.items())
+            if "arm_b" in e and str((tel_out.get(cid) or {}).get("arm_b", {}).get("sandbox_tree_sha256") or "") != sb_cur_hash
+        ]
+        if stale_b_cases:
             raise ValueError(
-                f"Sandbox target mismatch on draft-import: target is '{expected_target.expanduser().resolve()}', "
-                f"but sandbox belongs to '{sb_target}'."
+                f"Refusing to bind --sandbox on incremental merge: arm_b draft(s) {stale_b_cases[:10]} were drafted "
+                f"against a different or unbound arm_b_candidate snapshot (current hash {sb_cur_hash[:12]}). "
+                "Re-draft all arm_b cases against the updated candidate before binding."
             )
+
+    write_json(out_path, drafts_out)
+    if sb_res_path is not None:
         tel_out["_sandbox_binding"] = {
-            "sandbox_dir": str(sb_res),
-            "target_repo": str(sb_target),
-            "arm_b_tree_sha256": compute_tree_hash(Path(sb_meta["arm_b_dir"])),
+            "sandbox_dir": str(sb_res_path),
+            "target_repo": sb_target_str,
+            "arm_b_tree_sha256": sb_cur_hash,
             "drafts_sha256": sha256_text(out_path.read_text(encoding="utf-8")),
             "bound_at": utc_now_iso(),
         }
@@ -1041,6 +1089,7 @@ def import_drafts_bundle(
     missing_b = sorted(cid for cid, e in drafts_out.items() if "arm_b" not in e)
     if state_dir is not None and packet_dir is not None:
         expected_items = 0
+        expected_cids: list[str] = []
         from common import resolve_packet_id
 
         pid = resolve_packet_id(packet_dir)
@@ -1048,16 +1097,26 @@ def import_drafts_bundle(
             idx_p = packet_private_dir(state_dir, pid) / "packet_index.json"
             if idx_p.is_file():
                 try:
-                    expected_items = int(json.loads(idx_p.read_text(encoding="utf-8")).get("item_count") or 0)
+                    idx_obj = json.loads(idx_p.read_text(encoding="utf-8"))
+                    expected_items = int(idx_obj.get("item_count") or 0)
+                    expected_cids = [str(c) for c in (idx_obj.get("expected_case_ids") or []) if c]
                 except Exception:
                     expected_items = 0
+                    expected_cids = []
         has_any_a = any("arm_a" in e for e in drafts_out.values())
-        draft_complete = (
-            bool(drafts_out)
-            and len(drafts_out) >= max(1, expected_items)
-            and not missing_b
-            and (not has_any_a or not missing_a)
-        )
+        if expected_cids:
+            all_expected_present = all(
+                c in drafts_out and "arm_b" in drafts_out[c] and (not has_any_a or "arm_a" in drafts_out[c])
+                for c in expected_cids
+            )
+            draft_complete = bool(drafts_out) and all_expected_present
+        else:
+            draft_complete = (
+                bool(drafts_out)
+                and len(drafts_out) >= max(1, expected_items)
+                and not missing_b
+                and (not has_any_a or not missing_a)
+            )
         mark_packet_imported(state_dir, packet_dir, packet_type="draft", run_id=f"draft_{len(drafts_out)}", complete=draft_complete)
     return {
         "drafts_file": str(out_path),
@@ -1084,10 +1143,19 @@ def _prepare_turing_pairs(
         d_entry = drafts_raw.get(cid)
         raw_skill = d_entry.get(arm, "") if isinstance(d_entry, dict) else (str(d_entry) if d_entry else "")
         raw_gold = ""
+        live_gold_hash = ""
         if d.get("reference_text"):
             raw_gold = str(d["reference_text"])
+            live_gold_hash = canonical_text_hash(raw_gold)
         elif d.get("source_file") and Path(d["source_file"]).expanduser().is_file():
             raw_gold = Path(d["source_file"]).expanduser().read_text(encoding="utf-8", errors="ignore")
+            live_gold_hash = canonical_text_hash(raw_gold)
+        stored_sha = str(d.get("source_sha256") or "").strip()
+        if stored_sha and live_gold_hash and stored_sha != live_gold_hash:
+            raise ValueError(
+                f"Source file content drifted from frozen holdout source_sha256 for {cid} "
+                f"({stored_sha[:12]} != {live_gold_hash[:12]}). Re-extract holdout before running Turing."
+            )
         skill_txt = normalize_for_turing_pair(raw_skill)
         gold_txt = normalize_for_turing_pair(raw_gold)
         if not skill_txt or not gold_txt:
@@ -1096,7 +1164,7 @@ def _prepare_turing_pairs(
         pairs.append(
             {
                 "case_id": cid,
-                "source_sha256": str(d.get("source_sha256") or canonical_text_hash(raw_gold)),
+                "source_sha256": live_gold_hash or stored_sha,
                 "genre": d.get("genre") or "document",
                 "raw_skill_text": raw_skill,
                 "gold_text": gold_txt,
@@ -1263,6 +1331,7 @@ def export_turing_blind_packet(
 
     rng.shuffle(pass1_raw)
     rng.shuffle(pass2_raw)
+    id_nonce = f"{rng.randrange(0x10000):04x}"
 
     pass1_items: list[dict[str, Any]] = []
     pass2_items: list[dict[str, Any]] = []
@@ -1271,7 +1340,7 @@ def export_turing_blind_packet(
     for src_list, dst_list in ((pass1_raw, pass1_items), (pass2_raw, pass2_items)):
         for pub, meta in src_list:
             counter += 1
-            pid = f"T_{counter:03d}"
+            pid = f"T_{id_nonce}_{counter:03d}"
             dst_list.append({"pair_id": pid, **pub})
             answer_key[pid] = meta
 
@@ -1314,6 +1383,7 @@ def export_turing_blind_packet(
     )
 
     write_json(out_dir / "packet_ref.json", {"packet_id": packet_id, "kind": "pairwise"})
+    bound_drafts_sha = sha256_text(drafts_path.read_text(encoding="utf-8"))
     write_packet_index(
         state_dir,
         packet_id,
@@ -1322,7 +1392,7 @@ def export_turing_blind_packet(
         item_count=len(pairs),
         shard_count=len(shard_files),
         shard_files=shard_files,
-        extra={"arm": arm},
+        extra={"arm": arm, "bound_sandbox_dir": bound_sb_dir or None},
     )
     write_json(
         priv_dir / "answer_key.json",
@@ -1331,6 +1401,7 @@ def export_turing_blind_packet(
             "created_at_ns": created_at_ns,
             "bound_arm_b_tree_sha256": bound_hash or None,
             "bound_sandbox_dir": bound_sb_dir or None,
+            "bound_drafts_sha256": bound_drafts_sha,
             "domain": dom,
             "dataset": str(dataset_path),
             "drafts_json": str(drafts_path),
@@ -1538,6 +1609,34 @@ def import_turing_verdicts(
     evaluated_arm = str(key_obj.get("arm") or "arm_b")
     key_map = key_obj.get("key") or {}
 
+    # Validate sandbox binding & drafts digest BEFORE writing ANY state so rejected imports leave ZERO side effects!
+    eff_sandbox = sandbox_dir
+    if eff_sandbox is None and key_obj.get("bound_sandbox_dir"):
+        cand_sb = Path(str(key_obj["bound_sandbox_dir"])).expanduser().resolve()
+        if (cand_sb / "sandbox_meta.json").is_file():
+            eff_sandbox = cand_sb
+    if eff_sandbox is not None:
+        from sandbox import verify_sandbox_binding
+
+        if evaluated_arm != "arm_b":
+            raise ValueError(
+                f"Refusing to bind Turing evaluation of arm='{evaluated_arm}' to sandbox arm_b_candidate (must evaluate arm_b)."
+            )
+        verify_sandbox_binding(
+            eff_sandbox,
+            kind="turing",
+            expected_target=target_repo,
+            bound_tree_sha256=str(key_obj.get("bound_arm_b_tree_sha256") or ""),
+            bound_sandbox_dir=str(key_obj.get("bound_sandbox_dir") or ""),
+            packet_created_at_ns=int(key_obj.get("created_at_ns") or 0),
+        )
+    if key_obj.get("bound_drafts_sha256") and key_obj.get("drafts_json"):
+        dp = Path(str(key_obj["drafts_json"]))
+        if not dp.is_file() or sha256_text(dp.read_text(encoding="utf-8")) != str(key_obj["bound_drafts_sha256"]):
+            raise ValueError(
+                "drafts.json was modified or removed AFTER turing-export. Re-export and re-evaluate before importing."
+            )
+
     len_ratios: list[float] = []
     per_case_lengths: list[tuple[int, int]] = []
     fact_recalls: list[float] = []
@@ -1701,13 +1800,9 @@ def import_turing_verdicts(
     write_json(run_dir / "turing_summary.json", summary)
     tur_complete = prim_stats["expected_judge_pairs"] > 0 and prim_stats["coverage_rate"] >= 0.95
     mark_packet_imported(state_dir, packet_dir, packet_type="turing", run_id=run_id, complete=tur_complete)
-    if sandbox_dir is not None:
+    if eff_sandbox is not None:
         from sandbox import record_sandbox_evaluation
 
-        if evaluated_arm != "arm_b":
-            raise ValueError(
-                f"Refusing to bind Turing evaluation of arm='{evaluated_arm}' to sandbox arm_b_candidate (must evaluate arm_b)."
-            )
         min_fool = float((governance or {}).get("min_turing_fool_rate", 0.25))
         req_gvg = bool((governance or {}).get("require_gvg_for_sandbox", True))
         turing_ok = (
@@ -1720,7 +1815,7 @@ def import_turing_verdicts(
             and not bool(shadow_stats and shadow_stats.get("overfit_warning"))
         )
         record_sandbox_evaluation(
-            sandbox_dir,
+            eff_sandbox,
             kind="turing",
             run_id=run_id,
             passed=turing_ok,
@@ -1824,8 +1919,10 @@ def _score_gold_vs_gold_rows(
         hc_rate = round(high_conf_false_ai / eval_n, 4) if eval_n else 0.0
         decided_len = shorter_picks + longer_picks
         shorter_rate = round(shorter_picks / decided_len, 4) if decided_len else 0.5
-        length_bias = decided_len >= 4 and (shorter_rate > 0.80 or shorter_rate < 0.20)
-        excessive_false_ai = eval_n >= 3 and cons_rate > 0.67
+        length_bias = (decided_len >= 4 and (shorter_rate > 0.80 or shorter_rate < 0.20)) or (
+            decided_len >= 2 and (shorter_rate >= 1.0 or shorter_rate <= 0.0)
+        )
+        excessive_false_ai = (eval_n >= 3 and cons_rate > 0.67) or (eval_n == 2 and cons_rate >= 1.0)
         passed = (
             expected_pairs > 0
             and eval_n == expected_pairs
@@ -1910,6 +2007,7 @@ def export_gold_vs_gold_packet(
 
     rng.shuffle(pass1_raw)
     rng.shuffle(pass2_raw)
+    id_nonce = f"{rng.randrange(0x10000):04x}"
     pass1_items: list[dict[str, Any]] = []
     pass2_items: list[dict[str, Any]] = []
     answer_key: dict[str, dict[str, Any]] = {}
@@ -1917,7 +2015,7 @@ def export_gold_vs_gold_packet(
     for src_list, dst_list in ((pass1_raw, pass1_items), (pass2_raw, pass2_items)):
         for pub, meta in src_list:
             counter += 1
-            iid = f"T_{counter:03d}"
+            iid = f"T_{id_nonce}_{counter:03d}"
             dst_list.append({"pair_id": iid, **pub})
             answer_key[iid] = meta
 
@@ -2204,6 +2302,7 @@ def export_ab_blind_packet(
 
     rng.shuffle(pass1_raw)
     rng.shuffle(pass2_raw)
+    id_nonce = f"{rng.randrange(0x10000):04x}"
     pass1_items: list[dict[str, Any]] = []
     pass2_items: list[dict[str, Any]] = []
     answer_key: dict[str, dict[str, Any]] = {}
@@ -2211,7 +2310,7 @@ def export_ab_blind_packet(
     for src_list, dst_list in ((pass1_raw, pass1_items), (pass2_raw, pass2_items)):
         for pub, meta in src_list:
             counter += 1
-            pid = f"CMP_{counter:03d}"
+            pid = f"CMP_{id_nonce}_{counter:03d}"
             dst_list.append({"pair_id": pid, **pub})
             answer_key[pid] = meta
 
@@ -2247,6 +2346,18 @@ def export_ab_blind_packet(
         },
     )
 
+    bound_drafts_sha = sha256_text(drafts_path.read_text(encoding="utf-8"))
+    # Freeze sibling telemetry.json at export time so post-export edits cannot convert missing -> verified!
+    frozen_tel: dict[str, Any] = {}
+    tel_p = drafts_path.parent / "telemetry.json"
+    if tel_p.is_file():
+        try:
+            raw_tel = json.loads(tel_p.read_text(encoding="utf-8"))
+            if isinstance(raw_tel, dict):
+                frozen_tel = raw_tel
+        except Exception:
+            frozen_tel = {}
+
     write_json(out_dir / "packet_ref.json", {"packet_id": packet_id, "kind": "ab"})
     write_packet_index(
         state_dir,
@@ -2256,6 +2367,7 @@ def export_ab_blind_packet(
         item_count=len(pass1_items),
         shard_count=len(shard_files),
         shard_files=shard_files,
+        extra={"bound_sandbox_dir": bound_sb_dir or None},
     )
     write_json(
         priv_dir / "ab_answer_key.json",
@@ -2264,6 +2376,8 @@ def export_ab_blind_packet(
             "created_at_ns": created_at_ns,
             "bound_arm_b_tree_sha256": bound_hash or None,
             "bound_sandbox_dir": bound_sb_dir or None,
+            "bound_drafts_sha256": bound_drafts_sha,
+            "telemetry_snapshot": frozen_tel,
             "domain": domain or "general_writing",
             "dataset": str(dataset_path),
             "drafts_json": str(drafts_path),
@@ -2449,6 +2563,31 @@ def import_ab_verdicts(
     kmap = key_obj.get("key") or {}
     dom = domain or str(key_obj.get("domain") or "general_writing")
 
+    # Validate sandbox & drafts digest BEFORE persisting ANY state so rejected imports leave ZERO side effects,
+    # and auto-bind to the packet's recorded bound_sandbox_dir so omitted --sandbox cannot hide a later failure!
+    eff_sandbox = sandbox_dir
+    if eff_sandbox is None and key_obj.get("bound_sandbox_dir"):
+        cand_sb = Path(str(key_obj["bound_sandbox_dir"])).expanduser().resolve()
+        if (cand_sb / "sandbox_meta.json").is_file():
+            eff_sandbox = cand_sb
+    if eff_sandbox is not None:
+        from sandbox import verify_sandbox_binding
+
+        verify_sandbox_binding(
+            eff_sandbox,
+            kind="ab",
+            expected_target=target_repo,
+            bound_tree_sha256=str(key_obj.get("bound_arm_b_tree_sha256") or ""),
+            bound_sandbox_dir=str(key_obj.get("bound_sandbox_dir") or ""),
+            packet_created_at_ns=int(key_obj.get("created_at_ns") or 0),
+        )
+    if key_obj.get("bound_drafts_sha256") and key_obj.get("drafts_json"):
+        dp = Path(str(key_obj["drafts_json"]))
+        if not dp.is_file() or sha256_text(dp.read_text(encoding="utf-8")) != str(key_obj["bound_drafts_sha256"]):
+            raise ValueError(
+                "drafts.json was modified or removed AFTER ab-export. Re-export and re-evaluate before importing."
+            )
+
     len_vs_a: list[float] = []
     len_vs_gold: list[float] = []
     per_case_lengths: list[tuple[int, int]] = []
@@ -2470,52 +2609,59 @@ def import_ab_verdicts(
             if meta.get("arm_b_fact_recall") is not None:
                 frec_b.append(float(meta["arm_b_fact_recall"]))
 
-    # Load real sibling telemetry.json and distinguish host_measured vs self_reported vs missing!
+    # Use frozen export-time telemetry_snapshot when present (prevents post-export telemetry tampering!);
+    # fall back to sibling telemetry.json only for legacy pre-snapshot packets.
     arm_a_avg_refs = arm_b_avg_refs = lat_delta = None
     host_measured_cases = 0
     self_reported_cases = 0
-    drafts_str = str(key_obj.get("drafts_json") or "")
-    if drafts_str:
-        tel_p = Path(drafts_str).parent / "telemetry.json"
-        if tel_p.is_file():
-            try:
-                tel = json.loads(tel_p.read_text(encoding="utf-8"))
-                ra_refs, rb_refs, ra_sec, rb_sec = [], [], [], []
-                for cid in seen_cids:
-                    te = tel.get(cid) or {}
-                    ta = te.get("arm_a") or {}
-                    tb = te.get("arm_b") or {}
-                    src_a = str(ta.get("telemetry_source") or "")
-                    src_b = str(tb.get("telemetry_source") or "")
-                    valid_a = False
-                    valid_b = False
-                    try:
-                        valid_a = src_a == "host_measured" and _has_valid_host_telemetry_metrics(ta)
-                        valid_b = src_b == "host_measured" and _has_valid_host_telemetry_metrics(tb)
-                    except ValueError:
-                        valid_a = valid_b = False
-                    if valid_a and valid_b:
-                        host_measured_cases += 1
-                    elif src_a in ("host_measured", "self_reported") or src_b in ("host_measured", "self_reported"):
-                        self_reported_cases += 1
-                    if isinstance(ta.get("ref_reads"), list):
-                        ra_refs.append(len(ta["ref_reads"]))
-                    if isinstance(tb.get("ref_reads"), list):
-                        rb_refs.append(len(tb["ref_reads"]))
-                    wa = ta.get("wall_sec")
-                    wb = tb.get("wall_sec")
-                    if isinstance(wa, (int, float)) and not isinstance(wa, bool) and math.isfinite(float(wa)) and float(wa) > 0:
-                        ra_sec.append(float(wa))
-                    if isinstance(wb, (int, float)) and not isinstance(wb, bool) and math.isfinite(float(wb)) and float(wb) > 0:
-                        rb_sec.append(float(wb))
-                if ra_refs:
-                    arm_a_avg_refs = round(sum(ra_refs) / len(ra_refs), 2)
-                if rb_refs:
-                    arm_b_avg_refs = round(sum(rb_refs) / len(rb_refs), 2)
-                if ra_sec and rb_sec:
-                    lat_delta = round((sum(rb_sec) / len(rb_sec)) - (sum(ra_sec) / len(ra_sec)), 2)
-            except Exception:
-                pass
+    tel: dict[str, Any] | None = key_obj.get("telemetry_snapshot") if isinstance(key_obj.get("telemetry_snapshot"), dict) else None
+    if tel is None:
+        drafts_str = str(key_obj.get("drafts_json") or "")
+        if drafts_str:
+            tel_p = Path(drafts_str).parent / "telemetry.json"
+            if tel_p.is_file():
+                try:
+                    tel = json.loads(tel_p.read_text(encoding="utf-8"))
+                except Exception:
+                    tel = None
+    if isinstance(tel, dict) and tel:
+        try:
+            ra_refs, rb_refs, ra_sec, rb_sec = [], [], [], []
+            for cid in seen_cids:
+                te = tel.get(cid) or {}
+                ta = te.get("arm_a") or {}
+                tb = te.get("arm_b") or {}
+                src_a = str(ta.get("telemetry_source") or "")
+                src_b = str(tb.get("telemetry_source") or "")
+                valid_a = False
+                valid_b = False
+                try:
+                    valid_a = src_a == "host_measured" and _has_valid_host_telemetry_metrics(ta)
+                    valid_b = src_b == "host_measured" and _has_valid_host_telemetry_metrics(tb)
+                except ValueError:
+                    valid_a = valid_b = False
+                if valid_a and valid_b:
+                    host_measured_cases += 1
+                elif src_a in ("host_measured", "self_reported") or src_b in ("host_measured", "self_reported"):
+                    self_reported_cases += 1
+                if isinstance(ta.get("ref_reads"), list):
+                    ra_refs.append(len(ta["ref_reads"]))
+                if isinstance(tb.get("ref_reads"), list):
+                    rb_refs.append(len(tb["ref_reads"]))
+                wa = ta.get("wall_sec")
+                wb = tb.get("wall_sec")
+                if isinstance(wa, (int, float)) and not isinstance(wa, bool) and math.isfinite(float(wa)) and float(wa) > 0:
+                    ra_sec.append(float(wa))
+                if isinstance(wb, (int, float)) and not isinstance(wb, bool) and math.isfinite(float(wb)) and float(wb) > 0:
+                    rb_sec.append(float(wb))
+            if ra_refs:
+                arm_a_avg_refs = round(sum(ra_refs) / len(ra_refs), 2)
+            if rb_refs:
+                arm_b_avg_refs = round(sum(rb_refs) / len(rb_refs), 2)
+            if ra_sec and rb_sec:
+                lat_delta = round((sum(rb_sec) / len(rb_sec)) - (sum(ra_sec) / len(ra_sec)), 2)
+        except Exception:
+            pass
 
     n_seen = max(1, len(seen_cids))
     if seen_cids and (host_measured_cases / n_seen) >= 0.95:
@@ -2623,11 +2769,11 @@ def import_ab_verdicts(
     write_json(run_dir / "reconstruct_summary.json", summary)
     ab_complete = bool(prim["unique_cases"] > 0 and prim["coverage_rate"] >= 0.95)
     mark_packet_imported(state_dir, packet_dir, packet_type="ab", run_id=run_id, complete=ab_complete)
-    if sandbox_dir is not None:
+    if eff_sandbox is not None:
         from sandbox import record_sandbox_evaluation
 
         record_sandbox_evaluation(
-            sandbox_dir,
+            eff_sandbox,
             kind="ab",
             run_id=run_id,
             passed=bool(passed and not (shadow_report and shadow_report.get("overfit_warning"))),

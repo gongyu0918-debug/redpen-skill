@@ -28,6 +28,8 @@ def validate_verdict(
     rec: dict[str, Any],
     rubric_map: dict[str, dict[str, Any]],
 ) -> list[str]:
+    if not isinstance(rec, dict):
+        return ["verdict record must be a JSON object"]
     errs: list[str] = []
     req_str = (
         "run_id",
@@ -46,6 +48,12 @@ def validate_verdict(
             errs.append(f"invalid or empty required string field: {k}")
     if "findings" not in rec:
         errs.append("missing required field: findings")
+    if "is_arbitration" in rec and not isinstance(rec["is_arbitration"], bool):
+        errs.append(f"invalid is_arbitration (must be boolean): {rec['is_arbitration']!r}")
+    if "decision_readiness_1_5" in rec and rec["decision_readiness_1_5"] is not None:
+        dr_v = rec["decision_readiness_1_5"]
+        if isinstance(dr_v, bool) or not isinstance(dr_v, int) or not (1 <= dr_v <= 5):
+            errs.append(f"invalid decision_readiness_1_5 (must be integer 1..5): {dr_v!r}")
     if errs:
         return errs
 
@@ -179,10 +187,19 @@ def summarize_verdicts(
     arbitrations: list[dict[str, Any]] = []
 
     for (run_id, cid), crecs in sorted(by_key.items()):
-        primaries = [r for r in crecs if not r.get("is_arbitration")]
-        arbs = [r for r in crecs if r.get("is_arbitration")]
+        primaries = [r for r in crecs if r.get("is_arbitration") is not True]
+        arbs = [r for r in crecs if r.get("is_arbitration") is True]
         eval_recs = primaries if primaries else crecs
-        resolved = [arbs[-1]] if arbs else eval_recs
+        primary_verdicts = {r["verdict"] for r in primaries}
+        primary_revs = {r.get("reviewer_id") for r in primaries}
+        arb_revs = {r.get("reviewer_id") for r in arbs}
+        valid_arb = (
+            bool(arbs)
+            and len(primary_revs) >= 2
+            and len(primary_verdicts) >= 2
+            and bool(arb_revs - primary_revs)
+        )
+        resolved = [arbs[-1]] if valid_arb else eval_recs
 
         case_p0 = case_p1 = case_fail = case_cond = False
         case_novel_p1_families: set[str] = set()
@@ -340,6 +357,7 @@ def summarize_verdicts(
         "run_ids": sorted(run_ids),
         "total_verdicts": len(rows),
         "unique_cases": n_cases,
+        "case_ids": sorted({cid for _, cid in by_key}),
         "p0_cases": p0_cases,
         "p0_rate": round(p0_cases / n_cases, 4) if n_cases else 0.0,
         "p1_cases": p1_cases,
@@ -462,7 +480,7 @@ def score_calibration(
         weighted_clean_total = 0.0
         tier_buckets: dict[str, dict[str, Any]] = {}
         len_buckets: dict[str, dict[str, Any]] = {}
-        rubric_hits = dim_or_id_hits = rubric_total = 0
+        rubric_hits = dim_or_id_hits = rubric_total = unlabeled_defect_cases = 0
         missed_cases: list[str] = []
         fp_cases: list[dict[str, Any]] = []
         known_slip_cases: list[dict[str, Any]] = []
@@ -569,6 +587,8 @@ def score_calibration(
                     lb["tn"] += 1
 
             exp_rids = exp.get("expected_rubric_ids") or []
+            if is_defect and not exp_rids:
+                unlabeled_defect_cases += 1
             if exp_rids:
                 got_rids = {
                     f["rubric_id"] for f in real_p01 if f.get("failure_mode_id") != "invalid_rubric_citation"
@@ -678,9 +698,9 @@ def score_calibration(
         elif recall is not None and recall < min_recall:
             gate_failure_reasons.append(f"LOW_RECALL: {recall:.1%} < {min_recall:.1%}")
         if is_checklist_rev and pos_n > 0:
-            if defect_loc_rec is None:
+            if defect_loc_rec is None or unlabeled_defect_cases > 0:
                 gate_failure_reasons.append(
-                    "MISSING_EXPECTED_RUBRIC_IDS: defect cases lack expected_rubric_ids required to verify checklist localization"
+                    f"MISSING_EXPECTED_RUBRIC_IDS: {max(1, unlabeled_defect_cases)} defect case(s) lack expected_rubric_ids required to verify checklist localization"
                 )
             elif defect_loc_rec < min_rubric_match:
                 gate_failure_reasons.append(

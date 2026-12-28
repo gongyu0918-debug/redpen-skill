@@ -2,10 +2,13 @@
 """RedPen — Offline double-loop calibration & adversarial evaluation engine for Agent Skills."""
 from __future__ import annotations
 
+import sys
+
+sys.dont_write_bytecode = True
+
 import argparse
 import json
 from pathlib import Path
-import sys
 from typing import Any
 
 _SCRIPT_DIR = Path(__file__).resolve().parent
@@ -20,6 +23,7 @@ from calibrator import (  # noqa: E402
     import_audit_verdicts,
     import_calibration_verdicts,
     load_certified_reviewers,
+    resolve_open_persona,
 )
 from caliper_health import build_caliper_health_report  # noqa: E402
 from common import (  # noqa: E402
@@ -34,6 +38,7 @@ from common import (  # noqa: E402
     resolve_state_path,
     rubric_item_map,
     run_timestamp_key,
+    sha256_text,
     sidecar_dir_for_repo,
     utc_now_iso,
     write_json,
@@ -703,7 +708,16 @@ def cmd_reconstruct(args: argparse.Namespace) -> int:
                 genre, path = raw.split(":", 1)
             else:
                 genre, path = args.default_genre, raw
-            specs.append({"case_id": f"REC_{idx:02d}", "genre": genre, "text_file": path})
+            p_obj = Path(path).expanduser()
+            # Generate content-scoped case_id by default so brand-new --doc runs never collide with legacy REC_01!
+            if getattr(args, "id_prefix", ""):
+                cid = f"{args.id_prefix}_{idx:02d}"
+            elif p_obj.is_file():
+                short_h = canonical_text_hash(p_obj.read_text(encoding="utf-8", errors="ignore"))[:8]
+                cid = f"DOC_{short_h}_{idx:02d}"
+            else:
+                cid = f"DOC_{idx:02d}"
+            specs.append({"case_id": cid, "genre": genre, "text_file": path})
         if not specs:
             raise ValueError("Provide at least one --doc or a non-empty --eval-json file from conveyor export-eval")
         _print_json(
@@ -1005,14 +1019,20 @@ def cmd_audit_export(args: argparse.Namespace) -> int:
         else:
             txt = str(val)
         meta = ds_map.get(cid) or {}
-        src_hash = str(meta.get("source_sha256") or "").strip()
-        if not src_hash:
-            if meta.get("reference_text"):
-                src_hash = canonical_text_hash(str(meta["reference_text"]))
-            elif meta.get("source_file") and Path(str(meta["source_file"])).expanduser().is_file():
-                src_hash = canonical_text_hash(Path(str(meta["source_file"])).expanduser().read_text(encoding="utf-8", errors="ignore"))
-            elif meta.get("dirty_brief"):
-                src_hash = canonical_text_hash(str(meta["dirty_brief"]))
+        live_src_hash = ""
+        if meta.get("reference_text"):
+            live_src_hash = canonical_text_hash(str(meta["reference_text"]))
+        elif meta.get("source_file") and Path(str(meta["source_file"])).expanduser().is_file():
+            live_src_hash = canonical_text_hash(Path(str(meta["source_file"])).expanduser().read_text(encoding="utf-8", errors="ignore"))
+        stored_sha = str(meta.get("source_sha256") or "").strip()
+        if stored_sha and live_src_hash and stored_sha != live_src_hash:
+            raise ValueError(
+                f"Source file content drifted from frozen dataset source_sha256 for {cid} "
+                f"({stored_sha[:12]} != {live_src_hash[:12]}). Re-extract holdout before running audit-export."
+            )
+        src_hash = live_src_hash or stored_sha
+        if not src_hash and meta.get("dirty_brief"):
+            src_hash = canonical_text_hash(str(meta["dirty_brief"]))
         t_entry = (tel_raw or {}).get(cid) if isinstance(tel_raw, dict) else None
         t_arm = (
             t_entry.get(args.arm)
@@ -1040,11 +1060,16 @@ def cmd_audit_export(args: argparse.Namespace) -> int:
     sb_p = Path(args.sandbox).expanduser().resolve() if getattr(args, "sandbox", "") else None
     if sb_p is not None and args.arm != "arm_b":
         raise ValueError(f"Refusing to bind --sandbox to audit-export of arm='{args.arm}' (must evaluate arm_b).")
+    if sb_p is not None and not args.dataset:
+        raise ValueError(
+            "--dataset is required when binding --sandbox on audit-export so fact-retention and length-collapse guards stay active."
+        )
     bound_hash, bound_sb_dir = (
         resolve_sandbox_binding(drafts_path, sandbox_dir=sb_p, expected_target=target)
         if args.arm == "arm_b"
         else ("", "")
     )
+    bound_drafts_sha = sha256_text(drafts_path.read_text(encoding="utf-8"))
     rep = export_audit_packets(
         target,
         cfg,
@@ -1058,6 +1083,8 @@ def cmd_audit_export(args: argparse.Namespace) -> int:
         sandbox_dir=sb_p,
         bound_arm_b_tree_sha256=bound_hash,
         bound_sandbox_dir=bound_sb_dir,
+        drafts_json_path=str(drafts_path.resolve()),
+        bound_drafts_sha256=bound_drafts_sha,
         arm=args.arm,
     )
     if missing_arm:
@@ -1138,9 +1165,12 @@ def cmd_visual(args: argparse.Namespace) -> int:
             _print_json(rep)
             sa = rep.get("structural_audit") or {}
             rn = rep.get("render") or {}
+            fr = rn.get("font_report") or {}
             docx_ok = (
                 not rep.get("date_anomalies")
                 and rn.get("cjk_fonts_ok") is not False
+                and fr.get("cjk_fonts_ok") is not False
+                and not rn.get("error")
                 and (not sa or (sa.get("ok") is not False and sa.get("passed") is not False and sa.get("returncode", 0) == 0))
                 and (not rn or (rn.get("ok") is not False and rn.get("returncode", 0) == 0))
             )
@@ -1326,10 +1356,14 @@ def cmd_conveyor(args: argparse.Namespace) -> int:
 def cmd_sandbox(args: argparse.Namespace) -> int:
     target, cfg_p = _require_target(args)
     cfg_opt = None
-    try:
+    if cfg_p is not None:
+        # Never swallow FileNotFoundError when --config was explicitly provided!
         cfg_opt = load_config(target, config_path=cfg_p)
-    except FileNotFoundError:
-        pass
+    else:
+        try:
+            cfg_opt = load_config(target, config_path=None)
+        except FileNotFoundError:
+            pass
     if args.sb_cmd == "create":
         extra_ex = list((cfg_opt.get("sandbox") or {}).get("exclude_paths") or []) if cfg_opt else []
         rep = create_sandbox(
@@ -1371,6 +1405,7 @@ def cmd_caliper_health(args: argparse.Namespace) -> int:
         active_rv = str(load_rubric(target, cfg).get("rubric_version") or "")
     except Exception:
         active_rv = str((cfg.get("rubric") or {}).get("active_version") or "")
+    persona_tag, _ = resolve_open_persona(cfg)
     out_dir = (
         Path(args.out_dir).expanduser().resolve()
         if args.out_dir
@@ -1379,6 +1414,7 @@ def cmd_caliper_health(args: argparse.Namespace) -> int:
     rep = build_caliper_health_report(
         state_dir,
         rubric_version=active_rv,
+        open_persona=persona_tag,
         governance=cfg.get("governance"),
         out_dir=out_dir,
     )
@@ -1489,6 +1525,7 @@ def build_parser() -> argparse.ArgumentParser:
     pr_eexp = rsub.add_parser("extract-export", help="Export full source docs in shards for host dirty-brief extraction")
     pr_eexp.add_argument("--doc", action="append", default=[], help="genre:path or path (repeatable)")
     pr_eexp.add_argument("--eval-json", default="", help="Optional JSON exported by `conveyor export-eval --out ...`")
+    pr_eexp.add_argument("--id-prefix", default="", help="Optional custom case_id prefix for --doc inputs (default: content-hash DOC_<hash>)")
     pr_eexp.add_argument("--default-genre", default="document")
     pr_eexp.add_argument("--out-dir", required=True)
     pr_eexp.add_argument("--shard-size", type=int, default=4)

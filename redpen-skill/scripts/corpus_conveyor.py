@@ -454,12 +454,25 @@ def ingest_document(
     docs = idx.setdefault("docs", {})
     existing_rec = docs.get(doc_id)
     if existing_rec is None:
-        # Also verify no differently spelled existing doc_id resolves to the identical file path!
+        # Also verify no differently spelled or case-variant (macOS APFS!) doc_id collides on disk!
+        target_name_low = target_doc_file.name.lower()
         for ex_id, ex in docs.items():
-            if ex.get("text_file") and _resolve_conveyor_text_file(state_dir, ex["text_file"]) == target_doc_file:
+            if ex_id.lower() == doc_id.lower():
                 existing_rec = ex
                 doc_id = ex_id
                 break
+            if ex.get("text_file"):
+                ex_p = _resolve_conveyor_text_file(state_dir, ex["text_file"])
+                same_on_disk = False
+                if ex_p.exists() and target_doc_file.exists():
+                    try:
+                        same_on_disk = ex_p.samefile(target_doc_file)
+                    except OSError:
+                        same_on_disk = False
+                if ex_p == target_doc_file or ex_p.name.lower() == target_name_low or same_on_disk:
+                    existing_rec = ex
+                    doc_id = ex_id
+                    break
     if existing_rec is not None:
         if not allow_update:
             return {
@@ -692,7 +705,7 @@ def export_calibration_ground_truth(
                     "issuer_name": d.get("issuer_name", ""),
                     "source_kind": "official_errata",
                     "expected_verdict": es.get("expected_verdict", "FAIL"),
-                    "expected_rubric_ids": es.get("expected_rubric_ids") or ([default_rubric_id] if default_rubric_id else []),
+                    "expected_rubric_ids": list(es.get("expected_rubric_ids") or []),
                     "text_file": d["text_file"],
                     "source_brief": es.get("source_brief", ""),
                     "notes": f"[Official Errata] {es.get('error_summary') or es.get('defect_description') or d.get('notes', '')}",
@@ -762,6 +775,11 @@ def export_gold_vs_gold_pairs(
     max_chars: int = 0,
 ) -> list[dict[str, Any]]:
     """Pair two REAL unmodified documents of the same genre & tier to audit Turing judge bias / carrier shortcuts."""
+    disallowed = [p for p in pools if p not in ("calibrate", "retired")]
+    if disallowed:
+        raise ValueError(
+            f"Anti-contamination violation: Gold-vs-Gold pairs may only use calibrate/retired pools, not {disallowed}."
+        )
     idx = load_conveyor_index(state_dir)
     by_bucket: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for d in sorted((idx.get("docs") or {}).values(), key=lambda x: (x["genre"], x["quality_tier"], x["chars"])):

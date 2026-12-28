@@ -14,6 +14,7 @@ def build_caliper_health_report(
     state_dir: Path,
     *,
     rubric_version: str = "",
+    open_persona: str = "",
     governance: dict[str, Any] | None = None,
     calibration_files: list[Path] | None = None,
     gold_vs_gold_files: list[Path] | None = None,
@@ -25,6 +26,7 @@ def build_caliper_health_report(
     active_certs = evaluate_active_certifications(
         state_dir,
         rubric_version=rubric_version,
+        open_persona=open_persona,
         governance=governance,
     )
 

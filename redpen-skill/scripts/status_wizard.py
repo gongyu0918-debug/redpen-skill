@@ -6,7 +6,7 @@ from pathlib import Path
 import shlex
 from typing import Any
 
-from calibrator import evaluate_active_certifications
+from calibrator import evaluate_active_certifications, resolve_open_persona
 from common import (
     git_head_short,
     load_config,
@@ -57,13 +57,16 @@ def _pending_packets(state_dir: Path, cli_prefix: str) -> list[dict[str, Any]]:
         if n_shards > 3:
             shard_verdict_flags += f"  # ... repeat through s{n_shards:02d}"
 
+        sb_flag = ""
+        if idx.get("bound_sandbox_dir"):
+            sb_flag = f" --sandbox {shlex.quote(str(idx['bound_sandbox_dir']))}"
         if ptype.startswith("calibration_"):
             imp_cmd = f"{cli_prefix} calibrate import --packet-dir {q_out} {shard_verdict_flags}"
         elif ptype == "audit":
             imp_cmd = (
                 f"{cli_prefix} audit-import --packet-dir {q_out} "
                 f"--checklist-verdicts {shlex.quote(f'model_a@fam_a={out_dir}/chk_a_s01.json')} "
-                f"--open-verdicts {shlex.quote(f'model_b@fam_b={out_dir}/open_b_s01.json')} --require-certified --writer-view"
+                f"--open-verdicts {shlex.quote(f'model_b@fam_b={out_dir}/open_b_s01.json')}{sb_flag} --require-certified --writer-view"
             )
         elif ptype == "extract":
             imp_cmd = (
@@ -77,9 +80,9 @@ def _pending_packets(state_dir: Path, cli_prefix: str) -> list[dict[str, Any]]:
                 f"--arm-b-json {shlex.quote(f'{out_dir}/arm_b_REC_01.json')}"
             )
         elif ptype == "ab":
-            imp_cmd = f"{cli_prefix} reconstruct ab-import --packet-dir {q_out} {shard_verdict_flags} --writer-view"
+            imp_cmd = f"{cli_prefix} reconstruct ab-import --packet-dir {q_out} {shard_verdict_flags}{sb_flag} --writer-view"
         elif ptype == "turing":
-            imp_cmd = f"{cli_prefix} reconstruct turing-import --packet-dir {q_out} {shard_verdict_flags} --writer-view"
+            imp_cmd = f"{cli_prefix} reconstruct turing-import --packet-dir {q_out} {shard_verdict_flags}{sb_flag} --writer-view"
         elif ptype == "gvg":
             imp_cmd = f"{cli_prefix} reconstruct gvg-import --packet-dir {q_out} {shard_verdict_flags}"
         else:
@@ -204,10 +207,12 @@ def build_status_report(
     tur_sum = summarize_turing_runs(resolve_state_path(target, state_dir, tur_rel, prefer_state=True))
 
     active_rv = str(rubric.get("rubric_version") or "")
+    persona_tag, _ = resolve_open_persona(cfg)
     active_certs = evaluate_active_certifications(
         state_dir,
         rubric_version=active_rv,
         governance=cfg.get("governance"),
+        open_persona=persona_tag,
     )
     cert_summary: dict[str, Any] = {}
     certified_checklist = 0

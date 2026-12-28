@@ -43,9 +43,17 @@ def _run_linter(linter_script: Path, target_file: Path, *, extra_args: list[str]
         raise RuntimeError(f"Linter crashed (rc={proc.returncode}) on {target_file}: {proc.stderr.strip() or proc.stdout.strip()}")
     raw = proc.stdout.strip()
     if not raw:
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"Linter exited with rc={proc.returncode} and empty stdout on {target_file}: {proc.stderr.strip()}"
+            )
         return []
     data = json.loads(raw)
-    return data if isinstance(data, list) else data.get("findings", [])
+    if isinstance(data, list):
+        return data
+    if isinstance(data, dict) and isinstance(data.get("findings"), list):
+        return data["findings"]
+    raise RuntimeError(f"Linter returned invalid JSON structure (expected list or dict with 'findings' list): {raw[:200]}")
 
 
 def run_corpus_gate(
@@ -66,7 +74,16 @@ def run_corpus_gate(
     pub_tokens = tuple(public_genre_tokens) if public_genre_tokens else DEFAULT_PUBLIC_GENRE_TOKENS
     can_auto_public = bool(auto_public_flag and public_flag and _linter_supports_flag(linter_script, public_flag))
 
-    for entry in manifest.get("docs") or []:
+    docs_list = manifest.get("docs") or []
+    declared_total = manifest.get("total_docs")
+    if not docs_list:
+        raise ValueError(f"Corpus manifest contains zero docs: {corpus_dir / 'manifest.json'}")
+    if declared_total is not None and int(declared_total) != len(docs_list):
+        raise ValueError(
+            f"Corpus manifest total_docs ({declared_total}) does not match docs array length ({len(docs_list)})"
+        )
+
+    for entry in docs_list:
         p = corpus_dir / entry["rel_path"]
         doc_args = list(extra_args or [])
         genre_low = str(entry.get("genre") or "").lower()
@@ -81,9 +98,9 @@ def run_corpus_gate(
         ):
             doc_args.append(public_flag)
         findings = _run_linter(linter_script, p, extra_args=doc_args)
-        hm = [f for f in findings if f.get("severity") in ("high", "medium")]
+        hm = [f for f in findings if str(f.get("severity") or "").strip().lower() in ("high", "medium")]
         for f in findings:
-            sev_counts[str(f.get("severity", "unknown"))] += 1
+            sev_counts[str(f.get("severity") or "unknown").strip().lower()] += 1
         base_hm = int(entry.get("baseline_hm", 0))
         if len(hm) > base_hm:
             regressions.append(
@@ -155,7 +172,7 @@ def run_script_audit_bench(
             fp_txt = tdir / f"{cid}.txt"
             fp_txt.write_text(txt, encoding="utf-8")
             findings = _run_linter(linter_script, fp_txt, extra_args=doc_args)
-            hm = [f for f in findings if f.get("severity") in ("high", "medium")]
+            hm = [f for f in findings if str(f.get("severity") or "").strip().lower() in ("high", "medium")]
             flagged = len(hm) > 0
             if not is_clean and flagged:
                 tp += 1
