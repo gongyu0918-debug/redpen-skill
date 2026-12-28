@@ -32,15 +32,15 @@
 
 ### 第二步：正式启用前，先对所在写作类目做一轮语料清洗、标注与标尺校准
 
-在正式用它迭代你的写作 Skill 之前，必须先把**评审标尺本身校准合格**：
+在正式用它迭代你的写作 Skill 之前，必须先把**评审标尺本身校准合格**。以构建一个**新闻写作助手**为例：
 
-1. **按所在类目清洗与分级标注真实语料**：例如你正在构建公文写作 Skill，先收集并清洗一批来自真实业务场景的文档，把权威机构公开发文标注为高档真稿，再补充中等档与基层档真稿，剔除半句截断、网页广告和扫描乱码。
-2. **配齐脏稿与反例检验抓错能力**：把存在事实算术矛盾、前后逻辑冲突、明显 AI 腔套话的脏稿，以及真实公开的勘误更正案例作为反例一并送入评审体系。
-3. **反复校准直到正反两面都稳过线**：检验真实权威范文与反例脏稿的盲审结果——**直到权威机构真实发文能稳定通过并且获得低 AI 味判定，而逻辑矛盾或 AI 味重的反例脏稿能被稳定抓出、获得高 AI 味判定且判不通过**，并过完真对真抗偏置体检，这把尺子才算正式验收合格。
+1. **按质量分层收集并清洗外部真实新闻语料**：把知名媒体、知名记者、高流量高口碑的标杆新闻稿件标注为**高质量数据**，把一般媒体、普通记者的中流量常规新闻稿件标注为**中质量数据**，其他写作粗糙的普通稿件标注为**低质量数据**，同时严格剔除广告植入、营销软文、半句截断与网页残片。如果你想让写作助手强化某一种特定文风例如深度特稿、硬核调查或锐评体，只要多收集该风格的优质原稿放进高质量数据集，就能把评分系统定向校准到对应风格。
+2. **配齐脏稿与反例检验抓错能力**：把存在事实数据矛盾、前后逻辑冲突、明显 AI 腔套话的脏稿，以及媒体公开的更正与勘误案例作为反例一并送入评审体系。
+3. **反复校准直到正反两面都稳过线**：检验真实新闻范文与反例脏稿的盲审结果——**直到高质量真实新闻稿件能稳定通过并且获得低 AI 味判定，而逻辑矛盾或 AI 味重的反例脏稿能被稳定抓出、获得高 AI 味判定且判不通过**，并过完真对真抗偏置体检，这把尺子才算正式验收合格。
 
 ### 第三步：在写作构建仓库里，直接用自然语言让智能体迭代改规则
 
-标尺校准合格后，打开你正在开发的写作类 Skill 仓库例如公文写作或论文写作构建仓，直接对你的智能体说：
+标尺校准合格后，打开你正在开发的写作类 Skill 仓库例如新闻写作助手构建仓，直接对你的智能体说：
 
 > 帮我用 redpen-skill 对当前版本进行迭代测试，并把测试结果反馈给规则改动，直到测试通过率达到预期目标。
 
@@ -140,14 +140,15 @@ python3 <技能目录>/scripts/redpen.py --target /你的写作Skill目录 statu
 # 1. 初始化外置隔离配置与四维起步清单，答案与考卷默认存放在 ~/.config/redpen/profiles/
 python3 <技能目录>/scripts/redpen.py --target /你的写作Skill目录 init --domain general_writing
 
-# 2. 入库清洗后的权威真稿与反例脏稿，单向推进至 calibrate 池并导出验证集
-python3 <技能目录>/scripts/redpen.py --target /你的写作Skill目录 conveyor ingest --doc-id HIGH_01 --title "..." --file real_high.txt --tier high --genre report --pool sealed
-python3 <技能目录>/scripts/redpen.py --target /你的写作Skill目录 conveyor ingest --doc-id ERR_01 --title "..." --file dirty_or_errata.txt --tier high --genre report --source-kind official_errata --pool sealed --errata-json '{"expected_verdict":"FAIL","expected_rubric_ids":["R1.1"],"error_summary":"存在算术与逻辑矛盾"}'
-python3 <技能目录>/scripts/redpen.py --target /你的写作Skill目录 conveyor promote --doc-ids HIGH_01,ERR_01 --to-pool eval
-python3 <技能目录>/scripts/redpen.py --target /你的写作Skill目录 conveyor promote --doc-ids HIGH_01,ERR_01 --to-pool calibrate
+# 2. 入库清洗后的分档真实新闻语料与反例脏稿，单向推进至 calibrate 池并导出验证集
+python3 <技能目录>/scripts/redpen.py --target /你的写作Skill目录 conveyor ingest --doc-id HIGH_01 --title "..." --file top_media_news.txt --tier high --genre news --pool sealed
+python3 <技能目录>/scripts/redpen.py --target /你的写作Skill目录 conveyor ingest --doc-id MID_01 --title "..." --file regular_news.txt --tier medium --genre news --pool sealed
+python3 <技能目录>/scripts/redpen.py --target /你的写作Skill目录 conveyor ingest --doc-id ERR_01 --title "..." --file dirty_or_correction.txt --tier high --genre news --source-kind official_errata --pool sealed --errata-json '{"expected_verdict":"FAIL","expected_rubric_ids":["R1.1"],"error_summary":"存在事实数据与逻辑矛盾"}'
+python3 <技能目录>/scripts/redpen.py --target /你的写作Skill目录 conveyor promote --doc-ids HIGH_01,MID_01,ERR_01 --to-pool eval
+python3 <技能目录>/scripts/redpen.py --target /你的写作Skill目录 conveyor promote --doc-ids HIGH_01,MID_01,ERR_01 --to-pool calibrate
 python3 <技能目录>/scripts/redpen.py --target /你的写作Skill目录 conveyor export-calibration --split val --out cal_val.json
 
-# 3. 导出自动分片盲评校准包，验证权威真稿通过且低 AI 味、反例脏稿被判不通过，并输出卡尺健康表
+# 3. 导出自动分片盲评校准包，验证高质量真稿通过且低 AI 味、反例脏稿被判不通过，并输出卡尺健康表
 python3 <技能目录>/scripts/redpen.py --target /你的写作Skill目录 calibrate export --split val --mode open --open-persona strict_recipient --ground-truth cal_val.json --shard-size 5 --out-dir /tmp/redpen_cal
 python3 <技能目录>/scripts/redpen.py --target /你的写作Skill目录 calibrate import --packet-dir /tmp/redpen_cal --verdicts model_a@fam_a=/tmp/redpen_cal/out_a_s1.json --verdicts model_b@fam_b=/tmp/redpen_cal/out_b_s1.json
 python3 <技能目录>/scripts/redpen.py --target /你的写作Skill目录 caliper-health --markdown

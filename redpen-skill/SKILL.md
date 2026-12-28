@@ -30,10 +30,10 @@ $RP --target <SKILL_REPO> status --markdown
 
 ## Mandatory Rule: Calibrate the Ruler Before Editing Any Writing Skill
 
-Before using `redpen-skill` to iterate on a target writing skill:
-1. Clean, screen, and tier authentic real documents for that domain (for example, authoritative government releases for official writing or peer-reviewed core-journal papers for academic writing).
-2. Pair them with dirty drafts and counter-examples (factual/logical contradictions, heavy AI-sounding boilerplate, or real published errata notices).
-3. Run Outer-Loop Calibration until **authentic authoritative documents reliably PASS with low AI signal while counter-examples reliably FAIL with high AI signal / caught defects**, and pass Gold-vs-Gold anti-bias checks. Only then unlock Inner-Loop sandbox rule evolution.
+Before using `redpen-skill` to iterate on a target writing skill (for example, a News Writing Assistant):
+1. Clean, screen, and tier authentic real-world articles for that domain — e.g., top-tier outlets / renowned journalists / high-traffic benchmark stories as `high`, general outlets / regular reporters / mid-traffic stories as `medium`, and rougher pieces as `low` — stripping out ad embeds, sponsored advertorials, and web chrome. To steer the skill toward a specific style, load more high-quality originals in that target style into the `high` tier dataset.
+2. Pair them with dirty drafts and counter-examples (factual/logical contradictions, heavy AI-sounding boilerplate, or real published corrections/errata).
+3. Run Outer-Loop Calibration until **high-tier real articles reliably PASS with low AI signal while counter-examples reliably FAIL with high AI signal / caught defects**, and pass Gold-vs-Gold anti-bias checks. Only then unlock Inner-Loop sandbox rule evolution.
 
 ---
 
@@ -64,18 +64,19 @@ RedPen enforces **three structural guarantees** across Antigravity, Codex, OpenC
 ```bash
 $RP --target <SKILL_REPO> init --domain general_writing
 
-# Ingest cleaned unmodified real controls (e.g. authoritative domain releases)
-$RP --target <SKILL_REPO> conveyor ingest --doc-id HIGH_01 --title "..." --file real_high.txt --tier high --genre report --pool sealed
-$RP --target <SKILL_REPO> conveyor ingest --doc-id LOW_01  --title "..." --file real_low.txt  --tier low  --genre memo   --pool sealed
+# Ingest cleaned unmodified real controls (e.g. top-tier vs regular news articles; exclude ads/advertorials)
+$RP --target <SKILL_REPO> conveyor ingest --doc-id HIGH_01 --title "..." --file top_media_news.txt --tier high --genre news --pool sealed
+$RP --target <SKILL_REPO> conveyor ingest --doc-id MID_01  --title "..." --file regular_news.txt   --tier medium --genre news --pool sealed
+$RP --target <SKILL_REPO> conveyor ingest --doc-id LOW_01  --title "..." --file rough_news.txt     --tier low  --genre news --pool sealed
 
-# Ingest dirty counter-examples (logic contradictions, heavy AI tone) and real published errata
-$RP --target <SKILL_REPO> conveyor ingest --doc-id ERR_01 --title "..." --file dirty_or_errata.txt --tier high --genre memo \
+# Ingest dirty counter-examples (logic contradictions, heavy AI tone) and published corrections/errata
+$RP --target <SKILL_REPO> conveyor ingest --doc-id ERR_01 --title "..." --file dirty_or_correction.txt --tier high --genre news \
   --source-kind official_errata --pool sealed \
   --errata-json '{"expected_verdict":"FAIL","expected_rubric_ids":["R1.1"],"error_summary":"Line items sum to 165, not 180"}'
 
 # Strictly one-way promotion: sealed -> eval -> calibrate
-$RP --target <SKILL_REPO> conveyor promote --doc-ids HIGH_01,LOW_01,ERR_01 --to-pool eval
-$RP --target <SKILL_REPO> conveyor promote --doc-ids HIGH_01,LOW_01,ERR_01 --to-pool calibrate
+$RP --target <SKILL_REPO> conveyor promote --doc-ids HIGH_01,MID_01,LOW_01,ERR_01 --to-pool eval
+$RP --target <SKILL_REPO> conveyor promote --doc-ids HIGH_01,MID_01,LOW_01,ERR_01 --to-pool calibrate
 
 # Export permanent disjoint stratified dev and val splits
 $RP --target <SKILL_REPO> conveyor export-calibration --split val --out cal_val.json

@@ -30,17 +30,17 @@ Requires Python 3.10+ only (zero third-party packages). Drop the `redpen-skill/`
 
 > Install `redpen-skill` from `https://github.com/gongyu0918-debug/redpen-skill` into my skills directory.
 
-### Step 2 · Clean, Tier, and Calibrate Against Real Documents + Dirty Counter-Examples
+### Step 2 · Clean, Tier, and Calibrate Against Real Domain Articles + Dirty Counter-Examples
 
-Before using RedPen to evolve your writing skill, calibrate the ruler for your specific domain (e.g., official documents or academic papers):
+Before using RedPen to evolve your writing skill, calibrate the ruler for your target domain. Take a **News Writing Assistant** as a concrete example:
 
-1. **Clean and tier authentic domain documents**: Collect real publications from your target field — tagging authoritative releases as `high` tier alongside `medium` and `low` tier controls — and run automated cleanliness screening to strip truncation, web chrome, ads, and OCR garble.
-2. **Pair them with dirty drafts and counter-examples**: Include drafts with factual/logical contradictions, heavy AI-sounding boilerplate, and real published errata notices as negative controls to prove the reviewer actually catches real defects.
-3. **Verify both sides pass before unlocking skill edits**: Run blind calibration until **authentic authoritative documents pass reliably with low AI-signal scores, while logic-broken or AI-heavy counter-examples get caught with high AI-signal scores and `FAIL` verdicts**, plus passing Real-vs-Real anti-bias checks.
+1. **Collect, tier, and clean authentic real-world news articles**: Label flagship stories from top-tier newsrooms, renowned journalists, and high-traffic benchmark articles as `high` tier; standard stories from general outlets and ordinary reporters with average readership as `medium` tier; and rougher general pieces as `low` tier. Strip out embedded advertisements, sponsored advertorials, mid-sentence truncations, and web chrome. If you want your writing skill to reinforce a specific editorial style (such as investigative reporting, sharp commentary, or narrative features), weight your `high` tier dataset with exemplary pieces in that style to steer the scoring system cleanly.
+2. **Pair them with dirty drafts and counter-examples**: Include drafts with factual/logical contradictions, heavy AI-sounding boilerplate, and real published news corrections as negative controls to prove the reviewer actually catches real defects.
+3. **Verify both sides pass before unlocking skill edits**: Run blind calibration until **high-tier authentic news articles pass reliably with low AI-signal scores, while logic-broken or AI-heavy counter-examples get caught with high AI-signal scores and `FAIL` verdicts**, plus passing Real-vs-Real anti-bias checks.
 
 ### Step 3 · Iterate Directly Inside Your Writing Skill Repository
 
-Once your calipers are certified, open your writing skill repository (for example, your official writing or academic writing repo) and instruct your agent in plain language:
+Once your calipers are certified, open your writing skill repository (for example, your News Writing Assistant repo) and instruct your agent in plain language:
 
 > Use `redpen-skill` to run iterative blind evaluation on the current version and feed the results back into rule improvements inside a sandbox until the pass rate and Turing targets are met.
 
