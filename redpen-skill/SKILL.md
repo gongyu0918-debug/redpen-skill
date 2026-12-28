@@ -71,42 +71,47 @@ RedPen enforces **four structural guarantees** across Antigravity, Codex, OpenCo
 ## End-to-End Host-Native Command Reference
 
 ### Stage 0 · Initialize Sidecar & 4-Pool Real-Document + Counter-Example Conveyor
-`init` creates a 4-dimension starter rubric for `--domain` (`general_writing`, `official_writing`, `academic_writing`, or custom). Both Chinese and English genres and authority tiers are supported automatically (or via `config.json` rules):
+`init` creates a 4-dimension starter rubric for `--domain` (`general_writing`, `official_writing`, `academic_writing`, or custom). Both Chinese and English genres and authority tiers are supported automatically (or via `conveyor.genre_rules` / `conveyor.tier_rules` in `config.json`). Keep separate documents in `eval` (for inner-loop reconstruction) vs. `calibrate` (with `>= 2` same-genre/tier real docs so both `val`/`dev` splits and Gold-vs-Gold pairing stay populated):
 
 ```bash
 rp --target <SKILL_REPO> init --domain general_writing
 
-# Ingest cleaned unmodified real controls (exclude ads/advertorials)
-rp --target <SKILL_REPO> conveyor ingest --doc-id HIGH_01 --title "..." --file top_media_news.txt --tier high --genre news --pool sealed
-rp --target <SKILL_REPO> conveyor ingest --doc-id MID_01  --title "..." --file regular_news.txt   --tier medium --genre news --pool sealed
-rp --target <SKILL_REPO> conveyor ingest --doc-id LOW_01  --title "..." --file rough_news.txt     --tier low  --genre news --pool sealed
+# Ingest cleaned unmodified real controls (exclude ads/advertorials) + separate eval docs
+rp --target <SKILL_REPO> conveyor ingest --doc-id HIGH_01 --title "..." --file top_media_news_1.txt --tier high   --genre news --pool sealed
+rp --target <SKILL_REPO> conveyor ingest --doc-id HIGH_02 --title "..." --file top_media_news_2.txt --tier high   --genre news --pool sealed
+rp --target <SKILL_REPO> conveyor ingest --doc-id MID_01  --title "..." --file regular_news_1.txt   --tier medium --genre news --pool sealed
+rp --target <SKILL_REPO> conveyor ingest --doc-id MID_02  --title "..." --file regular_news_2.txt   --tier medium --genre news --pool sealed
+rp --target <SKILL_REPO> conveyor ingest --doc-id LOW_01  --title "..." --file rough_news_1.txt     --tier low    --genre news --pool sealed
+rp --target <SKILL_REPO> conveyor ingest --doc-id EVAL_01 --title "..." --file fresh_news_1.txt     --tier high   --genre news --pool sealed
+rp --target <SKILL_REPO> conveyor ingest --doc-id EVAL_02 --title "..." --file fresh_news_2.txt     --tier medium --genre news --pool sealed
 
 # Ingest frozen dirty counter-examples (logic contradictions, heavy AI tone) and published errata
-rp --target <SKILL_REPO> conveyor ingest --doc-id ERR_01 --title "..." --file dirty_or_correction.txt --tier high --genre news \
+rp --target <SKILL_REPO> conveyor ingest --doc-id ERR_01 --title "..." --file dirty_or_correction_1.txt --tier high --genre news \
   --source-kind official_errata --pool sealed \
   --errata-json '{"expected_verdict":"FAIL","expected_rubric_ids":["R1.1"],"error_summary":"Line items sum to 165, not 180"}'
+rp --target <SKILL_REPO> conveyor ingest --doc-id ERR_02 --title "..." --file dirty_or_correction_2.txt --tier high --genre news \
+  --source-kind official_errata --pool sealed \
+  --errata-json '{"expected_verdict":"FAIL","expected_rubric_ids":["R2.1"],"error_summary":"Unapproved decision announced as final"}'
 
-# Strictly one-way promotion: sealed -> eval -> calibrate
-rp --target <SKILL_REPO> conveyor promote --doc-ids HIGH_01,MID_01,LOW_01,ERR_01 --to-pool eval
-rp --target <SKILL_REPO> conveyor promote --doc-ids HIGH_01,MID_01,LOW_01,ERR_01 --to-pool calibrate
+# Strictly one-way promotion: sealed -> eval (keep EVAL_* in eval; promote calibration controls -> calibrate)
+rp --target <SKILL_REPO> conveyor promote --doc-ids HIGH_01,HIGH_02,MID_01,MID_02,LOW_01,ERR_01,ERR_02,EVAL_01,EVAL_02 --to-pool eval
+rp --target <SKILL_REPO> conveyor promote --doc-ids HIGH_01,HIGH_02,MID_01,MID_02,LOW_01,ERR_01,ERR_02 --to-pool calibrate
 
-# Export permanent disjoint stratified dev and val splits (and eval specs for inner-loop extraction)
+# Export permanent disjoint stratified dev and val splits, plus eval_batch.json for inner-loop extraction
 rp --target <SKILL_REPO> conveyor export-calibration --split val --out cal_val.json
 rp --target <SKILL_REPO> conveyor export-calibration --split dev --out cal_dev.json
 rp --target <SKILL_REPO> conveyor export-eval --max-docs 12 --out eval_batch.json
 ```
 
 ### Stage 1 · Outer Loop: Calibrate Your Host Models
-`val` certification strictly requires `coverage_rate >= 0.95`, `pos_n >= 1`, `neg_n >= 1`, `defect_recall >= 0.80`, checklist `defect_localization_recall >= 0.50`, `weighted_fpr <= 0.10`, zero high-tier `P0` false positives, and zero rubric/schema/severity-cap violations. Omit `--open-persona` to auto-select from `config.json` / domain (`strict_academic` for academic, `strict_recipient` otherwise):
+`val` certification strictly requires `coverage_rate >= 0.95`, `pos_n >= 1`, `neg_n >= 1`, `defect_recall >= 0.80`, checklist `defect_localization_recall >= 0.50` (with non-empty `expected_rubric_ids`), `weighted_fpr <= 0.10`, zero high-tier `P0` false positives, and zero rubric/schema/severity-cap violations. Omit `--open-persona` to auto-select from `config.json` / domain (`strict_academic` for academic, `strict_recipient` otherwise):
 
 ```bash
 # Checklist calibration (repeat --verdicts for EVERY shard & EVERY host model)
 rp --target <SKILL_REPO> calibrate export --split val --mode checklist --ground-truth cal_val.json --shard-size 5 --out-dir /tmp/redpen_cal_chk
 rp --target <SKILL_REPO> calibrate import --packet-dir /tmp/redpen_cal_chk \
   --verdicts model_a@fam_a=/tmp/redpen_cal_chk/out_a_s01.json \
-  --verdicts model_a@fam_a=/tmp/redpen_cal_chk/out_a_s02.json \
-  --verdicts model_b@fam_b=/tmp/redpen_cal_chk/out_b_s01.json \
-  --verdicts model_b@fam_b=/tmp/redpen_cal_chk/out_b_s02.json
+  --verdicts model_b@fam_b=/tmp/redpen_cal_chk/out_b_s01.json
 
 # Adversarial checklist-free calibration (auto-resolves strict_recipient / strict_academic / strict_editor)
 rp --target <SKILL_REPO> calibrate export --split val --mode open --ground-truth cal_val.json --shard-size 5 --out-dir /tmp/redpen_cal_open
@@ -114,13 +119,14 @@ rp --target <SKILL_REPO> calibrate import --packet-dir /tmp/redpen_cal_open \
   --verdicts model_a@fam_a=/tmp/redpen_cal_open/out_a_s01.json \
   --verdicts model_b@fam_b=/tmp/redpen_cal_open/out_b_s01.json
 
-# Real-vs-Real (Gold-vs-Gold) anti-bias audit: qualify ALL Turing judges across all pass1/pass2 shards
-rp --target <SKILL_REPO> reconstruct gvg-export --pools calibrate,retired --max-pairs 6 --shard-size 4 --out-dir /tmp/redpen_gvg
-rp --target <SKILL_REPO> reconstruct gvg-import --packet-dir /tmp/redpen_gvg \
-  --verdicts model_a@fam_a=/tmp/redpen_gvg/out_a_s01.json \
-  --verdicts model_a@fam_a=/tmp/redpen_gvg/out_a_s02.json \
-  --verdicts model_b@fam_b=/tmp/redpen_gvg/out_b_s01.json \
-  --verdicts model_b@fam_b=/tmp/redpen_gvg/out_b_s02.json
+# Real-vs-Real (Gold-vs-Gold) anti-bias audit: use a neutral output path; 4 pairs at shard-size 4 = 2 orientation shards (s01 pass1 + s02 pass2)
+rp --target <SKILL_REPO> reconstruct gvg-export --pools calibrate,retired --max-pairs 4 --shard-size 4 --out-dir /tmp/redpen_pair_check
+rp --target <SKILL_REPO> reconstruct gvg-import --packet-dir /tmp/redpen_pair_check \
+  --verdicts model_a@fam_a=/tmp/redpen_pair_check/out_a_s01.json \
+  --verdicts model_a@fam_a=/tmp/redpen_pair_check/out_a_s02.json \
+  --verdicts model_b@fam_b=/tmp/redpen_pair_check/out_b_s01.json \
+  --verdicts model_b@fam_b=/tmp/redpen_pair_check/out_b_s02.json
+# Strictly read-only scorecard (pass --write or --out-dir to persist files)
 rp --target <SKILL_REPO> caliper-health --markdown
 ```
 
@@ -133,42 +139,42 @@ rp --target <SKILL_REPO> sandbox create --baseline HEAD --out-dir /tmp/redpen_sa
 #    and verify character budget delta:
 rp --target <SKILL_REPO> sandbox diff --sandbox /tmp/redpen_sandbox
 
-# 3. Extract structure-free dirty briefs -> <STATE_DIR>/datasets/holdout.json
-rp --target <SKILL_REPO> reconstruct extract-export --doc report:real1.txt --shard-size 4 --out-dir /tmp/redpen_ext
+# 3. Extract structure-free dirty briefs from eval_batch.json (or --doc) -> <STATE_DIR>/datasets/holdout.json
+rp --target <SKILL_REPO> reconstruct extract-export --eval-json eval_batch.json --shard-size 4 --out-dir /tmp/redpen_ext
 rp --target <SKILL_REPO> reconstruct extract-import --packet-dir /tmp/redpen_ext --briefs-json /tmp/redpen_ext/briefs_s01.json
 
-# 4. Export per-case blind briefs -> draft 1 case per fresh writer session for arm_a & arm_b -> merge drafts.json
+# 4. Export per-case blind briefs -> draft 1 case per fresh writer session -> merge & bind --sandbox snapshot hash
 rp --target <SKILL_REPO> reconstruct draft-export --dataset <STATE_DIR>/datasets/holdout.json --out-dir /tmp/redpen_draft
-rp --target <SKILL_REPO> reconstruct draft-import --packet-dir /tmp/redpen_draft \
-  --arm-a-json /tmp/redpen_draft/arm_a_REC_01.json \
-  --arm-b-json /tmp/redpen_draft/arm_b_REC_01.json \
-  --wall-sec arm_a:REC_01=35.2 --wall-sec arm_b:REC_01=31.8
+rp --target <SKILL_REPO> reconstruct draft-import --packet-dir /tmp/redpen_draft --sandbox /tmp/redpen_sandbox \
+  --arm-a-json /tmp/redpen_draft/arm_a_EVAL_01.json --arm-a-json /tmp/redpen_draft/arm_a_EVAL_02.json \
+  --arm-b-json /tmp/redpen_draft/arm_b_EVAL_01.json --arm-b-json /tmp/redpen_draft/arm_b_EVAL_02.json \
+  --wall-sec arm_a:EVAL_01=35.2 --wall-sec arm_b:EVAL_01=31.8 --wall-sec arm_a:EVAL_02=29.4 --wall-sec arm_b:EVAL_02=27.1
 
-# 5. Dual-channel blind audit (physical split: blind_checklist/ vs blind_open/; bind --sandbox for promotion gate)
+# 5. Dual-channel blind audit (lock --sandbox at export AND import; latest-per-gate promotion check)
 rp --target <SKILL_REPO> audit-export --drafts-json <STATE_DIR>/datasets/drafts.json \
-  --dataset <STATE_DIR>/datasets/holdout.json --shard-size 5 --out-dir /tmp/redpen_audit
+  --dataset <STATE_DIR>/datasets/holdout.json --sandbox /tmp/redpen_sandbox --shard-size 5 --out-dir /tmp/redpen_audit
 rp --target <SKILL_REPO> audit-import --packet-dir /tmp/redpen_audit \
   --checklist-verdicts model_a@fam_a=/tmp/redpen_audit/chk_a_s01.json \
   --checklist-verdicts model_b@fam_b=/tmp/redpen_audit/chk_b_s01.json \
   --open-verdicts model_b@fam_b=/tmp/redpen_audit/open_b_s01.json \
   --require-certified --sandbox /tmp/redpen_sandbox --writer-view
 
-# 6. Pairwise AB/BA & Paired Turing discrimination (run EVERY pass1 + pass2 shard; bind --sandbox)
+# 6. Pairwise AB/BA & Paired Turing discrimination (pass EVERY pass1 + pass2 shard; e.g. <=4 pairs at shard-size 4 = s01 + s02; lock --sandbox)
 rp --target <SKILL_REPO> reconstruct ab-export --dataset <STATE_DIR>/datasets/holdout.json \
-  --drafts-json <STATE_DIR>/datasets/drafts.json --shard-size 4 --out-dir /tmp/redpen_ab
+  --drafts-json <STATE_DIR>/datasets/drafts.json --sandbox /tmp/redpen_sandbox --shard-size 4 --out-dir /tmp/redpen_ab
 rp --target <SKILL_REPO> reconstruct ab-import --packet-dir /tmp/redpen_ab \
   --verdicts model_a@fam_a=/tmp/redpen_ab/ab_a_s01.json --verdicts model_a@fam_a=/tmp/redpen_ab/ab_a_s02.json \
   --verdicts model_b@fam_b=/tmp/redpen_ab/ab_b_s01.json --verdicts model_b@fam_b=/tmp/redpen_ab/ab_b_s02.json \
   --sandbox /tmp/redpen_sandbox --writer-view
 
 rp --target <SKILL_REPO> reconstruct turing-export --dataset <STATE_DIR>/datasets/holdout.json \
-  --drafts-json <STATE_DIR>/datasets/drafts.json --shard-size 4 --out-dir /tmp/redpen_turing
+  --drafts-json <STATE_DIR>/datasets/drafts.json --sandbox /tmp/redpen_sandbox --shard-size 4 --out-dir /tmp/redpen_turing
 rp --target <SKILL_REPO> reconstruct turing-import --packet-dir /tmp/redpen_turing \
   --verdicts model_a@fam_a=/tmp/redpen_turing/t_a_s01.json --verdicts model_a@fam_a=/tmp/redpen_turing/t_a_s02.json \
   --verdicts model_b@fam_b=/tmp/redpen_turing/t_b_s01.json --verdicts model_b@fam_b=/tmp/redpen_turing/t_b_s02.json \
   --sandbox /tmp/redpen_sandbox --writer-view
 
-# 7. Promote ONLY after snapshot-bound gates pass (refuses unevaluated or post-judging-modified sandboxes)
+# 7. Promote ONLY after all latest snapshot-bound gates pass (refuses unevaluated, failed, or modified sandboxes)
 rp --target <SKILL_REPO> sandbox diff --sandbox /tmp/redpen_sandbox
 rp --target <SKILL_REPO> sandbox promote --sandbox /tmp/redpen_sandbox
 rp --target <SKILL_REPO> sandbox clean --sandbox /tmp/redpen_sandbox

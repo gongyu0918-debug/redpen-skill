@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from itertools import combinations
+import math
 from pathlib import Path
 import re
 from typing import Any
@@ -14,6 +15,7 @@ from common import (
     VALID_REVIEW_MODES,
     VALID_SEVERITIES,
     VALID_VERDICTS,
+    is_substantive_text,
     load_jsonl,
     wilson_ci_95,
 )
@@ -27,7 +29,7 @@ def validate_verdict(
     rubric_map: dict[str, dict[str, Any]],
 ) -> list[str]:
     errs: list[str] = []
-    req = (
+    req_str = (
         "run_id",
         "case_id",
         "genre",
@@ -36,13 +38,14 @@ def validate_verdict(
         "reviewer_id",
         "reviewer_family",
         "verdict",
-        "findings",
     )
-    for k in req:
+    for k in req_str:
         if k not in rec:
             errs.append(f"missing required field: {k}")
-        elif isinstance(rec[k], str) and not rec[k].strip():
-            errs.append(f"empty required field: {k}")
+        elif not isinstance(rec[k], str) or not rec[k].strip():
+            errs.append(f"invalid or empty required string field: {k}")
+    if "findings" not in rec:
+        errs.append("missing required field: findings")
     if errs:
         return errs
 
@@ -60,12 +63,16 @@ def validate_verdict(
             errs.append(f"finding[{i}] must be an object")
             continue
         for fk in ("rubric_id", "failure_mode_id", "severity", "evidence_quote", "reason", "recommended_carrier"):
-            if fk not in f or (isinstance(f[fk], str) and not f[fk].strip()):
-                errs.append(f"finding[{i}] missing or empty {fk}")
-        rid = str(f.get("rubric_id", ""))
-        fmid = str(f.get("failure_mode_id", ""))
-        sev = str(f.get("severity", ""))
-        carrier = str(f.get("recommended_carrier", ""))
+            if fk not in f or not isinstance(f[fk], str) or not f[fk].strip():
+                errs.append(f"finding[{i}] missing, non-string, or empty {fk}")
+        rid = str(f.get("rubric_id", "")) if isinstance(f.get("rubric_id"), str) else ""
+        fmid = str(f.get("failure_mode_id", "")) if isinstance(f.get("failure_mode_id"), str) else ""
+        sev = str(f.get("severity", "")) if isinstance(f.get("severity"), str) else ""
+        carrier = str(f.get("recommended_carrier", "")) if isinstance(f.get("recommended_carrier"), str) else ""
+        if isinstance(f.get("evidence_quote"), str) and not is_substantive_text(f["evidence_quote"], min_chars=2, min_cjk=1)[0]:
+            errs.append(f"finding[{i}] non-substantive evidence_quote")
+        if isinstance(f.get("reason"), str) and not is_substantive_text(f["reason"], min_chars=3, min_cjk=2)[0]:
+            errs.append(f"finding[{i}] non-substantive reason")
 
         if fmid and not FAILURE_MODE_RE.match(fmid):
             errs.append(f"finding[{i}] invalid failure_mode_id (must match snake_case ^[a-z][a-z0-9_]{{2,63}}$): {fmid}")
@@ -510,11 +517,13 @@ def score_calibration(
                 )
                 tb["count"] += 1
                 lb["count"] += 1
-                if isinstance(r.get("decision_readiness_1_5"), int):
-                    tb["dr_vals"].append(r["decision_readiness_1_5"])
-                    lb["dr_vals"].append(r["decision_readiness_1_5"])
-                if isinstance(r.get("ai_taste_score"), (int, float)):
-                    lb["ai_vals"].append(float(r["ai_taste_score"]))
+                dr_v = r.get("decision_readiness_1_5")
+                if isinstance(dr_v, int) and not isinstance(dr_v, bool):
+                    tb["dr_vals"].append(dr_v)
+                    lb["dr_vals"].append(dr_v)
+                ai_v = r.get("ai_taste_score")
+                if isinstance(ai_v, (int, float)) and not isinstance(ai_v, bool) and math.isfinite(float(ai_v)):
+                    lb["ai_vals"].append(float(ai_v))
                 if pred_defect:
                     fp += 1
                     weighted_fp_sum += weight
@@ -668,11 +677,16 @@ def score_calibration(
             gate_failure_reasons.append("NO_DEFECT_CASES_EVALUATED: split lacks defect/errata cases required to prove recall")
         elif recall is not None and recall < min_recall:
             gate_failure_reasons.append(f"LOW_RECALL: {recall:.1%} < {min_recall:.1%}")
-        if is_checklist_rev and pos_n > 0 and defect_loc_rec is not None and defect_loc_rec < min_rubric_match:
-            gate_failure_reasons.append(
-                f"LOW_DEFECT_LOCALIZATION: expected defect dimension/rubric match {defect_loc_rec:.1%} < {min_rubric_match:.1%} "
-                f"(exact rubric_id_recall={rubric_id_rec:.1%})"
-            )
+        if is_checklist_rev and pos_n > 0:
+            if defect_loc_rec is None:
+                gate_failure_reasons.append(
+                    "MISSING_EXPECTED_RUBRIC_IDS: defect cases lack expected_rubric_ids required to verify checklist localization"
+                )
+            elif defect_loc_rec < min_rubric_match:
+                gate_failure_reasons.append(
+                    f"LOW_DEFECT_LOCALIZATION: expected defect dimension/rubric match {defect_loc_rec:.1%} < {min_rubric_match:.1%} "
+                    f"(exact rubric_id_recall={rubric_id_rec:.1%})"
+                )
         if neg_n == 0:
             gate_failure_reasons.append("NO_CLEAN_CONTROLS_EVALUATED: split lacks clean controls required to measure FPR")
         elif eff_fpr_for_gate is not None and eff_fpr_for_gate > max_fpr:

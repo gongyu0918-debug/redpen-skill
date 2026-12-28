@@ -43,33 +43,41 @@ def validate_visual_verdict(
     require_provenance: bool = True,
 ) -> list[str]:
     errs: list[str] = []
-    req = ["case_id", "reviewer_id", "measured_pages", "findings", "score_1_5", "verdict"]
+    req_str = ["case_id", "reviewer_id", "verdict"]
     if require_provenance:
-        req = list(PROVENANCE_FIELDS) + req
-    for k in req:
-        if k not in rec or (isinstance(rec[k], str) and not rec[k].strip()):
+        req_str = list(PROVENANCE_FIELDS) + req_str
+    for k in req_str:
+        if k not in rec or not isinstance(rec[k], str) or not rec[k].strip():
+            errs.append(f"missing, non-string, or empty required field: {k}")
+    for k in ("measured_pages", "findings", "score_1_5"):
+        if k not in rec:
             errs.append(f"missing required field: {k}")
-    if rec.get("docx_sha256") and not _SHA256_RE.match(str(rec["docx_sha256"])):
+    if rec.get("docx_sha256") and (not isinstance(rec["docx_sha256"], str) or not _SHA256_RE.match(rec["docx_sha256"])):
         errs.append(f"invalid docx_sha256: {rec['docx_sha256']}")
     if errs:
         return errs
 
     if rec["verdict"] not in VALID_VERDICTS:
         errs.append(f"invalid verdict: {rec['verdict']}")
-    if not isinstance(rec["score_1_5"], int) or not (1 <= rec["score_1_5"] <= 5):
+    if isinstance(rec["score_1_5"], bool) or not isinstance(rec["score_1_5"], int) or not (1 <= rec["score_1_5"] <= 5):
         errs.append(f"invalid score_1_5: {rec['score_1_5']}")
-    if not isinstance(rec["measured_pages"], int) or rec["measured_pages"] < 0:
+    if isinstance(rec["measured_pages"], bool) or not isinstance(rec["measured_pages"], int) or rec["measured_pages"] < 0:
         errs.append(f"invalid measured_pages: {rec['measured_pages']}")
     if not isinstance(rec["findings"], list):
         return ["findings must be a list"]
 
     for i, f in enumerate(rec["findings"]):
-        for fk in ("rubric_id", "severity", "page", "location", "evidence", "basis", "layer"):
-            if fk not in f:
-                errs.append(f"finding[{i}] missing {fk}")
-        rid = str(f.get("rubric_id", ""))
-        sev = str(f.get("severity", ""))
-        layer = str(f.get("layer", ""))
+        if not isinstance(f, dict):
+            errs.append(f"finding[{i}] must be an object")
+            continue
+        for fk in ("rubric_id", "severity", "location", "evidence", "basis", "layer"):
+            if fk not in f or not isinstance(f[fk], str) or not f[fk].strip():
+                errs.append(f"finding[{i}] missing, non-string, or empty {fk}")
+        if "page" not in f or isinstance(f["page"], bool) or not isinstance(f["page"], int) or f["page"] < 0:
+            errs.append(f"finding[{i}] invalid page: {f.get('page')!r}")
+        rid = f.get("rubric_id") if isinstance(f.get("rubric_id"), str) else ""
+        sev = f.get("severity") if isinstance(f.get("severity"), str) else ""
+        layer = f.get("layer") if isinstance(f.get("layer"), str) else ""
         if rid not in rubric_map:
             errs.append(f"finding[{i}] unknown visual rubric_id: {rid}")
         elif sev == "P0" and rubric_map[rid].get("basis_type") == "practice":
@@ -280,8 +288,12 @@ def merge_text_and_visual_summaries(text_summary: dict[str, Any], visual_summary
         release_blockers.append("NO_TEXT_CASES_EVALUATED")
     if vis_cases <= 0:
         release_blockers.append("NO_VISUAL_CASES_EVALUATED")
+    elif text_cases > 0 and vis_cases < text_cases:
+        release_blockers.append(f"INCOMPLETE_VISUAL_COVERAGE:{vis_cases}/{text_cases}")
     if combined_p0 > 0:
         release_blockers.append(f"P0_DEFECTS_PRESENT:{combined_p0}")
+    if combined_fail > 0:
+        release_blockers.append(f"FAIL_CASES_PRESENT:{combined_fail}")
     if text_summary.get("recurrence_alerts"):
         release_blockers.append("RECURRENCE_ALERTS_ACTIVE")
     if text_summary.get("needs_arbitration") or visual_summary.get("needs_arbitration"):
@@ -620,11 +632,11 @@ def _render_docx_fallback(
 
 
 _SIG_DATE_RE = re.compile(r"^\s*(20\d{2})年(\d{1,2})月(\d{1,2})日\s*$")
-_PRINT_DATE_RE = re.compile(r"(20\d{2})年(\d{1,2})月(\d{1,2})日印发")
+_PRINT_DATE_RE = re.compile(r"(20\d{2})年(\d{1,2})月(\d{1,2})日\s*印发")
 
 
 def inspect_docx_date_consistency(docx_path: Path) -> list[str]:
-    """Deterministic OOXML check: detect invalid Chinese calendar dates or banji print date earlier than signature date."""
+    """Deterministic OOXML check: detect invalid Chinese calendar dates or banji print date earlier than preceding signature date."""
     anomalies: list[str] = []
     w_ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
     try:
@@ -635,8 +647,7 @@ def inspect_docx_date_consistency(docx_path: Path) -> list[str]:
     except Exception:
         return anomalies
 
-    sig_dates: list[date] = []
-    print_dates: list[date] = []
+    last_sig_date: date | None = None
     for p in root.iter(f"{w_ns}p"):
         txt = "".join(t.text or "" for t in p.iter(f"{w_ns}t")).strip()
         if not txt:
@@ -644,21 +655,18 @@ def inspect_docx_date_consistency(docx_path: Path) -> list[str]:
         m_sig = _SIG_DATE_RE.match(txt)
         if m_sig:
             try:
-                sig_dates.append(date(int(m_sig.group(1)), int(m_sig.group(2)), int(m_sig.group(3))))
+                last_sig_date = date(int(m_sig.group(1)), int(m_sig.group(2)), int(m_sig.group(3)))
             except ValueError:
                 anomalies.append(f"invalid_signature_date: '{txt}'")
         for m_pr in _PRINT_DATE_RE.finditer(txt):
             try:
-                print_dates.append(date(int(m_pr.group(1)), int(m_pr.group(2)), int(m_pr.group(3))))
+                pr_d = date(int(m_pr.group(1)), int(m_pr.group(2)), int(m_pr.group(3)))
+                if last_sig_date is not None and pr_d < last_sig_date:
+                    anomalies.append(
+                        f"banji_date_inversion: print date ({pr_d.isoformat()}) precedes signature date ({last_sig_date.isoformat()})"
+                    )
             except ValueError:
                 anomalies.append(f"invalid_print_date: '{m_pr.group(0)}'")
-    if sig_dates and print_dates:
-        sig_d = sig_dates[-1]
-        pr_d = print_dates[-1]
-        if pr_d < sig_d:
-            anomalies.append(
-                f"banji_date_inversion: print date ({pr_d.isoformat()}) precedes signature date ({sig_d.isoformat()})"
-            )
     return anomalies
 
 
@@ -699,27 +707,50 @@ def inspect_docx_artifact(
         proc = subprocess.run(cmd, cwd=str(target_repo), capture_output=True, text=True, encoding="utf-8", timeout=60)
         raw = proc.stdout.strip()
         try:
-            structural_audit = json.loads(raw) if raw else {"returncode": proc.returncode}
+            parsed_sa = json.loads(raw) if raw else {}
+            if not isinstance(parsed_sa, dict):
+                parsed_sa = {"output": parsed_sa}
         except json.JSONDecodeError:
-            structural_audit = {"returncode": proc.returncode, "output": (raw or proc.stderr).strip()[:400]}
+            parsed_sa = {"output": (raw or proc.stderr).strip()[:400]}
+        parsed_sa["returncode"] = proc.returncode
+        if proc.returncode != 0:
+            parsed_sa["ok"] = False
+            if proc.stderr.strip():
+                parsed_sa["stderr"] = proc.stderr.strip()[:300]
+        structural_audit = parsed_sa
 
     render_result: dict[str, Any] | None = None
     if render_pages:
         pages_dir = out_dir / "pages"
         pages_dir.mkdir(parents=True, exist_ok=True)
         if render_cmd.strip():
+            # Always remove stale render_manifest.json so a crashing renderer can NEVER inherit old output!
+            manifest_p = pages_dir / "render_manifest.json"
+            manifest_p.unlink(missing_ok=True)
             rcmd = [
                 part.replace("{input}", str(docx_path)).replace("{out_dir}", str(pages_dir))
                 for part in shlex.split(render_cmd)
             ]
             proc = subprocess.run(rcmd, cwd=str(target_repo), capture_output=True, text=True, encoding="utf-8", timeout=120)
-            manifest_p = pages_dir / "render_manifest.json"
-            if manifest_p.is_file():
+            if proc.returncode != 0:
+                render_result = {
+                    "ok": False,
+                    "returncode": proc.returncode,
+                    "stderr": (proc.stderr or proc.stdout).strip()[:400],
+                    "measured_pages": 0,
+                    "png_paths": [],
+                }
+            elif manifest_p.is_file():
                 render_result = json.loads(manifest_p.read_text(encoding="utf-8"))
+                render_result["returncode"] = proc.returncode
             else:
                 raw = proc.stdout.strip()
                 try:
-                    render_result = json.loads(raw) if raw else {"returncode": proc.returncode, "stderr": proc.stderr[:300]}
+                    parsed_rr = json.loads(raw) if raw else {}
+                    if not isinstance(parsed_rr, dict):
+                        parsed_rr = {"output": parsed_rr}
+                    parsed_rr["returncode"] = proc.returncode
+                    render_result = parsed_rr
                 except json.JSONDecodeError:
                     pngs = sorted(str(p) for p in pages_dir.glob("*.png"))
                     render_result = {"returncode": proc.returncode, "png_paths": pngs, "measured_pages": len(pngs)}

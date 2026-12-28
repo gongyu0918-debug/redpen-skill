@@ -56,13 +56,34 @@
       "properties": {
         "rubric_path": {"type": "string"},
         "calibration_ground_truth": {"type": "string"},
-        "structural_audit_cmd": {"type": "string"}
+        "structural_audit_cmd": {"type": "string"},
+        "render_cmd": {"type": "string"},
+        "fontconfig_path": {"type": "string"},
+        "extra_font_dirs": {"type": "array", "items": {"type": "string"}}
       }
     },
     "deterministic": {
       "type": "object",
       "properties": {
-        "linter_script": {"type": "string"}
+        "linter_script": {"type": "string"},
+        "linter_args": {"type": "array", "items": {"type": "string"}},
+        "auto_public_flag": {"type": "boolean"},
+        "public_flag": {"type": "string"},
+        "public_genre_tokens": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "conveyor": {
+      "type": "object",
+      "properties": {
+        "genre_rules": {"type": "array"},
+        "tier_rules": {"type": "array"},
+        "portal_drop_patterns": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "sandbox": {
+      "type": "object",
+      "properties": {
+        "exclude_paths": {"type": "array", "items": {"type": "string"}}
       }
     },
     "governance": {
@@ -71,7 +92,10 @@
         "calibration_min_recall": {"type": "number", "minimum": 0, "maximum": 1},
         "calibration_max_fpr": {"type": "number", "minimum": 0, "maximum": 1},
         "calibration_min_coverage": {"type": "number", "minimum": 0, "maximum": 1},
+        "calibration_min_rubric_match": {"type": "number", "minimum": 0, "maximum": 1},
         "calibration_allow_clean_p0": {"type": "boolean"},
+        "min_turing_fool_rate": {"type": "number", "minimum": 0, "maximum": 1},
+        "require_gvg_for_sandbox": {"type": "boolean"},
         "watchlist_min_genres": {"type": "integer", "minimum": 1},
         "watchlist_min_families": {"type": "integer", "minimum": 1},
         "recurrence_alert_rounds": {"type": "integer", "minimum": 1},

@@ -17,6 +17,7 @@
     "run_id": {"type": "string", "minLength": 1},
     "build_commit": {"type": "string"},
     "case_id": {"type": "string", "minLength": 1},
+    "source_content_sha256": {"type": "string"},
     "genre": {"type": "string", "minLength": 1},
     "review_mode": {"type": "string", "enum": ["checklist", "open"]},
     "rubric_version": {"type": "string", "minLength": 1},

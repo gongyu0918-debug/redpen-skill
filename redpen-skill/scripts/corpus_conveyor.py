@@ -277,17 +277,23 @@ def infer_genre(title: str, text: str = "", hint: str = "", *, custom_rules: lis
         if "摘要" in text[:360] and "关键词" in text[:360]:
             return "学术论文"
 
-    # English document genres
+    # English document genres (check multi-word specific labels before broad single-word fallbacks!)
     if any(k in low for k in ("errata", "corrigendum", "correction notice", "retraction")):
         return "errata"
+    if "literature review" in low:
+        return "literature_review"
     if "postmortem" in low or "incident report" in low:
         return "postmortem"
+    if "public notice" in low:
+        return "public_notice"
+    if "advisory" in low or "announcement" in low:
+        return "advisory"
     if "proposal" in low or "rfc" in low:
         return "proposal"
     if "policy" in low or "guideline" in low:
         return "policy"
-    if "advisory" in low or "announcement" in low:
-        return "advisory"
+    if re.search(r"\bnews\b", low):
+        return "news"
     if "report" in low:
         return "report"
     if "memo" in low or "notice" in low:
@@ -308,8 +314,9 @@ def classify_quality_tier(
     title: str = "",
     text: str = "",
     explicit_tier: str = "",
+    custom_tier_rules: list[dict[str, str]] | None = None,
 ) -> tuple[str, float, str]:
-    """Classify into (quality_tier, weight, normalized_issuer_level) from explicit tier, issuer_level, or CJK authority cues."""
+    """Classify into (quality_tier, weight, normalized_issuer_level) checking explicit issuer BEFORE body mentions."""
     lvl = (issuer_level or "").strip().lower()
     if explicit_tier in QUALITY_TIER_WEIGHTS:
         norm_lvl = lvl or ("tier1" if explicit_tier == "high" else ("tier2" if explicit_tier == "medium" else "tier3"))
@@ -321,23 +328,45 @@ def classify_quality_tier(
     if lvl in LOW_ISSUER_LEVELS:
         return "low", QUALITY_TIER_WEIGHTS["low"], lvl
 
-    probe = f"{issuer_name}\n{title}\n{text[:260]}\n{text[-220:]}"
-    if re.search(r"[\u4e00-\u9fff]", probe):
-        if _ZH_LOW_GRASSROOTS_RE.search(probe):
+    issuer_str = (issuer_name or "").strip()
+    probe = f"{issuer_str}\n{title}\n{text[:260]}\n{text[-220:]}"
+    for rule in custom_tier_rules or []:
+        pat = rule.get("pattern")
+        tname = str(rule.get("tier") or "").strip().lower()
+        if pat and tname in QUALITY_TIER_WEIGHTS and re.search(pat, issuer_str or probe, re.I):
+            return tname, QUALITY_TIER_WEIGHTS[tname], str(rule.get("issuer_level") or tname)
+
+    def _match_zh_authority(s: str) -> tuple[str, float, str] | None:
+        if not s or not re.search(r"[\u4e00-\u9fff]", s):
+            return None
+        if _ZH_LOW_GRASSROOTS_RE.search(s):
             return "low", QUALITY_TIER_WEIGHTS["low"], "township_street"
-        if _ZH_LOCAL_SOE_RE.search(probe) and not _ZH_CENTRAL_SOE_RE.search(probe):
+        if _ZH_LOCAL_SOE_RE.search(s) and not _ZH_CENTRAL_SOE_RE.search(s):
             return "medium", QUALITY_TIER_WEIGHTS["medium"], "soe_local"
-        if re.search(r"(?:县|区)(?:人民)?政府|(?:县|区)[一-龥]{1,8}(?:局|委|办|站|所)", issuer_name or title):
-            if _ZH_LOCAL_SOE_RE.search(probe) or "国有" in (issuer_name or "") or "国投" in (issuer_name or ""):
+        if re.search(r"(?:县|区)(?:人民)?政府|(?:县|区)[一-龥]{1,8}(?:局|委|办|站|所)", s):
+            if _ZH_LOCAL_SOE_RE.search(s) or "国有" in s or "国投" in s:
                 return "medium", QUALITY_TIER_WEIGHTS["medium"], "soe_county_plus"
             return "low", QUALITY_TIER_WEIGHTS["low"], "county_general"
-        if _ZH_CENTRAL_SOE_RE.search(probe):
+        if _ZH_CENTRAL_SOE_RE.search(s):
             return "high", QUALITY_TIER_WEIGHTS["high"], "soe_central"
-        if _ZH_CENTRAL_OR_PROV_RE.search(probe):
-            norm = "central" if any(k in probe for k in ("国务院", "中共中央", "全国人大", "最高人民", "国家", "部")) else "provincial"
+        if _ZH_CENTRAL_OR_PROV_RE.search(s):
+            norm = "central" if any(k in s for k in ("国务院", "中共中央", "全国人大", "最高人民", "国家", "部")) else "provincial"
             return "high", QUALITY_TIER_WEIGHTS["high"], norm
-        if _ZH_MUNICIPAL_RE.search(probe):
+        if _ZH_MUNICIPAL_RE.search(s):
             return "medium", QUALITY_TIER_WEIGHTS["medium"], "municipal"
+        return None
+
+    # Always classify explicit issuer_name FIRST so mentions of grassroots bodies in body text never downgrade a central ministry!
+    if issuer_str:
+        hit = _match_zh_authority(issuer_str)
+        if hit is not None:
+            return hit
+    hit_title = _match_zh_authority(title)
+    if hit_title is not None:
+        return hit_title
+    hit_probe = _match_zh_authority(probe)
+    if hit_probe is not None:
+        return hit_probe
     return "medium", QUALITY_TIER_WEIGHTS["medium"], lvl or "standard"
 
 
@@ -388,11 +417,27 @@ def ingest_document(
     notes: str = "",
     allow_update: bool = False,
     custom_genre_rules: list[dict[str, str]] | None = None,
+    custom_tier_rules: list[dict[str, str]] | None = None,
     extra_drop_patterns: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Ingest a real document into the 4-pool conveyor with pool-boundary protection, SHA256 dedup & portable paths."""
+    """Ingest a real document into the 4-pool conveyor with canonical doc_id & pool-boundary protection."""
     if pool not in POOL_INDEX:
         raise ValueError(f"Invalid pool '{pool}'; expected one of {POOL_ORDER}")
+    clean_doc_id = (doc_id or "").strip()
+    if (
+        not clean_doc_id
+        or "/" in clean_doc_id
+        or "\\" in clean_doc_id
+        or clean_doc_id in (".", "..")
+        or ".." in clean_doc_id
+    ):
+        raise ValueError(f"Invalid doc_id '{doc_id}': path separators and relative traversal segments are forbidden.")
+    _, docs_dir = conveyor_paths(state_dir)
+    target_doc_file = (docs_dir / f"{clean_doc_id}.txt").resolve()
+    if target_doc_file.parent != docs_dir.resolve():
+        raise ValueError(f"Invalid doc_id '{doc_id}': resolved path escapes conveyor/docs/ directory.")
+    doc_id = clean_doc_id
+
     cleaned = clean_document_text(raw_text, extra_drop_patterns=extra_drop_patterns) if strip_chrome else raw_text.strip()
     resolved_genre = infer_genre(title, cleaned, hint=genre, custom_rules=custom_genre_rules)
     screen = screen_document_cleanliness(
@@ -408,6 +453,13 @@ def ingest_document(
     idx = load_conveyor_index(state_dir)
     docs = idx.setdefault("docs", {})
     existing_rec = docs.get(doc_id)
+    if existing_rec is None:
+        # Also verify no differently spelled existing doc_id resolves to the identical file path!
+        for ex_id, ex in docs.items():
+            if ex.get("text_file") and _resolve_conveyor_text_file(state_dir, ex["text_file"]) == target_doc_file:
+                existing_rec = ex
+                doc_id = ex_id
+                break
     if existing_rec is not None:
         if not allow_update:
             return {
@@ -434,11 +486,11 @@ def ingest_document(
         title=title,
         text=cleaned,
         explicit_tier=quality_tier,
+        custom_tier_rules=custom_tier_rules,
     )
     chars = len(cleaned)
     len_bucket = classify_length_bucket(chars)
 
-    _, docs_dir = conveyor_paths(state_dir)
     docs_dir.mkdir(parents=True, exist_ok=True)
     doc_file = docs_dir / f"{doc_id}.txt"
     doc_file.write_text(cleaned + "\n", encoding="utf-8")

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import filecmp
+import fnmatch
 import json
 from pathlib import Path
 import shutil
@@ -22,15 +23,49 @@ _SKIP_DIRS = {
     ".venv",
     "venv",
 }
-_DEFAULT_EXAM_REL_EXCLUDES = ("eval/review", "eval/runs", "calibration", "holdouts")
-_EXAM_MARKER_FILES = {"ground_truth.json", "verdicts.jsonl", "open_verdicts.jsonl", "certified_reviewers.json"}
+_DEFAULT_EXAM_REL_EXCLUDES = ("eval/review", "eval/runs", "calibration", "holdouts", "packets")
+_EXAM_DIR_SEGMENTS = {"calibration", "holdouts", "packets"}
+_EXAM_MARKER_FILES = {
+    "ground_truth.json",
+    "verdicts.jsonl",
+    "open_verdicts.jsonl",
+    "certified_reviewers.json",
+    "answer_key.json",
+    "ab_answer_key.json",
+    "gvg_answer_key.json",
+    "calibration_key.json",
+    "audit_meta.json",
+    "extract_meta.json",
+    "packet_ref.json",
+    "packet_index.json",
+}
+_EXAM_FILE_GLOBS = (
+    "ground_truth*.json",
+    "cal_val*.json",
+    "cal_dev*.json",
+    "eval_batch*.json",
+    "holdout*.json",
+    "*answer_key*.json",
+)
+
+
+def _is_exam_filename(name: str) -> bool:
+    if name in _EXAM_MARKER_FILES:
+        return True
+    low = name.lower()
+    return any(fnmatch.fnmatch(low, pat) for pat in _EXAM_FILE_GLOBS)
 
 
 def _is_excluded_rel(rel_posix: str, extra_excludes: tuple[str, ...]) -> bool:
     norm = rel_posix.strip("/")
+    parts = norm.split("/") if norm else []
+    if any(p in _SKIP_DIRS or p in _EXAM_DIR_SEGMENTS for p in parts):
+        return True
     for ex in extra_excludes:
         ex_norm = ex.strip("/")
-        if ex_norm and (norm == ex_norm or norm.startswith(ex_norm + "/")):
+        if not ex_norm:
+            continue
+        if norm == ex_norm or norm.startswith(ex_norm + "/") or f"/{ex_norm}/" in f"/{norm}/" or norm.endswith("/" + ex_norm):
             return True
     return False
 
@@ -40,6 +75,33 @@ def _dir_contains_exam_markers(path: Path) -> bool:
         return any((path / m).is_file() for m in _EXAM_MARKER_FILES)
     except Exception:
         return False
+
+
+def _assert_no_symlink_escape(dst: Path, root: Path) -> None:
+    """Verify every ancestor component between root and dst is contained inside root with no escaping symlink."""
+    root_res = root.resolve()
+    rel = dst.relative_to(root)
+    cur = root
+    for part in rel.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"Refusing to write through symlink inside target repository: {cur}")
+        if cur.exists() and not _is_within(cur, root_res):
+            raise ValueError(f"Path escapes target repository boundary: {cur}")
+    if not _is_within(dst.parent, root_res):
+        raise ValueError(f"Destination escapes target repository boundary: {dst}")
+
+
+def max_tree_mtime_ns(root: Path) -> int:
+    """Return maximum st_mtime_ns across all non-skipped regular files under root."""
+    mx = 0
+    for rel in _collect_rel_files(root):
+        fp = root / rel
+        try:
+            mx = max(mx, fp.lstat().st_mtime_ns)
+        except OSError:
+            pass
+    return mx
 
 
 def _is_within(path: Path, root: Path) -> bool:
@@ -79,6 +141,10 @@ def _copy_skill_tree(
                     skipped_symlinks.append(rel_posix)
                     continue
                 resolved = item.resolve()
+                res_rel = resolved.relative_to(src_root).as_posix()
+                if _is_excluded_rel(res_rel, exclude_paths) or _is_exam_filename(resolved.name):
+                    excluded_exam_dirs.append(rel_posix)
+                    continue
                 if resolved.is_dir():
                     if _dir_contains_exam_markers(resolved):
                         excluded_exam_dirs.append(rel_posix)
@@ -93,7 +159,7 @@ def _copy_skill_tree(
                     continue
                 _walk(item, target)
             elif item.is_file():
-                if item.name in _EXAM_MARKER_FILES:
+                if _is_exam_filename(item.name):
                     excluded_exam_dirs.append(rel_posix)
                     continue
                 shutil.copy2(item, target)
@@ -134,27 +200,58 @@ def _export_git_ref_tree(
                 shutil.rmtree(p, ignore_errors=True)
             else:
                 p.unlink(missing_ok=True)
-    # Also strip any nested directories carrying exam answer-key markers
-    for m_name in _EXAM_MARKER_FILES:
-        for hit in list(dst.rglob(m_name)):
-            if hit.is_file():
-                rel_p = hit.parent.relative_to(dst).as_posix()
-                if rel_p != ".":
-                    excluded.append(rel_p)
-                    shutil.rmtree(hit.parent, ignore_errors=True)
-                else:
-                    excluded.append(m_name)
-                    hit.unlink(missing_ok=True)
+    # Strip excluded directories, nested exam paths, and exam-pattern files anywhere in exported tree
+    for p in sorted(list(dst.rglob("*")), key=lambda x: len(x.parts), reverse=True):
+        if not p.exists() and not p.is_symlink():
+            continue
+        rel_p = p.relative_to(dst).as_posix()
+        if p.is_symlink():
+            if not p.exists() or not _is_within(p, dst):
+                p.unlink(missing_ok=True)
+                excluded.append(rel_p)
+                continue
+            t_rel = p.resolve().relative_to(dst).as_posix()
+            if _is_excluded_rel(t_rel, exclude_paths) or _is_exam_filename(p.resolve().name):
+                p.unlink(missing_ok=True)
+                excluded.append(rel_p)
+                continue
+        if _is_excluded_rel(rel_p, exclude_paths):
+            excluded.append(rel_p)
+            if p.is_dir():
+                shutil.rmtree(p, ignore_errors=True)
+            else:
+                p.unlink(missing_ok=True)
+        elif p.is_file() and _is_exam_filename(p.name):
+            excluded.append(rel_p)
+            p.unlink(missing_ok=True)
     return True, sorted(set(excluded))
 
 
+def _find_external_symlinks(root: Path) -> list[str]:
+    """Detect any symlink under root pointing outside root or dangling."""
+    root_res = root.resolve()
+    bad: list[str] = []
+    for p in root.rglob("*"):
+        if not p.is_symlink():
+            continue
+        rel_parts = p.relative_to(root).parts
+        if any(part in _SKIP_DIRS for part in rel_parts):
+            continue
+        if not p.exists() or not _is_within(p, root_res):
+            bad.append(p.relative_to(root).as_posix())
+    return sorted(bad)
+
+
 def compute_tree_hash(root: Path) -> str:
-    """Compute a deterministic SHA-256 hash over all non-skipped files in a sandbox directory."""
+    """Compute a deterministic SHA-256 hash over all non-skipped regular files in a sandbox directory."""
     parts: list[str] = []
     for rel in sorted(_collect_rel_files(root)):
         fp = root / rel
-        digest = sha256_text(fp.read_bytes().decode("latin1"))
-        parts.append(f"{rel}:{digest}")
+        if fp.is_symlink():
+            parts.append(f"{rel}:SYMLINK:{fp.readlink()}")
+        else:
+            digest = sha256_text(fp.read_bytes().decode("latin1"))
+            parts.append(f"{rel}:{digest}")
     return sha256_text("\n".join(parts))
 
 
@@ -164,20 +261,60 @@ def record_sandbox_evaluation(
     kind: str,
     run_id: str,
     passed: bool,
+    expected_target: Path | None = None,
+    bound_tree_sha256: str = "",
+    bound_sandbox_dir: str = "",
+    packet_created_at_ns: int = 0,
+    require_export_binding: bool = True,
     details: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Bind an evaluation outcome to arm_b_candidate's exact current content tree hash in sandbox_meta.json."""
+    """Bind an evaluation outcome to arm_b_candidate's exact snapshot, rejecting target/pre-import mutation drift."""
     sb = sandbox_dir.expanduser().resolve()
     meta_path = sb / "sandbox_meta.json"
     if not meta_path.is_file():
         raise FileNotFoundError(f"Sandbox metadata not found: {meta_path}")
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    sb_target = Path(meta["target_repo"]).expanduser().resolve()
+    if expected_target is not None and expected_target.expanduser().resolve() != sb_target:
+        raise ValueError(
+            f"Sandbox target mismatch on {kind} import: target is '{expected_target.expanduser().resolve()}', "
+            f"but sandbox belongs to '{sb_target}'."
+        )
+    if bound_sandbox_dir:
+        bound_sb = Path(bound_sandbox_dir).expanduser().resolve()
+        if bound_sb != sb:
+            raise ValueError(
+                f"Sandbox directory mismatch on {kind} import: packet was exported for '{bound_sb}', "
+                f"cannot certify different sandbox '{sb}'."
+            )
     arm_b = Path(meta["arm_b_dir"])
+    ext_links = _find_external_symlinks(arm_b)
+    if ext_links:
+        raise ValueError(f"Refusing to certify sandbox with external/dangling symlinks in arm_b_candidate: {ext_links}")
+    if require_export_binding and not bound_tree_sha256:
+        raise ValueError(
+            f"Refusing to certify sandbox on {kind} import: packet was not bound to --sandbox at draft-import or export time. "
+            "Pass --sandbox during draft-import and/or export so arm_b_candidate's exact snapshot hash is locked before judging."
+        )
+    cur_hash = compute_tree_hash(arm_b)
+    if bound_tree_sha256 and bound_tree_sha256 != cur_hash:
+        raise ValueError(
+            f"Sandbox arm_b_candidate was modified AFTER evaluation export/drafting "
+            f"(exported hash {bound_tree_sha256[:12]} != current {cur_hash[:12]}). Re-evaluate before recording."
+        )
+    if packet_created_at_ns > 0:
+        cur_mtime = max_tree_mtime_ns(arm_b)
+        if cur_mtime > packet_created_at_ns:
+            raise ValueError(
+                "Sandbox arm_b_candidate has files modified AFTER the evaluation packet was exported. "
+                "Re-draft and re-evaluate the updated candidate before stamping."
+            )
     rec = {
         "kind": kind,
         "run_id": run_id,
         "passed": bool(passed),
-        "arm_b_tree_sha256": compute_tree_hash(arm_b),
+        "arm_b_tree_sha256": cur_hash,
+        "bound_at_export": bool(bound_tree_sha256),
         "recorded_at": utc_now_iso(),
         "details": details or {},
     }
@@ -265,13 +402,19 @@ def create_sandbox(
 
 def _collect_rel_files(root: Path) -> set[str]:
     out: set[str] = set()
+    root_res = root.resolve()
     for p in root.rglob("*"):
-        if not p.is_file():
-            continue
         rel_parts = p.relative_to(root).parts
         if any(part in _SKIP_DIRS for part in rel_parts) or p.name == ".DS_Store":
             continue
-        out.add(p.relative_to(root).as_posix())
+        if p.is_symlink():
+            if not p.exists() or not _is_within(p, root_res):
+                continue
+            if p.resolve().is_file():
+                out.add(p.relative_to(root).as_posix())
+            continue
+        if p.is_file():
+            out.add(p.relative_to(root).as_posix())
     return out
 
 
@@ -303,8 +446,15 @@ def diff_sandbox(sandbox_dir: Path, cfg: dict[str, Any] | None = None) -> dict[s
                 "candidate_budget_passed": bb["passed"],
                 "candidate_violations": bb["violations"],
             }
-        except Exception:
-            budget_delta = None
+        except Exception as exc:
+            # Never turn a broken candidate (e.g. deleted SKILL.md entry file) into budget_delta=None!
+            budget_delta = {
+                "baseline_total_chars": None,
+                "candidate_total_chars": None,
+                "delta_chars": None,
+                "candidate_budget_passed": False,
+                "candidate_violations": [f"BUDGET_CHECK_ERROR: {exc}"],
+            }
 
     return {
         "sandbox_dir": str(sb),
@@ -338,11 +488,21 @@ def promote_sandbox(
     arm_a = Path(meta["arm_a_dir"])
     arm_b = Path(meta["arm_b_dir"])
 
+    ext_links = _find_external_symlinks(arm_b)
+    if ext_links:
+        raise ValueError(f"Promotion refused: arm_b_candidate contains external/dangling symlinks: {ext_links}")
+
     d = diff_sandbox(sb, cfg=cfg)
     cur_hash = compute_tree_hash(arm_b)
     all_evals = list(meta.get("evaluations") or [])
     matching_evals = [e for e in all_evals if e.get("arm_b_tree_sha256") == cur_hash]
-    passing_evals = [e for e in matching_evals if e.get("passed") is True]
+    # Enforce latest-per-gate policy: a superseded earlier pass NEVER overrides a later failure on the same snapshot!
+    latest_by_kind: dict[str, dict[str, Any]] = {}
+    for ev in matching_evals:
+        k = str(ev.get("kind") or "unknown")
+        latest_by_kind[k] = ev
+    passing_evals = [ev for ev in latest_by_kind.values() if ev.get("passed") is True]
+    failing_evals = [ev for ev in latest_by_kind.values() if ev.get("passed") is not True]
 
     if not allow_unverified:
         if not all_evals:
@@ -356,15 +516,17 @@ def promote_sandbox(
                 "Promotion refused: arm_b_candidate was modified AFTER its last recorded evaluation "
                 f"(current tree hash {cur_hash[:12]} does not match any evaluated snapshot). Re-verify before promoting."
             )
-        if not passing_evals:
+        if failing_evals:
             raise ValueError(
-                "Promotion refused: candidate snapshot failed its verification gate(s): "
-                + ", ".join(f"{e.get('kind')}:{e.get('run_id')}" for e in matching_evals)
+                "Promotion refused: candidate snapshot has failing latest verification gate(s): "
+                + ", ".join(f"{e.get('kind')}:{e.get('run_id')}" for e in failing_evals)
             )
+        if not passing_evals:
+            raise ValueError("Promotion refused: zero passing verification gates on current snapshot.")
         b_delta = d.get("budget_delta")
         if b_delta and b_delta.get("candidate_budget_passed") is False:
             raise ValueError(
-                f"Promotion refused: candidate exceeded rule character budget ({b_delta.get('candidate_violations')})."
+                f"Promotion refused: candidate failed rule character budget ({b_delta.get('candidate_violations')})."
             )
 
     conflicts: list[str] = []
@@ -385,17 +547,23 @@ def promote_sandbox(
             "(review changes or pass --force to overwrite)"
         )
 
+    # Pre-check symlink containment across all destination paths & ancestor directories before modifying disk
+    for rel in d["added"] + d["modified"] + d["deleted"]:
+        _assert_no_symlink_escape(target / rel, target)
+
     if not dry_run:
         for rel in d["added"] + d["modified"]:
             src = arm_b / rel
             dst = target / rel
+            if src.is_symlink() and (not src.exists() or not _is_within(src, arm_b)):
+                raise ValueError(f"Refusing to promote external symlink: {rel}")
             dst.parent.mkdir(parents=True, exist_ok=True)
-            if dst.is_symlink():
-                dst.unlink()
+            _assert_no_symlink_escape(dst, target)
             shutil.copy2(src, dst)
         for rel in d["deleted"]:
             dst = target / rel
-            if dst.is_symlink() or dst.is_file():
+            _assert_no_symlink_escape(dst, target)
+            if dst.is_file():
                 dst.unlink()
 
     status_lbl = "DRY_RUN" if dry_run else ("PROMOTED_UNVERIFIED" if (allow_unverified and not passing_evals) else "PROMOTED")

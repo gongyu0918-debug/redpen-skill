@@ -298,8 +298,8 @@ def build_status_report(
                 next_commands.append(
                     {
                         "track": "outer_loop_health",
-                        "title": "Run Gold-vs-Gold anti-bias check for all Turing judges",
-                        "command": f"{cli_prefix} reconstruct gvg-export --pools calibrate,retired --max-pairs 6 --shard-size 4 --out-dir /tmp/redpen_gvg",
+                        "title": "Run Gold-vs-Gold anti-bias check for all Turing judges (use a neutral output path)",
+                        "command": f"{cli_prefix} reconstruct gvg-export --pools calibrate,retired --max-pairs 4 --shard-size 4 --out-dir /tmp/redpen_pair_check",
                     }
                 )
             else:
@@ -334,14 +334,14 @@ def build_status_report(
                     {
                         "track": "inner_loop_sandbox",
                         "title": f"Run sharded dual-channel blind audit on {drafts_cases} drafted cases",
-                        "command": f"{cli_prefix} audit-export --drafts-json {shlex.quote(str(drafts_path))} --dataset {shlex.quote(str(holdout_path))} --shard-size 5 --out-dir /tmp/redpen_audit",
+                        "command": f"{cli_prefix} audit-export --drafts-json {shlex.quote(str(drafts_path))} --dataset {shlex.quote(str(holdout_path))} --sandbox /tmp/redpen_sandbox --shard-size 5 --out-dir /tmp/redpen_audit",
                     }
                 )
                 next_commands.append(
                     {
                         "track": "inner_loop_sandbox",
-                        "title": "Run Paired Turing and AB/BA comparison (bind --sandbox before promoting)",
-                        "command": f"{cli_prefix} reconstruct ab-export --dataset {shlex.quote(str(holdout_path))} --drafts-json {shlex.quote(str(drafts_path))} --shard-size 4 --out-dir /tmp/redpen_ab",
+                        "title": "Run Paired Turing and AB/BA comparison (lock --sandbox on export & import before promoting)",
+                        "command": f"{cli_prefix} reconstruct ab-export --dataset {shlex.quote(str(holdout_path))} --drafts-json {shlex.quote(str(drafts_path))} --sandbox /tmp/redpen_sandbox --shard-size 4 --out-dir /tmp/redpen_ab",
                     }
                 )
         next_commands.append(

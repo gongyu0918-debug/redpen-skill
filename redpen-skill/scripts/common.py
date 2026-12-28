@@ -94,6 +94,44 @@ def is_retest_run_id(run_id: str) -> bool:
     return bool(_RETEST_TOKEN_RE.search(run_id or ""))
 
 
+_PLACEHOLDER_EVIDENCE = {
+    "ok", "okay", "n/a", "na", "none", "null", "nil", "tbd", "todo",
+    "pass", "fail", "good", "bad", "same", "unsure", "tie", "yes", "no",
+}
+_MEANINGFUL_CHAR_RE = re.compile(r"[A-Za-z0-9\u4e00-\u9fff]")
+
+
+def is_substantive_text(val: Any, *, min_chars: int = 4, min_cjk: int = 2) -> tuple[bool, str]:
+    """Require a genuine str with real alphanumeric/CJK content (rejects non-strings, placeholders like '...'/'ok'/'N/A')."""
+    if not isinstance(val, str):
+        return False, ""
+    s = val.strip()
+    if not s or s.lower() in _PLACEHOLDER_EVIDENCE:
+        return False, ""
+    cjk_n = len(re.findall(r"[\u4e00-\u9fff]", s))
+    alnum_n = len(_MEANINGFUL_CHAR_RE.findall(s))
+    if cjk_n >= min_cjk:
+        return True, s
+    if alnum_n >= min_chars:
+        return True, s
+    return False, ""
+
+
+def parse_bool_strict(val: Any, *, default: bool = False) -> bool:
+    """Safely parse boolean flags without Python's bool('false') == True trap."""
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return bool(val)
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in ("true", "1", "yes", "y"):
+            return True
+        if low in ("false", "0", "no", "n", ""):
+            return False
+    return default
+
+
 def sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 

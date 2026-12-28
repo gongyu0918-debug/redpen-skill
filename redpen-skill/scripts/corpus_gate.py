@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import Counter
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -15,7 +16,7 @@ DEFAULT_PUBLIC_GENRE_TOKENS = ("公示", "通告", "公告", "答复", "公开",
 
 
 def _linter_supports_flag(linter_script: Path, flag: str) -> bool:
-    """Safely check once via --help whether the target linter accepts a flag (e.g. --public)."""
+    """Safely check once via --help whether the target linter accepts the exact flag token (e.g. --public, not --public-mode)."""
     if not flag or not flag.strip():
         return False
     try:
@@ -26,7 +27,8 @@ def _linter_supports_flag(linter_script: Path, flag: str) -> bool:
             encoding="utf-8",
             timeout=10,
         )
-        return flag in ((proc.stdout or "") + "\n" + (proc.stderr or ""))
+        help_txt = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        return bool(re.search(rf"(?<![\w-]){re.escape(flag.strip())}(?![\w-])", help_txt))
     except Exception:
         return False
 
@@ -51,6 +53,9 @@ def run_corpus_gate(
     linter_script: Path,
     corpus_dir: Path,
     extra_args: list[str] | None = None,
+    auto_public_flag: bool = True,
+    public_flag: str = "--public",
+    public_genre_tokens: tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     """Run deterministic linter across authoritative real-doc corpus and verify zero H+M regression."""
     corpus_dir = corpus_dir.expanduser().resolve()
@@ -58,10 +63,24 @@ def run_corpus_gate(
     ceiling = int(manifest.get("baseline_hm_ceiling", 0))
     sev_counts: Counter[str] = Counter()
     regressions: list[dict[str, Any]] = []
+    pub_tokens = tuple(public_genre_tokens) if public_genre_tokens else DEFAULT_PUBLIC_GENRE_TOKENS
+    can_auto_public = bool(auto_public_flag and public_flag and _linter_supports_flag(linter_script, public_flag))
 
     for entry in manifest.get("docs") or []:
         p = corpus_dir / entry["rel_path"]
-        findings = _run_linter(linter_script, p, extra_args=extra_args)
+        doc_args = list(extra_args or [])
+        genre_low = str(entry.get("genre") or "").lower()
+        eid_low = str(entry.get("id") or "").lower()
+        if (
+            can_auto_public
+            and public_flag not in doc_args
+            and (
+                bool(entry.get("is_public"))
+                or any(tok.lower() in genre_low or tok.lower() in eid_low for tok in pub_tokens)
+            )
+        ):
+            doc_args.append(public_flag)
+        findings = _run_linter(linter_script, p, extra_args=doc_args)
         hm = [f for f in findings if f.get("severity") in ("high", "medium")]
         for f in findings:
             sev_counts[str(f.get("severity", "unknown"))] += 1
@@ -122,12 +141,14 @@ def run_script_audit_bench(
             if is_clean:
                 txt = strip_web_chrome(txt)
             doc_args = list(extra_args or [])
+            genre_low = genre.lower()
+            cid_low = cid.lower()
             if (
                 can_auto_public
                 and public_flag not in doc_args
                 and (
                     bool(doc.get("is_public"))
-                    or any(tok in genre or tok in cid.lower() for tok in pub_tokens)
+                    or any(tok.lower() in genre_low or tok.lower() in cid_low for tok in pub_tokens)
                 )
             ):
                 doc_args.append(public_flag)

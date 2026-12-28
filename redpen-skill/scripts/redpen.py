@@ -23,6 +23,7 @@ from calibrator import (  # noqa: E402
 )
 from caliper_health import build_caliper_health_report  # noqa: E402
 from common import (  # noqa: E402
+    canonical_text_hash,
     git_head_short,
     is_calibration_run_dir,
     load_config,
@@ -61,6 +62,7 @@ from reconstruct import (  # noqa: E402
     import_gold_vs_gold_verdicts,
     import_turing_verdicts,
     record_reconstruct_run,
+    resolve_sandbox_binding,
     summarize_reconstruct_runs,
     summarize_turing_runs,
 )
@@ -679,12 +681,31 @@ def cmd_reconstruct(args: argparse.Namespace) -> int:
 
     if args.rec_cmd == "extract-export":
         specs = []
-        for idx, raw in enumerate(args.doc, 1):
+        if getattr(args, "eval_json", ""):
+            ev_p = resolve_cli_input_path(target, state_dir, args.eval_json)
+            ev_obj = json.loads(ev_p.read_text(encoding="utf-8"))
+            ev_rows = ev_obj.get("docs") if isinstance(ev_obj, dict) else (ev_obj if isinstance(ev_obj, list) else [])
+            for idx, item in enumerate(ev_rows, 1):
+                if not isinstance(item, dict):
+                    continue
+                tf = str(item.get("text_file") or item.get("source_file") or "").strip()
+                if not tf:
+                    continue
+                specs.append(
+                    {
+                        "case_id": str(item.get("case_id") or item.get("doc_id") or f"REC_{idx:02d}"),
+                        "genre": str(item.get("genre") or args.default_genre),
+                        "text_file": tf,
+                    }
+                )
+        for idx, raw in enumerate(args.doc or [], len(specs) + 1):
             if ":" in raw and not Path(raw).exists():
                 genre, path = raw.split(":", 1)
             else:
                 genre, path = args.default_genre, raw
             specs.append({"case_id": f"REC_{idx:02d}", "genre": genre, "text_file": path})
+        if not specs:
+            raise ValueError("Provide at least one --doc or a non-empty --eval-json file from conveyor export-eval")
         _print_json(
             export_extract_packet(
                 specs,
@@ -732,6 +753,7 @@ def cmd_reconstruct(args: argparse.Namespace) -> int:
             wall_ov[k_part.strip()] = float(v_part.strip())
         host_tel = Path(args.telemetry_json).expanduser().resolve() if args.telemetry_json else None
         pkt_d = Path(args.packet_dir).expanduser().resolve() if args.packet_dir else None
+        sb_d = Path(args.sandbox).expanduser().resolve() if getattr(args, "sandbox", "") else None
         _print_json(
             import_drafts_bundle(
                 arm_a_paths=a_paths,
@@ -742,6 +764,8 @@ def cmd_reconstruct(args: argparse.Namespace) -> int:
                 wall_sec_overrides=wall_ov or None,
                 state_dir=state_dir,
                 packet_dir=pkt_d,
+                sandbox_dir=sb_d,
+                expected_target=target,
             )
         )
         return 0
@@ -757,6 +781,8 @@ def cmd_reconstruct(args: argparse.Namespace) -> int:
                 max_pairs=args.max_pairs,
                 shard_size=args.shard_size,
                 max_doc_chars=args.max_doc_chars,
+                sandbox_dir=Path(args.sandbox).expanduser().resolve() if getattr(args, "sandbox", "") else None,
+                expected_target=target,
             )
         )
         return 0
@@ -782,6 +808,7 @@ def cmd_reconstruct(args: argparse.Namespace) -> int:
             baseline_ref=args.baseline_ref,
             domain=str(cfg.get("domain") or ""),
             sandbox_dir=Path(args.sandbox).expanduser().resolve() if args.sandbox else None,
+            target_repo=target,
         )
         _print_json(_redact_for_writer("reconstruct", rep) if args.writer_view else rep)
         return 0 if rep["passed"] else 3
@@ -798,6 +825,8 @@ def cmd_reconstruct(args: argparse.Namespace) -> int:
                 max_pairs=args.max_pairs,
                 shard_size=args.shard_size,
                 max_doc_chars=args.max_doc_chars,
+                sandbox_dir=Path(args.sandbox).expanduser().resolve() if getattr(args, "sandbox", "") else None,
+                expected_target=target,
             )
         )
         return 0
@@ -826,6 +855,7 @@ def cmd_reconstruct(args: argparse.Namespace) -> int:
             build_commit=args.build_commit or git_head_short(target),
             run_kind=args.run_kind,
             sandbox_dir=Path(args.sandbox).expanduser().resolve() if args.sandbox else None,
+            target_repo=target,
         )
         _print_json(_redact_for_writer("turing", rep) if args.writer_view else rep)
         return 0
@@ -975,6 +1005,14 @@ def cmd_audit_export(args: argparse.Namespace) -> int:
         else:
             txt = str(val)
         meta = ds_map.get(cid) or {}
+        src_hash = str(meta.get("source_sha256") or "").strip()
+        if not src_hash:
+            if meta.get("reference_text"):
+                src_hash = canonical_text_hash(str(meta["reference_text"]))
+            elif meta.get("source_file") and Path(str(meta["source_file"])).expanduser().is_file():
+                src_hash = canonical_text_hash(Path(str(meta["source_file"])).expanduser().read_text(encoding="utf-8", errors="ignore"))
+            elif meta.get("dirty_brief"):
+                src_hash = canonical_text_hash(str(meta["dirty_brief"]))
         t_entry = (tel_raw or {}).get(cid) if isinstance(tel_raw, dict) else None
         t_arm = (
             t_entry.get(args.arm)
@@ -982,7 +1020,7 @@ def cmd_audit_export(args: argparse.Namespace) -> int:
             else (t_entry if isinstance(t_entry, dict) else {})
         )
         positive_meta[cid] = {
-            "source_sha256": meta.get("source_sha256"),
+            "source_sha256": src_hash or None,
             "must_preserve_facts": meta.get("must_preserve_facts") or [],
             "reference_chars": meta.get("reference_chars"),
             "skill_triggered": t_arm.get("skill_triggered") if isinstance(t_arm, dict) else None,
@@ -991,7 +1029,7 @@ def cmd_audit_export(args: argparse.Namespace) -> int:
         items.append(
             {
                 "case_id": cid,
-                "source_sha256": str(meta.get("source_sha256") or ""),
+                "source_sha256": src_hash,
                 "genre": str(meta.get("genre") or "document"),
                 "text": txt,
                 "source_brief": (str(meta.get("user_prompt", "")) + "\n" + str(meta.get("dirty_brief", ""))).strip(),
@@ -999,6 +1037,14 @@ def cmd_audit_export(args: argparse.Namespace) -> int:
         )
     if not items:
         raise ValueError(f"No drafts found for arm '{args.arm}' in {drafts_path} (missing in: {', '.join(missing_arm[:10])})")
+    sb_p = Path(args.sandbox).expanduser().resolve() if getattr(args, "sandbox", "") else None
+    if sb_p is not None and args.arm != "arm_b":
+        raise ValueError(f"Refusing to bind --sandbox to audit-export of arm='{args.arm}' (must evaluate arm_b).")
+    bound_hash, bound_sb_dir = (
+        resolve_sandbox_binding(drafts_path, sandbox_dir=sb_p, expected_target=target)
+        if args.arm == "arm_b"
+        else ("", "")
+    )
     rep = export_audit_packets(
         target,
         cfg,
@@ -1009,6 +1055,10 @@ def cmd_audit_export(args: argparse.Namespace) -> int:
         latency_records=lat_recs,
         positive_meta=positive_meta,
         shard_size=args.shard_size,
+        sandbox_dir=sb_p,
+        bound_arm_b_tree_sha256=bound_hash,
+        bound_sandbox_dir=bound_sb_dir,
+        arm=args.arm,
     )
     if missing_arm:
         rep["skipped_missing_arm"] = missing_arm
@@ -1086,7 +1136,15 @@ def cmd_visual(args: argparse.Namespace) -> int:
                 extra_font_dirs=extra_fonts or None,
             )
             _print_json(rep)
-            return 0
+            sa = rep.get("structural_audit") or {}
+            rn = rep.get("render") or {}
+            docx_ok = (
+                not rep.get("date_anomalies")
+                and rn.get("cjk_fonts_ok") is not False
+                and (not sa or (sa.get("ok") is not False and sa.get("passed") is not False and sa.get("returncode", 0) == 0))
+                and (not rn or (rn.get("ok") is not False and rn.get("returncode", 0) == 0))
+            )
+            return 0 if docx_ok else 2
         raise ValueError(f"Unsupported artifact type for visual inspect: {art.suffix} (expected .docx or .xlsx)")
 
     cfg = load_config(target, config_path=cfg_p)
@@ -1107,8 +1165,9 @@ def cmd_visual(args: argparse.Namespace) -> int:
         wl = load_watchlist(state_dir / "watchlist.json")
         t_sum = summarize_verdicts(t_rows, rmap, watchlist=wl, governance=cfg["governance"])
         v_sum = summarize_visual_verdicts(v_rows, vrmap)
-        _print_json(merge_text_and_visual_summaries(t_sum, v_sum))
-        return 0
+        rep = merge_text_and_visual_summaries(t_sum, v_sum)
+        _print_json(rep)
+        return 0 if rep["overall_release_ready"] else 2
 
     rows = load_validated_visual_verdicts(
         Path(args.jsonl).expanduser().resolve(), vrmap, require_provenance=not args.allow_legacy
@@ -1143,7 +1202,11 @@ def cmd_corpus_gate(args: argparse.Namespace) -> int:
             first_l = legacy_linters[0]
             linter_raw = first_l.get("script") if isinstance(first_l, dict) else str(first_l)
         elif isinstance(legacy_linters, dict):
-            linter_raw = legacy_linters.get("linter_script") or legacy_linters.get("script")
+            linter_raw = (
+                legacy_linters.get("linter_script")
+                or legacy_linters.get("script")
+                or next((v for v in legacy_linters.values() if isinstance(v, str) and v.strip()), None)
+            )
     if not linter_raw:
         raise ValueError("Missing --linter or deterministic.linter_script in config.json")
     linter_p = resolve_cli_input_path(target, state_dir, str(linter_raw))
@@ -1166,10 +1229,14 @@ def cmd_corpus_gate(args: argparse.Namespace) -> int:
         cdir_raw = args.corpus_dir or (cfg.get("external_anchors") or {}).get("authoritative_corpus_dir")
         if not cdir_raw:
             raise ValueError("Missing --corpus-dir or external_anchors.authoritative_corpus_dir in config.json")
+        pub_tokens = det_cfg.get("public_genre_tokens")
         rep = run_corpus_gate(
             linter_script=linter_p,
             corpus_dir=resolve_cli_input_path(target, state_dir, cdir_raw),
             extra_args=extra,
+            auto_public_flag=bool(det_cfg.get("auto_public_flag", True)),
+            public_flag=str(det_cfg.get("public_flag", "--public")),
+            public_genre_tokens=tuple(pub_tokens) if pub_tokens else None,
         )
     _print_json(rep)
     return 0 if rep["passed"] else 2
@@ -1200,6 +1267,7 @@ def cmd_conveyor(args: argparse.Namespace) -> int:
             notes=args.notes,
             allow_update=bool(getattr(args, "allow_update", False)),
             custom_genre_rules=conv_cfg.get("genre_rules"),
+            custom_tier_rules=conv_cfg.get("tier_rules"),
             extra_drop_patterns=conv_cfg.get("portal_drop_patterns"),
         )
         _print_json(rep)
@@ -1303,7 +1371,11 @@ def cmd_caliper_health(args: argparse.Namespace) -> int:
         active_rv = str(load_rubric(target, cfg).get("rubric_version") or "")
     except Exception:
         active_rv = str((cfg.get("rubric") or {}).get("active_version") or "")
-    out_dir = Path(args.out_dir).expanduser().resolve() if args.out_dir else (state_dir / "health")
+    out_dir = (
+        Path(args.out_dir).expanduser().resolve()
+        if args.out_dir
+        else ((state_dir / "health") if getattr(args, "write", False) else None)
+    )
     rep = build_caliper_health_report(
         state_dir,
         rubric_version=active_rv,
@@ -1415,7 +1487,8 @@ def build_parser() -> argparse.ArgumentParser:
     rsub = p_rc.add_subparsers(dest="rec_cmd", required=True)
 
     pr_eexp = rsub.add_parser("extract-export", help="Export full source docs in shards for host dirty-brief extraction")
-    pr_eexp.add_argument("--doc", action="append", required=True, help="genre:path or path")
+    pr_eexp.add_argument("--doc", action="append", default=[], help="genre:path or path (repeatable)")
+    pr_eexp.add_argument("--eval-json", default="", help="Optional JSON exported by `conveyor export-eval --out ...`")
     pr_eexp.add_argument("--default-genre", default="document")
     pr_eexp.add_argument("--out-dir", required=True)
     pr_eexp.add_argument("--shard-size", type=int, default=4)
@@ -1442,6 +1515,7 @@ def build_parser() -> argparse.ArgumentParser:
     pr_dimp.add_argument("--telemetry-json", default="", help="Optional host-measured telemetry.json for verified provenance")
     pr_dimp.add_argument("--wall-sec", action="append", default=[], help="Repeatable host-measured wall time: case_id=sec or arm_a:case_id=sec")
     pr_dimp.add_argument("--packet-dir", default="", help="Optional draft packet dir to mark complete")
+    pr_dimp.add_argument("--sandbox", default="", help="Optional sandbox dir to bind arm_b_candidate snapshot hash into telemetry.json")
     pr_dimp.set_defaults(func=cmd_reconstruct)
 
     pr_abexp = rsub.add_parser("ab-export", help="Export sharded AB/BA swapped pairwise packet for host-model judging")
@@ -1451,6 +1525,7 @@ def build_parser() -> argparse.ArgumentParser:
     pr_abexp.add_argument("--max-pairs", type=int, default=0)
     pr_abexp.add_argument("--shard-size", type=int, default=4)
     pr_abexp.add_argument("--max-doc-chars", type=int, default=0)
+    pr_abexp.add_argument("--sandbox", default="", help="Optional sandbox dir to lock arm_b_candidate snapshot hash before judging")
     pr_abexp.set_defaults(func=cmd_reconstruct)
 
     pr_abimp = rsub.add_parser("ab-import", help="Import AB/BA verdicts (merging shards per judge) and compute cluster-bootstrapped 95%% CI")
@@ -1475,6 +1550,7 @@ def build_parser() -> argparse.ArgumentParser:
     pr_texp.add_argument("--max-pairs", type=int, default=0)
     pr_texp.add_argument("--shard-size", type=int, default=4)
     pr_texp.add_argument("--max-doc-chars", type=int, default=0)
+    pr_texp.add_argument("--sandbox", default="", help="Optional sandbox dir to lock arm_b_candidate snapshot hash before judging")
     pr_texp.set_defaults(func=cmd_reconstruct)
 
     pr_timp = rsub.add_parser("turing-import", help="Import host Turing verdicts (merging shards per judge) and harvest non-carrier clues")
@@ -1536,7 +1612,7 @@ def build_parser() -> argparse.ArgumentParser:
     pc_exp.add_argument("--open-persona", default="", choices=["", "strict_recipient", "strict_academic", "strict_editor"])
     pc_exp.add_argument("--split", default="all", choices=["dev", "val", "all"])
     pc_exp.add_argument("--shard-size", type=int, default=5)
-    pc_exp.add_argument("--seed", type=int, default=42)
+    pc_exp.add_argument("--seed", type=int, default=0, help="0 = OS cryptographic entropy (default)")
     pc_exp.set_defaults(func=cmd_calibrate)
 
     pc_imp = csub.add_parser("import", help="Import calibration verdicts (merging shards per judge) and score weighted FPR/Recall")
@@ -1557,6 +1633,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_aexp.add_argument("--open-persona", default="", choices=["", "strict_recipient", "strict_academic", "strict_editor"])
     p_aexp.add_argument("--rubric", default=None)
     p_aexp.add_argument("--shard-size", type=int, default=5)
+    p_aexp.add_argument("--sandbox", default="", help="Optional sandbox dir to lock arm_b_candidate snapshot hash before judging")
     p_aexp.add_argument("--out-dir", required=True)
     p_aexp.set_defaults(func=cmd_audit_export)
 
@@ -1674,8 +1751,9 @@ def build_parser() -> argparse.ArgumentParser:
     psb_x.add_argument("--sandbox", required=True)
     psb_x.set_defaults(func=cmd_sandbox)
 
-    p_ch = sub.add_parser("caliper-health", help="Build unified outer-loop Caliper Health Scorecard (JSON + Markdown)")
+    p_ch = sub.add_parser("caliper-health", help="Build unified outer-loop Caliper Health Scorecard (read-only unless --write or --out-dir is passed)")
     p_ch.add_argument("--out-dir", default="")
+    p_ch.add_argument("--write", action="store_true", help="Write caliper_health.json and caliper_health.md into <STATE_DIR>/health/")
     p_ch.add_argument("--markdown", action="store_true")
     p_ch.set_defaults(func=cmd_caliper_health)
 
