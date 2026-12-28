@@ -37,8 +37,12 @@ _FACT_NUM_RE = re.compile(
 )
 _FACT_DOCNO_RE = re.compile(r"〔20\d{2}〕\d+号")
 _FACT_ZH_DATE_RE = re.compile(r"(?:20\d{2}年)?\d{1,2}月\d{1,2}日|20\d{2}年\d{1,2}月")
-_FACT_ZH_SCALE_UNIT_RE = re.compile(r"(?<![0-9.])(?:-)?\d+(?:\.\d+)?(?:万元|亿元|千元|万余元|亿余元)")
-_FACT_ZH_UNIT_NUM_RE = re.compile(r"(?<![0-9.\-])\d(?:元|天|日|个月|年|人|名|家|个|项|次|倍)")
+_FACT_ZH_SCALE_UNIT_RE = re.compile(
+    r"(?<![0-9.])(?:-)?\d+(?:\.\d+)?(?:万元|亿元|千元|万余元|亿余元|万人|千人|亿人|万户|万家|万亩|万吨|万个|万项|万次)"
+)
+_FACT_ZH_UNIT_NUM_RE = re.compile(
+    r"(?<![0-9.])(?:-)?\d+(?:\.\d+)?(?:元|天|日|个月|年|人|名|家|个|项|次|倍|户|亩|吨)"
+)
 _FACT_QUOTED_RE = re.compile(r"《([^》]{2,30})》|“([^”]{2,24})”|「([^」]{2,24})」")
 _FACT_LATIN_RE = re.compile(r"[A-Za-z][A-Za-z0-9_#./-]{3,}")
 _FACT_CJK_META_PREFIX_RE = re.compile(
@@ -228,8 +232,8 @@ def _fact_token_recall(draft: str, must_preserve_facts: list[str]) -> float | No
     """Measure retention of critical numbers, signed quantities, scale units, dates, docnos & org entities (CJK + EN safe)."""
     if not must_preserve_facts:
         return None
-    # Normalize Unicode minus (− U+2212), en-dash (– U+2013), fullwidth minus (－ U+FF0D), and Chinese '负' before digits to ASCII '-'
-    draft_raw = re.sub(r"(?:[\u2212\u2013\uff0d]|负)(?=\d)", "-", draft or "")
+    # Normalize Unicode minus (− U+2212), en-dash (– U+2013), fullwidth minus (－ U+FF0D), and Chinese '负' (+ optional whitespace) before digits to ASCII '-'
+    draft_raw = re.sub(r"(?:[\u2212\u2013\uff0d]|负)\s*(?=\d)", "-", draft or "")
     draft_low = draft_raw.lower()
     # Comma-normalize numbers even when directly followed by CJK units (e.g. '1,200万元' -> '1200万元')
     draft_nocomma = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", draft_low)
@@ -245,7 +249,7 @@ def _fact_token_recall(draft: str, must_preserve_facts: list[str]) -> float | No
     checks: list[tuple[str, str]] = []
     seen: set[str] = set()
     for raw_f in must_preserve_facts:
-        s = re.sub(r"(?:[\u2212\u2013\uff0d]|负)(?=\d)", "-", str(raw_f or "").strip())
+        s = re.sub(r"(?:[\u2212\u2013\uff0d]|负)\s*(?=\d)", "-", str(raw_f or "").strip())
         if not s:
             continue
         s_nocomma = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", s)
@@ -280,7 +284,7 @@ def _fact_token_recall(draft: str, must_preserve_facts: list[str]) -> float | No
         for un_s in _FACT_ZH_UNIT_NUM_RE.findall(s_for_small_units):
             if un_s not in seen:
                 seen.add(un_s)
-                checks.append(("exact_num_unit", un_s))
+                checks.append(("num_with_unit", un_s))
             for un in _FACT_NUM_RE.findall(un_s):
                 unit_covered_nums.add(un.lower())
             entry_anchored = True
@@ -359,6 +363,19 @@ def _fact_token_recall(draft: str, must_preserve_facts: list[str]) -> float | No
         elif kind == "exact_num_unit":
             if re.search(rf"(?<![0-9.])(?<!(?<!\d)-){re.escape(tok.lower())}", draft_nocomma):
                 hits += 1
+        elif kind == "num_with_unit":
+            if re.search(rf"(?<![0-9.])(?<!(?<!\d)-){re.escape(tok.lower())}", draft_nocomma):
+                hits += 1
+            else:
+                # Allow table-style bare numbers (e.g. header '元/升' + cell '7.24') ONLY when unit appears in doc AND number has NO conflicting CJK unit/scale suffix!
+                m_nu = re.match(r"^(-?\d+(?:\.\d+)?)(.+)$", tok.lower())
+                if m_nu:
+                    num_part, unit_part = m_nu.group(1), m_nu.group(2)
+                    if unit_part in draft_nocomma and re.search(
+                        rf"(?<![0-9.])(?<!(?<!\d)-){re.escape(num_part)}(?![0-9%]|\.\d|[万千百十亿元天日月年人名家个项次倍户亩吨])",
+                        draft_nocomma,
+                    ):
+                        hits += 1
         elif kind == "exact_zh_date":
             if re.search(rf"(?<!\d){re.escape(tok.lower())}", draft_nocomma):
                 hits += 1
@@ -825,6 +842,10 @@ def export_draft_packet(*, dataset_path: Path, out_dir: Path, state_dir: Path | 
     """Export per-case blind drafting briefs (without source_file, reference_chars, or answer keys) for 1-case-per-session drafting."""
     dataset = json.loads(dataset_path.read_text(encoding="utf-8"))
     docs = dataset.get("docs") or []
+    seen_ids: set[str] = set()
+    dup_ids = [str(d.get("case_id") or "") for d in docs if (str(d.get("case_id") or "") in seen_ids or seen_ids.add(str(d.get("case_id") or "")))]
+    if dup_ids:
+        raise ValueError(f"Dataset contains duplicate case_id(s): {sorted(set(dup_ids))}")
     cases_dir = out_dir / "cases"
     cases_dir.mkdir(parents=True, exist_ok=True)
     briefs = []
@@ -940,8 +961,16 @@ def _load_arm_drafts_files(paths: list[Path]) -> tuple[dict[str, str], dict[str,
     return drafts_map, tel_map, warnings
 
 
+def _is_valid_bool_token(val: Any) -> bool:
+    if isinstance(val, bool):
+        return True
+    if isinstance(val, str) and val.strip().lower() in ("true", "false", "1", "0", "yes", "no"):
+        return True
+    return False
+
+
 def _has_valid_host_telemetry_metrics(td: dict[str, Any]) -> bool:
-    """Verify a host telemetry arm dict contains real positive wall_sec or non-empty host tool trace (never {} or empty ref_reads:[])."""
+    """Verify a host telemetry arm dict contains real positive wall_sec, valid bool skill_triggered, or non-empty host tool trace."""
     if not isinstance(td, dict):
         return False
     ws = td.get("wall_sec")
@@ -949,8 +978,10 @@ def _has_valid_host_telemetry_metrics(td: dict[str, Any]) -> bool:
         if isinstance(ws, bool) or not isinstance(ws, (int, float)) or not math.isfinite(float(ws)) or float(ws) <= 0.0:
             raise ValueError(f"Invalid wall_sec in host telemetry: {ws!r} (must be finite number > 0)")
         return True
-    if isinstance(td.get("skill_triggered"), bool):
-        return True
+    if "skill_triggered" in td and td.get("skill_triggered") is not None:
+        if _is_valid_bool_token(td.get("skill_triggered")):
+            return True
+        raise ValueError(f"Invalid skill_triggered in host telemetry: {td.get('skill_triggered')!r}")
     for list_k in ("ref_reads", "tool_seq", "scripts_run"):
         lv = td.get(list_k)
         if isinstance(lv, list) and len(lv) > 0:
@@ -1103,6 +1134,8 @@ def import_drafts_bundle(
                 if isinstance(h_case.get(arm_k), dict) and arm_k in entry:
                     safe_h = {k: v for k, v in h_case[arm_k].items() if k not in _PROTECTED_TEL_KEYS}
                     if _has_valid_host_telemetry_metrics(safe_h):
+                        if "skill_triggered" in safe_h and safe_h["skill_triggered"] is not None:
+                            safe_h["skill_triggered"] = parse_bool_strict(safe_h["skill_triggered"])
                         merged_t = dict(t_entry.get(arm_k) or {"chars": len(entry[arm_k])})
                         merged_t.update(safe_h)
                         merged_t["telemetry_source"] = "host_measured"
@@ -1213,6 +1246,15 @@ def _prepare_turing_pairs(
     dataset = json.loads(dataset_path.read_text(encoding="utf-8"))
     drafts_raw = json.loads(drafts_path.read_text(encoding="utf-8"))
     docs = dataset.get("docs") or []
+    seen_doc_ids: set[str] = set()
+    dup_doc_ids: list[str] = []
+    for d in docs:
+        dcid = str(d.get("case_id") or "").strip()
+        if dcid in seen_doc_ids:
+            dup_doc_ids.append(dcid)
+        seen_doc_ids.add(dcid)
+    if dup_doc_ids:
+        raise ValueError(f"Dataset contains duplicate case_id(s): {sorted(set(dup_doc_ids))}")
     pairs: list[dict[str, Any]] = []
     skipped: list[dict[str, str]] = []
     for d in docs:
@@ -1358,23 +1400,33 @@ def resolve_sandbox_binding(
 
 
 def _latest_gvg_results(state_dir: Path) -> dict[str, bool]:
-    """Return latest Gold-vs-Gold anti-bias pass/fail result per judge across state_dir/runs/."""
+    """Return latest Gold-vs-Gold anti-bias pass/fail result per judge ordered by packet_created_at_ns, requiring strict bool True and >=2 full pairs."""
     runs_dir = state_dir / "runs"
     if not runs_dir.is_dir():
         return {}
     from common import run_timestamp_key
 
-    latest: dict[str, bool] = {}
-    for p in sorted(
-        runs_dir.glob("*/gold_vs_gold_summary.json"),
-        key=lambda x: (run_timestamp_key(x.parent), x.stat().st_mtime),
-    ):
+    entries: list[tuple[tuple[int, str, float], dict[str, Any]]] = []
+    for p in runs_dir.glob("*/gold_vs_gold_summary.json"):
         try:
             obj = json.loads(p.read_text(encoding="utf-8"))
-            for jid, info in (obj.get("per_judge") or {}).items():
-                latest[str(jid)] = bool(info.get("passed_gold_vs_gold"))
+            order_k = (int(obj.get("packet_created_at_ns") or 0), run_timestamp_key(p.parent), p.stat().st_mtime)
+            entries.append((order_k, obj))
         except Exception:
             continue
+    entries.sort(key=lambda x: x[0])
+
+    latest: dict[str, bool] = {}
+    for _, obj in entries:
+        for jid, info in (obj.get("per_judge") or {}).items():
+            if not isinstance(info, dict):
+                continue
+            passed_flag = info.get("passed_gold_vs_gold") is True
+            eval_p = info.get("evaluated_pairs")
+            exp_p = info.get("expected_pairs")
+            eval_ok = isinstance(eval_p, int) and not isinstance(eval_p, bool) and eval_p >= 2
+            exp_ok = True if exp_p is None else (isinstance(exp_p, int) and not isinstance(exp_p, bool) and exp_p >= 2 and eval_p == exp_p)
+            latest[str(jid)] = bool(passed_flag and eval_ok and exp_ok)
     return latest
 
 
@@ -1397,9 +1449,10 @@ def export_turing_blind_packet(
     if sandbox_dir is not None and arm != "arm_b":
         raise ValueError(f"Refusing to bind sandbox to Turing export of arm='{arm}' (must evaluate arm_b).")
     pairs, skipped = _prepare_turing_pairs(dataset_path, drafts_path, arm=arm)
+    dataset_obj = json.loads(dataset_path.read_text(encoding="utf-8"))
+    drafts_obj = json.loads(drafts_path.read_text(encoding="utf-8"))
+    ds_cids = {str(d.get("case_id") or "") for d in (dataset_obj.get("docs") or [])}
     total_dataset_docs = len(pairs) + len(skipped)
-    if max_pairs > 0:
-        pairs = pairs[:max_pairs]
 
     packet_id = make_packet_id("pkt")
     created_at_ns = time.time_ns()
@@ -1409,12 +1462,23 @@ def export_turing_blind_packet(
         else ("", "")
     )
     if sandbox_dir is not None or bound_sb_dir:
-        req_count = min(max_pairs, total_dataset_docs) if max_pairs > 0 else total_dataset_docs
-        if not pairs or (max_pairs == 0 and skipped) or len(pairs) < req_count:
+        extra_draft_cids = sorted(cid for cid in drafts_obj if cid not in ds_cids)
+        if extra_draft_cids:
+            raise ValueError(
+                f"Refusing sandbox-bound turing-export: bound drafts contain case(s) absent from dataset: {extra_draft_cids[:10]}."
+            )
+        if max_pairs > 0 and max_pairs < total_dataset_docs:
+            raise ValueError(
+                f"Refusing sandbox-bound turing-export with --max-pairs {max_pairs} < dataset size {total_dataset_docs} "
+                "(cherry-picking a subset cannot certify a sandbox)."
+            )
+        if not pairs or skipped or len(pairs) != total_dataset_docs:
             raise ValueError(
                 f"Refusing sandbox-bound turing-export with incomplete drafts/sources: "
-                f"exported={len(pairs)}, expected={req_count}, skipped={skipped[:10]}."
+                f"exported={len(pairs)}, expected={total_dataset_docs}, skipped={skipped[:10]}."
             )
+    elif max_pairs > 0:
+        pairs = pairs[:max_pairs]
 
     priv_dir = packet_private_dir(state_dir, packet_id)
     blind_dir = out_dir / "blind"
@@ -1459,8 +1523,8 @@ def export_turing_blind_packet(
 
     rng.shuffle(pass1_raw)
     rng.shuffle(pass2_raw)
-    # Cryptographic per-packet ID nonce even when --seed is supplied so old seeded verdicts can NEVER replay!
-    id_nonce = secrets.token_hex(2)
+    # 64-bit cryptographic per-packet ID nonce even when --seed is supplied so old verdicts can NEVER replay or collide!
+    id_nonce = secrets.token_hex(8)
 
     pass1_items: list[dict[str, Any]] = []
     pass2_items: list[dict[str, Any]] = []
@@ -1523,16 +1587,32 @@ def export_turing_blind_packet(
         shard_files=shard_files,
         extra={"arm": arm, "bound_sandbox_dir": bound_sb_dir or None},
     )
-    shard_sha256 = {str(p.resolve()): sha256_text(p.read_text(encoding="utf-8")) for p in sorted(blind_dir.rglob("*.json"))}
+    out_res = out_dir.expanduser().resolve()
+    shard_sha256 = {
+        p.resolve().relative_to(out_res).as_posix(): sha256_text(p.read_text(encoding="utf-8"))
+        for p in sorted(list(blind_dir.rglob("*.json")) + [out_dir / "packet_ref.json"])
+        if p.is_file()
+    }
+    frozen_tel: dict[str, Any] = {}
+    tel_p = drafts_path.parent / "telemetry.json"
+    if tel_p.is_file():
+        try:
+            raw_tel = json.loads(tel_p.read_text(encoding="utf-8"))
+            if isinstance(raw_tel, dict):
+                frozen_tel = raw_tel
+        except Exception:
+            frozen_tel = {}
     write_json(
         priv_dir / "answer_key.json",
         {
             "packet_id": packet_id,
             "created_at_ns": created_at_ns,
+            "export_out_dir": str(out_res),
             "bound_arm_b_tree_sha256": bound_hash or None,
             "bound_sandbox_dir": bound_sb_dir or None,
             "bound_drafts_sha256": bound_drafts_sha,
             "shard_sha256": shard_sha256,
+            "telemetry_snapshot": frozen_tel,
             "domain": dom,
             "dataset": str(dataset_path),
             "drafts_json": str(drafts_path),
@@ -1740,8 +1820,13 @@ def import_turing_verdicts(
     evaluated_arm = str(key_obj.get("arm") or "arm_b")
     key_map = key_obj.get("key") or {}
 
-    # Validate blind shards, sandbox binding (FAIL CLOSED even if sandbox_meta.json went missing!) & drafts digest BEFORE persistence!
-    _verify_blind_shards_integrity(key_obj.get("shard_sha256"), kind="turing")
+    # Validate blind shards (inside actual packet_dir!), sandbox binding (FAIL CLOSED!) & drafts digest BEFORE persistence!
+    _verify_blind_shards_integrity(
+        key_obj.get("shard_sha256"),
+        kind="turing",
+        packet_dir=packet_dir,
+        export_out_dir=str(key_obj.get("export_out_dir") or ""),
+    )
     eff_sandbox = sandbox_dir
     if eff_sandbox is None and key_obj.get("bound_sandbox_dir"):
         eff_sandbox = Path(str(key_obj["bound_sandbox_dir"])).expanduser().resolve()
@@ -1868,6 +1953,23 @@ def import_turing_verdicts(
     gvg_unqualified = [j for j in prim_stats["judges"] if not gvg_map.get(j, False)]
     gvg_qualified = bool(prim_stats["judges"]) and len(gvg_unqualified) == 0
 
+    # Check frozen telemetry for explicitly untriggered arm_b drafts (prevents passing Turing without triggering the skill!)
+    untriggered_turing_cases: list[str] = []
+    t_tel: dict[str, Any] | None = key_obj.get("telemetry_snapshot") if isinstance(key_obj.get("telemetry_snapshot"), dict) else None
+    if t_tel is None and key_obj.get("drafts_json"):
+        tp_fallback = Path(str(key_obj["drafts_json"])).parent / "telemetry.json"
+        if tp_fallback.is_file():
+            try:
+                t_tel = json.loads(tp_fallback.read_text(encoding="utf-8"))
+            except Exception:
+                t_tel = None
+    if isinstance(t_tel, dict):
+        for cid in sorted(seen_cids):
+            te = t_tel.get(cid) or {}
+            ta = te.get(evaluated_arm) if isinstance(te, dict) else None
+            if isinstance(ta, dict) and ta.get("skill_triggered") is not None and not parse_bool_strict(ta.get("skill_triggered")):
+                untriggered_turing_cases.append(cid)
+
     tur_complete = prim_stats["expected_judge_pairs"] > 0 and prim_stats["coverage_rate"] >= 0.95
     if eff_sandbox is not None:
         from sandbox import record_sandbox_evaluation
@@ -1881,6 +1983,7 @@ def import_turing_verdicts(
             and (avg_fr is None or avg_fr >= 0.85)
             and lguard["status"] in ("OK", "UNKNOWN")
             and (gvg_qualified or not req_gvg)
+            and not untriggered_turing_cases
             and not bool(shadow_stats and shadow_stats.get("overfit_warning"))
         )
         record_sandbox_evaluation(
@@ -1893,6 +1996,8 @@ def import_turing_verdicts(
             bound_sandbox_dir=str(key_obj.get("bound_sandbox_dir") or ""),
             packet_id=str(key_obj.get("packet_id") or ""),
             packet_created_at_ns=int(key_obj.get("created_at_ns") or 0),
+            case_ids=eval_cids or sorted(seen_cids),
+            source_hashes=[case_hashes[c] for c in (eval_cids or sorted(seen_cids)) if case_hashes.get(c)],
             details={
                 "arm": evaluated_arm,
                 "turing_fool_rate": prim_stats["turing_fool_rate"],
@@ -1901,6 +2006,7 @@ def import_turing_verdicts(
                 "avg_fact_token_recall": avg_fr,
                 "gvg_qualified": gvg_qualified,
                 "gvg_unqualified_judges": gvg_unqualified,
+                "untriggered_cases": untriggered_turing_cases,
             },
         )
 
@@ -2143,8 +2249,8 @@ def export_gold_vs_gold_packet(
 
     rng.shuffle(pass1_raw)
     rng.shuffle(pass2_raw)
-    # Cryptographic per-packet ID nonce even when --seed is supplied so old seeded verdicts can NEVER replay!
-    id_nonce = secrets.token_hex(2)
+    # 64-bit cryptographic per-packet ID nonce even when --seed is supplied so old verdicts can NEVER replay or collide!
+    id_nonce = secrets.token_hex(8)
     pass1_items: list[dict[str, Any]] = []
     pass2_items: list[dict[str, Any]] = []
     answer_key: dict[str, dict[str, Any]] = {}
@@ -2200,10 +2306,23 @@ def export_gold_vs_gold_packet(
         shard_count=len(shard_files),
         shard_files=shard_files,
     )
-    gvg_shard_sha256 = {str(p.resolve()): sha256_text(p.read_text(encoding="utf-8")) for p in sorted(blind_dir.rglob("*.json"))}
+    out_res = out_dir.expanduser().resolve()
+    gvg_shard_sha256 = {
+        p.resolve().relative_to(out_res).as_posix(): sha256_text(p.read_text(encoding="utf-8"))
+        for p in sorted(list(blind_dir.rglob("*.json")) + [out_dir / "packet_ref.json"])
+        if p.is_file()
+    }
     write_json(
         priv_dir / "gvg_answer_key.json",
-        {"packet_id": packet_id, "domain": dom, "shard_sha256": gvg_shard_sha256, "pairs": norm_pairs, "key": answer_key},
+        {
+            "packet_id": packet_id,
+            "created_at_ns": time.time_ns(),
+            "export_out_dir": str(out_res),
+            "domain": dom,
+            "shard_sha256": gvg_shard_sha256,
+            "pairs": norm_pairs,
+            "key": answer_key,
+        },
     )
     extra_rule = (
         "\n- **Anti-plagiarism protection**: Legitimate paraphrasing for originality and thorough argument unfolding are expected in academic papers — never penalize rewording alone; focus on AI discourse fingerprints and unsupported claims."
@@ -2261,13 +2380,55 @@ def import_gold_vs_gold_verdicts(
 
     key_path = resolve_packet_key_file(state_dir, packet_dir, "gvg_answer_key.json")
     key_obj = json.loads(key_path.read_text(encoding="utf-8"))
-    _verify_blind_shards_integrity(key_obj.get("shard_sha256"), kind="gold_vs_gold")
+    _verify_blind_shards_integrity(
+        key_obj.get("shard_sha256"),
+        kind="gold_vs_gold",
+        packet_dir=packet_dir,
+        export_out_dir=str(key_obj.get("export_out_dir") or ""),
+    )
     dom = str(key_obj.get("domain") or "general_writing")
     pairs = key_obj.get("pairs") or []
     kmap = key_obj.get("key") or {}
+    cur_pid = str(key_obj.get("packet_id") or "")
+    cur_ns = int(key_obj.get("created_at_ns") or 0)
 
     grouped = group_verdict_sources(verdict_sources)
     expected_judges = [jid for jid, _, _ in grouped]
+
+    # Refuse replaying superseded or failed GVG packets BEFORE persisting any state!
+    gvg_hist_p = state_dir / "anchors" / "gvg_history.json"
+    gvg_hist: dict[str, list[dict[str, Any]]] = {}
+    if gvg_hist_p.is_file():
+        try:
+            loaded_gh = json.loads(gvg_hist_p.read_text(encoding="utf-8"))
+            if isinstance(loaded_gh, dict):
+                gvg_hist = loaded_gh
+        except Exception:
+            gvg_hist = {}
+    if cur_ns > 0:
+        for jid in expected_judges:
+            ev_list = list(gvg_hist.get(jid) or [])
+            for idx_e, ev in enumerate(ev_list):
+                ev_ns = int(ev.get("packet_created_at_ns") or 0)
+                ev_pid = str(ev.get("packet_id") or "")
+                if ev_ns > cur_ns:
+                    raise ValueError(
+                        f"Refusing to replay superseded Gold-vs-Gold packet '{cur_pid}' for judge '{jid}' "
+                        f"over newer packet '{ev_pid}'. Export a fresh GVG packet to re-qualify."
+                    )
+                if cur_pid and ev_pid and ev_pid != cur_pid and ev_ns == cur_ns and ev.get("passed_gold_vs_gold") is not True:
+                    raise ValueError(
+                        f"Refusing to replay Gold-vs-Gold packet '{cur_pid}' for judge '{jid}' over failed packet '{ev_pid}'."
+                    )
+                if cur_pid and ev_pid == cur_pid:
+                    if ev.get("passed_gold_vs_gold") is not True:
+                        raise ValueError(
+                            f"Refusing to re-import failed Gold-vs-Gold packet '{cur_pid}' for judge '{jid}'. Export a fresh packet."
+                        )
+                    if any(str(later.get("packet_id") or "") != cur_pid for later in ev_list[idx_e + 1 :]):
+                        raise ValueError(
+                            f"Refusing to replay superseded Gold-vs-Gold packet '{cur_pid}' for judge '{jid}' after a newer evaluation."
+                        )
     raw_rows: list[dict[str, Any]] = []
     parse_failures: list[dict[str, str]] = []
     for judge_id, _, paths in grouped:
@@ -2347,6 +2508,8 @@ def import_gold_vs_gold_verdicts(
     summary = {
         "run_type": "gold_vs_gold",
         "run_id": run_id,
+        "packet_id": cur_pid or None,
+        "packet_created_at_ns": cur_ns,
         "recorded_at": utc_now_iso(),
         "host_harness_import": True,
         "domain": dom,
@@ -2356,6 +2519,21 @@ def import_gold_vs_gold_verdicts(
         "all_judges_passed": bool(per_judge) and all(v["passed_gold_vs_gold"] for v in per_judge.values()),
     }
     write_json(run_dir / "gold_vs_gold_summary.json", summary)
+    for jid, jst in per_judge.items():
+        j_list = list(gvg_hist.get(jid) or [])
+        j_list.append(
+            {
+                "packet_id": cur_pid or None,
+                "packet_created_at_ns": cur_ns,
+                "run_id": run_id,
+                "expected_pairs": jst.get("expected_pairs"),
+                "evaluated_pairs": jst.get("evaluated_pairs"),
+                "passed_gold_vs_gold": bool(jst.get("passed_gold_vs_gold")),
+                "recorded_at": utc_now_iso(),
+            }
+        )
+        gvg_hist[jid] = j_list
+    write_json(gvg_hist_p, gvg_hist)
     gvg_complete = bool(per_judge) and all(v["evaluated_pairs"] == v["expected_pairs"] and v["expected_pairs"] > 0 for v in per_judge.values())
     mark_packet_imported(state_dir, packet_dir, packet_type="gvg", run_id=run_id, complete=gvg_complete)
     return summary
@@ -2379,15 +2557,37 @@ def export_ab_blind_packet(
     dataset = json.loads(dataset_path.read_text(encoding="utf-8"))
     drafts_raw = json.loads(drafts_path.read_text(encoding="utf-8"))
     all_docs = dataset.get("docs") or []
-    docs = [d for d in all_docs if d["case_id"] in drafts_raw]
-    if max_pairs > 0:
-        docs = docs[:max_pairs]
+    seen_doc_ids: set[str] = set()
+    dup_doc_ids: list[str] = []
+    for d in all_docs:
+        dcid = str(d.get("case_id") or "").strip()
+        if dcid in seen_doc_ids:
+            dup_doc_ids.append(dcid)
+        seen_doc_ids.add(dcid)
+    if dup_doc_ids:
+        raise ValueError(f"Dataset contains duplicate case_id(s): {sorted(set(dup_doc_ids))}")
 
     packet_id = make_packet_id("ab")
     created_at_ns = time.time_ns()
     bound_hash, bound_sb_dir = resolve_sandbox_binding(
         drafts_path, sandbox_dir=sandbox_dir, expected_target=expected_target
     )
+    if sandbox_dir is not None or bound_sb_dir:
+        extra_draft_cids = sorted(cid for cid in drafts_raw if cid not in seen_doc_ids)
+        if extra_draft_cids:
+            raise ValueError(
+                f"Refusing sandbox-bound ab-export: bound drafts contain case(s) absent from dataset: {extra_draft_cids[:10]}."
+            )
+        if max_pairs > 0 and max_pairs < len(all_docs):
+            raise ValueError(
+                f"Refusing sandbox-bound ab-export with --max-pairs {max_pairs} < dataset size {len(all_docs)} "
+                "(cherry-picking a subset cannot certify a sandbox)."
+            )
+        docs = list(all_docs)
+    else:
+        docs = [d for d in all_docs if d["case_id"] in drafts_raw]
+        if max_pairs > 0:
+            docs = docs[:max_pairs]
 
     priv_dir = packet_private_dir(state_dir, packet_id)
     blind_dir = out_dir / "blind"
@@ -2430,6 +2630,7 @@ def export_ab_blind_packet(
                     },
                     {
                         "case_id": cid,
+                        "source_sha256": str(d.get("source_sha256") or "") or canonical_text_hash(str(d.get("dirty_brief") or "")),
                         "genre": d.get("genre") or "document",
                         "order": order_tag,
                         "arm_a_slot": a_slot,
@@ -2444,8 +2645,8 @@ def export_ab_blind_packet(
 
     rng.shuffle(pass1_raw)
     rng.shuffle(pass2_raw)
-    # Cryptographic per-packet ID nonce even when --seed is supplied so old seeded verdicts can NEVER replay!
-    id_nonce = secrets.token_hex(2)
+    # 64-bit cryptographic per-packet ID nonce even when --seed is supplied so old verdicts can NEVER replay or collide!
+    id_nonce = secrets.token_hex(8)
     pass1_items: list[dict[str, Any]] = []
     pass2_items: list[dict[str, Any]] = []
     answer_key: dict[str, dict[str, Any]] = {}
@@ -2459,11 +2660,10 @@ def export_ab_blind_packet(
 
     if sandbox_dir is not None or bound_sb_dir:
         missing_in_drafts = [d["case_id"] for d in all_docs if d["case_id"] not in drafts_raw]
-        req_count = min(max_pairs, len(all_docs)) if max_pairs > 0 else len(all_docs)
-        if not pass1_items or missing_arm_cases or (max_pairs == 0 and missing_in_drafts) or len(pass1_items) < req_count:
+        if not pass1_items or missing_arm_cases or missing_in_drafts or len(pass1_items) != len(all_docs):
             raise ValueError(
                 f"Refusing sandbox-bound ab-export with incomplete drafts: "
-                f"exported={len(pass1_items)}, expected={req_count}, "
+                f"exported={len(pass1_items)}, expected={len(all_docs)}, "
                 f"missing_in_drafts={missing_in_drafts[:10]}, missing_arm_cases={missing_arm_cases[:10]}."
             )
 
@@ -2522,12 +2722,18 @@ def export_ab_blind_packet(
         shard_files=shard_files,
         extra={"bound_sandbox_dir": bound_sb_dir or None},
     )
-    ab_shard_sha256 = {str(p.resolve()): sha256_text(p.read_text(encoding="utf-8")) for p in sorted(blind_dir.rglob("*.json"))}
+    out_res = out_dir.expanduser().resolve()
+    ab_shard_sha256 = {
+        p.resolve().relative_to(out_res).as_posix(): sha256_text(p.read_text(encoding="utf-8"))
+        for p in sorted(list(blind_dir.rglob("*.json")) + [out_dir / "packet_ref.json"])
+        if p.is_file()
+    }
     write_json(
         priv_dir / "ab_answer_key.json",
         {
             "packet_id": packet_id,
             "created_at_ns": created_at_ns,
+            "export_out_dir": str(out_res),
             "bound_arm_b_tree_sha256": bound_hash or None,
             "bound_sandbox_dir": bound_sb_dir or None,
             "bound_drafts_sha256": bound_drafts_sha,
@@ -2718,8 +2924,13 @@ def import_ab_verdicts(
     kmap = key_obj.get("key") or {}
     dom = domain or str(key_obj.get("domain") or "general_writing")
 
-    # Validate blind shards, sandbox binding (FAIL CLOSED even if sandbox_meta.json went missing!) & drafts digest BEFORE persistence!
-    _verify_blind_shards_integrity(key_obj.get("shard_sha256"), kind="ab")
+    # Validate blind shards (inside actual packet_dir!), sandbox binding (FAIL CLOSED!) & drafts digest BEFORE persistence!
+    _verify_blind_shards_integrity(
+        key_obj.get("shard_sha256"),
+        kind="ab",
+        packet_dir=packet_dir,
+        export_out_dir=str(key_obj.get("export_out_dir") or ""),
+    )
     eff_sandbox = sandbox_dir
     if eff_sandbox is None and key_obj.get("bound_sandbox_dir"):
         eff_sandbox = Path(str(key_obj["bound_sandbox_dir"])).expanduser().resolve()
@@ -2881,6 +3092,14 @@ def import_ab_verdicts(
     if eff_sandbox is not None:
         from sandbox import record_sandbox_evaluation
 
+        ab_eval_cids = sorted({v["case_id"] for v in prim["per_case_verdicts"]}) or sorted(seen_cids)
+        ab_src_hashes = sorted(
+            {
+                str(meta["source_sha256"])
+                for meta in kmap.values()
+                if meta.get("case_id") in ab_eval_cids and meta.get("source_sha256")
+            }
+        )
         record_sandbox_evaluation(
             eff_sandbox,
             kind="ab",
@@ -2891,6 +3110,8 @@ def import_ab_verdicts(
             bound_sandbox_dir=str(key_obj.get("bound_sandbox_dir") or ""),
             packet_id=str(key_obj.get("packet_id") or ""),
             packet_created_at_ns=int(key_obj.get("created_at_ns") or 0),
+            case_ids=ab_eval_cids,
+            source_hashes=ab_src_hashes,
             details={"arm_b_win_rate": prim["arm_b_win_rate"], "swap_consistency": prim["swap_consistency"], "telemetry_status": telemetry_status},
         )
 

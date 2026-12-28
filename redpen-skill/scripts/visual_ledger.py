@@ -51,6 +51,10 @@ def validate_visual_verdict(
     for k in req_str:
         if k not in rec or not isinstance(rec[k], str) or not rec[k].strip():
             errs.append(f"missing, non-string, or empty required field: {k}")
+        elif k in ("reviewer_id", "case_id", "run_id") and rec[k] != rec[k].strip():
+            errs.append(f"leading or trailing whitespace not allowed in {k}: {rec[k]!r}")
+    if require_provenance and isinstance(rec.get("run_id"), str) and rec["run_id"].strip() == "<legacy>":
+        errs.append("reserved sentinel '<legacy>' is not allowed as run_id")
     for k in ("measured_pages", "findings", "score_1_5"):
         if k not in rec:
             errs.append(f"missing required field: {k}")
@@ -149,10 +153,10 @@ def summarize_visual_verdicts(rows: list[dict[str, Any]], rubric_map: dict[str, 
         primaries = [r for r in crecs if r.get("is_arbitration") is not True]
         arbs = [r for r in crecs if r.get("is_arbitration") is True]
         eval_recs = primaries if primaries else crecs
-        # Only honor independent arbitrators distinct from all primary reviewers when primaries genuinely disagreed!
+        # Only honor independent arbitrators distinct from all primary reviewers (whitespace-normalized) when primaries genuinely disagreed!
         primary_verdicts = {r["verdict"] for r in primaries}
-        primary_revs = {r.get("reviewer_id") for r in primaries}
-        independent_arbs = [r for r in arbs if r.get("reviewer_id") not in primary_revs]
+        primary_revs = {str(r.get("reviewer_id") or "").strip() for r in primaries}
+        independent_arbs = [r for r in arbs if str(r.get("reviewer_id") or "").strip() not in primary_revs]
         valid_arb = bool(independent_arbs) and len(primary_revs) >= 2 and len(primary_verdicts) >= 2
         resolved = [independent_arbs[-1]] if valid_arb else eval_recs
 
@@ -197,6 +201,7 @@ def summarize_visual_verdicts(rows: list[dict[str, Any]], rubric_map: dict[str, 
     return {
         "dimension": "visual",
         "run_ids": sorted(run_ids),
+        "run_case_pairs": sorted(f"{rid}::{cid}" for rid, cid in by_key),
         "total_verdicts": len(rows),
         "unique_cases": n,
         "case_ids": sorted({cid for _, cid in by_key}),
@@ -228,17 +233,24 @@ def score_visual_calibration(
     by_rev: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for r in rows:
         if not r.get("is_arbitration"):
-            by_rev[r["reviewer_id"]].append(r)
+            by_rev[str(r["reviewer_id"]).strip()].append(r)
 
     per_rev: dict[str, Any] = {}
     for rev, rlist in sorted(by_rev.items()):
-        tp = fn = fp = tn = rhits = rtot = 0
+        tp = fn = fp = tn = rhits = rtot = dup_cases = 0
         missed: list[str] = []
         fps: list[str] = []
+        # Deduplicate per (reviewer_id, case_id): duplicate case rows invalidate the case so repeating 1 TP 10x NEVER inflates coverage!
+        by_cid: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for r in rlist:
-            cid = r["case_id"]
-            if cid not in gt:
+            cid = str(r.get("case_id") or "").strip()
+            if cid in gt:
+                by_cid[cid].append(r)
+        for cid, crecs in sorted(by_cid.items()):
+            if len(crecs) > 1:
+                dup_cases += 1
                 continue
+            r = crecs[0]
             exp = gt[cid]
             is_def = exp["expected_verdict"] in ("FAIL", "CONDITIONAL_PASS")
             pred_def = r["verdict"] in ("FAIL", "CONDITIONAL_PASS")
@@ -264,6 +276,7 @@ def score_visual_calibration(
         per_rev[rev] = {
             "evaluated_cases": pos_n + neg_n,
             "expected_cases": len(gt),
+            "duplicate_case_conflicts": dup_cases,
             "coverage_rate": cov,
             "tp": tp,
             "fn": fn,
@@ -276,7 +289,16 @@ def score_visual_calibration(
             "rubric_id_recall": round(rhits / rtot, 4) if rtot else 1.0,
             "missed_cases": missed,
             "false_positive_cases": fps,
-            "passed_gate": (cov >= 0.95) and (pos_n >= 1) and (neg_n >= 1) and (rec is not None and rec >= min_recall) and (fpr is not None and fpr <= max_fpr),
+            "passed_gate": (
+                dup_cases == 0
+                and cov >= 0.95
+                and pos_n >= 1
+                and neg_n >= 1
+                and rec is not None
+                and rec >= min_recall
+                and fpr is not None
+                and fpr <= max_fpr
+            ),
         }
     return {
         "all_reviewers_passed": bool(per_rev) and all(v["passed_gate"] for v in per_rev.values()),
@@ -310,10 +332,18 @@ def merge_text_and_visual_summaries(text_summary: dict[str, Any], visual_summary
             release_blockers.append(f"EXTRA_UNMATCHED_VISUAL_CASE_IDS:{','.join(extra_vis[:10])}")
     elif text_cases > 0 and vis_cases < text_cases:
         release_blockers.append(f"INCOMPLETE_VISUAL_COVERAGE:{vis_cases}/{text_cases}")
-    text_rids = {str(x) for x in (text_summary.get("run_ids") or []) if x and str(x) != "<legacy>"}
-    vis_rids = {str(x) for x in (visual_summary.get("run_ids") or []) if x and str(x) != "<legacy>"}
-    if text_rids and vis_rids and not (text_rids & vis_rids):
-        release_blockers.append(f"VISUAL_RUN_ID_MISMATCH:text={sorted(text_rids)[:3]} vs visual={sorted(vis_rids)[:3]}")
+    raw_text_rids = {str(x) for x in (text_summary.get("run_ids") or []) if x}
+    raw_vis_rids = {str(x) for x in (visual_summary.get("run_ids") or []) if x}
+    if raw_text_rids and raw_vis_rids and raw_text_rids != raw_vis_rids:
+        release_blockers.append(
+            f"VISUAL_RUN_ID_MISMATCH:text={sorted(raw_text_rids)[:3]} vs visual={sorted(raw_vis_rids)[:3]}"
+        )
+    text_pairs = {str(x) for x in (text_summary.get("run_case_pairs") or []) if x}
+    vis_pairs = {str(x) for x in (visual_summary.get("run_case_pairs") or []) if x}
+    if text_pairs and vis_pairs and text_pairs != vis_pairs:
+        release_blockers.append(
+            f"VISUAL_RUN_CASE_MISMATCH:missing={sorted(text_pairs - vis_pairs)[:5]} extra={sorted(vis_pairs - text_pairs)[:5]}"
+        )
     if combined_p0 > 0:
         release_blockers.append(f"P0_DEFECTS_PRESENT:{combined_p0}")
     if combined_fail > 0:
@@ -758,6 +788,29 @@ def inspect_docx_artifact(
                 for part in shlex.split(render_cmd)
             ]
             proc = subprocess.run(rcmd, cwd=str(target_repo), capture_output=True, text=True, encoding="utf-8", timeout=120)
+            def _finalize_render_dict(parsed_rr: Any) -> dict[str, Any]:
+                if not isinstance(parsed_rr, dict):
+                    parsed_rr = {"ok": False, "output": parsed_rr}
+                parsed_rr["returncode"] = proc.returncode
+                disk_pngs = sorted(str(p) for p in pages_dir.glob("*.png") if p.is_file() and p.stat().st_size > 0)
+                if "measured_pages" not in parsed_rr:
+                    parsed_rr["measured_pages"] = len(disk_pngs)
+                if parsed_rr.get("png_paths") is None:
+                    parsed_rr["png_paths"] = disk_pngs
+                mp_raw = parsed_rr.get("measured_pages")
+                mp_valid = isinstance(mp_raw, int) and not isinstance(mp_raw, bool) and mp_raw > 0
+                pp_raw = parsed_rr.get("png_paths")
+                pp_list_ok = (
+                    isinstance(pp_raw, list)
+                    and len(pp_raw) > 0
+                    and all(isinstance(x, str) and Path(x).is_file() and Path(x).stat().st_size > 0 for x in pp_raw)
+                )
+                if not mp_valid or not pp_list_ok or parsed_rr.get("passed") is False:
+                    parsed_rr["ok"] = False
+                    if not pp_list_ok and not parsed_rr.get("error"):
+                        parsed_rr["error"] = "missing_rendered_pngs"
+                return parsed_rr
+
             if proc.returncode != 0:
                 render_result = {
                     "ok": False,
@@ -767,25 +820,11 @@ def inspect_docx_artifact(
                     "png_paths": [],
                 }
             elif manifest_p.is_file():
-                parsed_rr = json.loads(manifest_p.read_text(encoding="utf-8"))
-                if not isinstance(parsed_rr, dict):
-                    parsed_rr = {"ok": False, "output": parsed_rr}
-                parsed_rr["returncode"] = proc.returncode
-                if "measured_pages" not in parsed_rr:
-                    pngs = sorted(str(p) for p in pages_dir.glob("*.png"))
-                    parsed_rr["measured_pages"] = len(pngs)
-                    parsed_rr.setdefault("png_paths", pngs)
-                mp_raw = parsed_rr.get("measured_pages")
-                mp_valid = isinstance(mp_raw, int) and not isinstance(mp_raw, bool) and mp_raw > 0
-                pp_raw = parsed_rr.get("png_paths")
-                pp_empty = isinstance(pp_raw, list) and len(pp_raw) == 0
-                if not mp_valid or pp_empty or parsed_rr.get("passed") is False:
-                    parsed_rr["ok"] = False
-                render_result = parsed_rr
+                render_result = _finalize_render_dict(json.loads(manifest_p.read_text(encoding="utf-8")))
             else:
                 raw = proc.stdout.strip()
                 if not raw:
-                    pngs = sorted(str(p) for p in pages_dir.glob("*.png"))
+                    pngs = sorted(str(p) for p in pages_dir.glob("*.png") if p.is_file() and p.stat().st_size > 0)
                     render_result = {
                         "ok": bool(pngs),
                         "returncode": proc.returncode,
@@ -794,23 +833,9 @@ def inspect_docx_artifact(
                     }
                 else:
                     try:
-                        parsed_rr = json.loads(raw)
-                        if not isinstance(parsed_rr, dict):
-                            parsed_rr = {"ok": False, "output": parsed_rr}
-                        parsed_rr["returncode"] = proc.returncode
-                        if "measured_pages" not in parsed_rr:
-                            pngs = sorted(str(p) for p in pages_dir.glob("*.png"))
-                            parsed_rr["measured_pages"] = len(pngs)
-                            parsed_rr.setdefault("png_paths", pngs)
-                        mp_raw = parsed_rr.get("measured_pages")
-                        mp_valid = isinstance(mp_raw, int) and not isinstance(mp_raw, bool) and mp_raw > 0
-                        pp_raw = parsed_rr.get("png_paths")
-                        pp_empty = isinstance(pp_raw, list) and len(pp_raw) == 0
-                        if not mp_valid or pp_empty or parsed_rr.get("passed") is False:
-                            parsed_rr["ok"] = False
-                        render_result = parsed_rr
+                        render_result = _finalize_render_dict(json.loads(raw))
                     except json.JSONDecodeError:
-                        pngs = sorted(str(p) for p in pages_dir.glob("*.png"))
+                        pngs = sorted(str(p) for p in pages_dir.glob("*.png") if p.is_file() and p.stat().st_size > 0)
                         render_result = {
                             "ok": bool(pngs),
                             "returncode": proc.returncode,

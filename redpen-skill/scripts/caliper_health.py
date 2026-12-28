@@ -100,6 +100,11 @@ def build_caliper_health_report(
             obj = json.loads(gp.read_text(encoding="utf-8"))
             run_id = str(obj.get("run_id") or gp.parent.name)
             for j, st in (obj.get("per_judge") or {}).items():
+                ep = st.get("evaluated_pairs")
+                xp = st.get("expected_pairs")
+                eval_ok = isinstance(ep, int) and not isinstance(ep, bool) and ep >= 2
+                exp_ok = True if xp is None else (isinstance(xp, int) and not isinstance(xp, bool) and xp >= 2 and ep == xp)
+                gvg_ok = (st.get("passed_gold_vs_gold") is True) and eval_ok and exp_ok
                 latest_gvg[j] = {
                     "judge": j,
                     "run_id": run_id,
@@ -110,7 +115,7 @@ def build_caliper_health_report(
                     "carrier_shortcut_count": st.get("carrier_shortcut_count"),
                     "unsure_carrier_mismatch_count": st.get("unsure_carrier_mismatch_count", 0),
                     "length_bias_alarm": st.get("length_bias_alarm"),
-                    "passed_gold_vs_gold": bool(st.get("passed_gold_vs_gold")),
+                    "passed_gold_vs_gold": gvg_ok,
                 }
         except Exception:
             continue
@@ -121,8 +126,8 @@ def build_caliper_health_report(
         reg = active_certs.get(key)
         c = latest_cal.get(key)
         if reg is not None:
-            # Certified registry evaluated through the single authoritative eligibility function
-            status = reg["status"] if reg["eligible"] else (reg["status"] if reg["status"] in ("STALE_RUBRIC", "INSUFFICIENT_COVERAGE", "PERSONA_MISMATCH") else "DEMOTED")
+            # Certified registry evaluated through the single authoritative eligibility function (literal parity with status!)
+            status = reg["status"]
             row = {
                 "caliper": key,
                 "model": reg["model_alias"],

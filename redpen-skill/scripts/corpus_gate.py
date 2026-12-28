@@ -33,6 +33,10 @@ def _linter_supports_flag(linter_script: Path, flag: str) -> bool:
         return False
 
 
+_BLOCKING_SEVERITIES = {"critical", "fatal", "error", "p0", "p1", "high", "medium"}
+_NON_BLOCKING_SEVERITIES = {"low", "info", "warn", "warning", "note", "p2", "p3"}
+
+
 def _run_linter(linter_script: Path, target_file: Path, *, extra_args: list[str] | None = None) -> list[dict[str, Any]]:
     cmd = [sys.executable, "-B", "-X", "utf8", str(linter_script), "--json"]
     if extra_args:
@@ -56,6 +60,11 @@ def _run_linter(linter_script: Path, target_file: Path, *, extra_args: list[str]
     for idx, f in enumerate(findings):
         if not isinstance(f, dict) or not isinstance(f.get("severity"), str) or not f["severity"].strip():
             raise RuntimeError(f"Linter returned malformed finding[{idx}] missing string 'severity': {f!r}")
+        sev_norm = f["severity"].strip().lower()
+        if sev_norm not in _BLOCKING_SEVERITIES and sev_norm not in _NON_BLOCKING_SEVERITIES:
+            raise RuntimeError(
+                f"Linter returned unrecognized severity {f['severity']!r} in finding[{idx}] on {target_file}"
+            )
     if proc.returncode == 1 and not findings:
         raise RuntimeError(
             f"Linter exited with rc=1 but reported zero findings on {target_file}: {proc.stderr.strip()}"
@@ -105,9 +114,10 @@ def run_corpus_gate(
         ):
             doc_args.append(public_flag)
         findings = _run_linter(linter_script, p, extra_args=doc_args)
-        hm = [f for f in findings if str(f.get("severity") or "").strip().lower() in ("high", "medium")]
+        hm = [f for f in findings if str(f.get("severity") or "").strip().lower() in _BLOCKING_SEVERITIES]
         for f in findings:
-            sev_counts[str(f.get("severity") or "unknown").strip().lower()] += 1
+            sev_k = str(f.get("severity") or "unknown").strip().lower()
+            sev_counts[sev_k] += 1
         base_hm = int(entry.get("baseline_hm", 0))
         if len(hm) > base_hm:
             regressions.append(
@@ -119,7 +129,7 @@ def run_corpus_gate(
                 }
             )
 
-    hm_total = sev_counts["high"] + sev_counts["medium"]
+    hm_total = sum(sev_counts[s] for s in _BLOCKING_SEVERITIES)
     passed = hm_total <= ceiling and len(regressions) == 0
     return {
         "linter": str(linter_script),

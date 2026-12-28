@@ -994,16 +994,42 @@ def cmd_audit_export(args: argparse.Namespace) -> int:
     rubric = load_rubric(target, cfg, Path(args.rubric) if args.rubric else None)
     drafts_path = resolve_cli_input_path(target, state_dir, args.drafts_json)
     drafts_raw = json.loads(drafts_path.read_text(encoding="utf-8"))
+    sb_p = Path(args.sandbox).expanduser().resolve() if getattr(args, "sandbox", "") else None
+    if sb_p is not None and args.arm != "arm_b":
+        raise ValueError(f"Refusing to bind --sandbox to audit-export of arm='{args.arm}' (must evaluate arm_b).")
+    bound_hash, bound_sb_dir = (
+        resolve_sandbox_binding(drafts_path, sandbox_dir=sb_p, expected_target=target)
+        if args.arm == "arm_b"
+        else ("", "")
+    )
+    is_sb_bound = bool(sb_p is not None or bound_sb_dir)
+    sibling_tel = drafts_path.parent / "telemetry.json"
     tel_raw = None
     if args.telemetry:
-        tel_raw = json.loads(resolve_cli_input_path(target, state_dir, args.telemetry).read_text(encoding="utf-8"))
-    elif (drafts_path.parent / "telemetry.json").is_file():
-        tel_raw = json.loads((drafts_path.parent / "telemetry.json").read_text(encoding="utf-8"))
+        req_tel = resolve_cli_input_path(target, state_dir, args.telemetry).expanduser().resolve()
+        if is_sb_bound and sibling_tel.is_file() and req_tel != sibling_tel.resolve():
+            raise ValueError(
+                "Refusing external --telemetry override on sandbox-bound audit-export "
+                "(bound draft telemetry from sibling telemetry.json is authoritative)."
+            )
+        tel_raw = json.loads(req_tel.read_text(encoding="utf-8"))
+    elif sibling_tel.is_file():
+        tel_raw = json.loads(sibling_tel.read_text(encoding="utf-8"))
     lat_recs = extract_latency_records(drafts_raw=drafts_raw, telemetry_raw=tel_raw, arm=args.arm)
     ds_map: dict[str, dict[str, Any]] = {}
     if args.dataset:
         ds = json.loads(resolve_cli_input_path(target, state_dir, args.dataset).read_text(encoding="utf-8"))
-        ds_map = {d["case_id"]: d for d in (ds.get("docs") or [])}
+        ds_docs = ds.get("docs") or []
+        seen_ds_ids: set[str] = set()
+        dup_ds_ids: list[str] = []
+        for d in ds_docs:
+            dcid = str(d.get("case_id") or "").strip()
+            if dcid in seen_ds_ids:
+                dup_ds_ids.append(dcid)
+            seen_ds_ids.add(dcid)
+            ds_map[dcid] = d
+        if dup_ds_ids:
+            raise ValueError(f"Dataset contains duplicate case_id(s): {sorted(set(dup_ds_ids))}")
 
     items: list[dict[str, str]] = []
     positive_meta: dict[str, dict[str, Any]] = {}
@@ -1026,10 +1052,16 @@ def cmd_audit_export(args: argparse.Namespace) -> int:
             raw_ref = str(meta["reference_text"])
             live_raw_hash = canonical_text_hash(raw_ref)
             live_stripped_hash = canonical_text_hash(strip_web_chrome(raw_ref))
-        elif meta.get("source_file") and Path(str(meta["source_file"])).expanduser().is_file():
-            raw_ref = Path(str(meta["source_file"])).expanduser().read_text(encoding="utf-8", errors="ignore")
-            live_raw_hash = canonical_text_hash(raw_ref)
-            live_stripped_hash = canonical_text_hash(strip_web_chrome(raw_ref))
+        elif meta.get("source_file"):
+            sf_p = Path(str(meta["source_file"])).expanduser()
+            if sf_p.is_file():
+                raw_ref = sf_p.read_text(encoding="utf-8", errors="ignore")
+                live_raw_hash = canonical_text_hash(raw_ref)
+                live_stripped_hash = canonical_text_hash(strip_web_chrome(raw_ref))
+            elif is_sb_bound:
+                raise FileNotFoundError(
+                    f"Source file for dataset case '{cid}' is missing on sandbox-bound audit-export: {sf_p}"
+                )
         stored_sha = str(meta.get("source_sha256") or "").strip()
         if stored_sha and live_raw_hash and stored_sha not in (live_raw_hash, live_stripped_hash):
             raise ValueError(
@@ -1063,15 +1095,7 @@ def cmd_audit_export(args: argparse.Namespace) -> int:
         )
     if not items:
         raise ValueError(f"No drafts found for arm '{args.arm}' in {drafts_path} (missing in: {', '.join(missing_arm[:10])})")
-    sb_p = Path(args.sandbox).expanduser().resolve() if getattr(args, "sandbox", "") else None
-    if sb_p is not None and args.arm != "arm_b":
-        raise ValueError(f"Refusing to bind --sandbox to audit-export of arm='{args.arm}' (must evaluate arm_b).")
-    bound_hash, bound_sb_dir = (
-        resolve_sandbox_binding(drafts_path, sandbox_dir=sb_p, expected_target=target)
-        if args.arm == "arm_b"
-        else ("", "")
-    )
-    if sb_p is not None or bound_sb_dir:
+    if is_sb_bound:
         if not args.dataset or not ds_map:
             raise ValueError(
                 "--dataset (with >=1 docs) is required for sandbox-bound audit-export so fact-retention and length-collapse guards stay active."
@@ -1189,7 +1213,11 @@ def cmd_visual(args: argparse.Namespace) -> int:
                 mp_raw = rn.get("measured_pages")
                 mp_ok = isinstance(mp_raw, int) and not isinstance(mp_raw, bool) and mp_raw > 0
                 pp_raw = rn.get("png_paths")
-                pp_ok = not (isinstance(pp_raw, list) and len(pp_raw) == 0)
+                pp_ok = (
+                    isinstance(pp_raw, list)
+                    and len(pp_raw) > 0
+                    and all(isinstance(x, str) and Path(x).is_file() and Path(x).stat().st_size > 0 for x in pp_raw)
+                )
                 render_ok = (
                     bool(rn)
                     and rn.get("ok") is not False

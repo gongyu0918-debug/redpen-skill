@@ -46,6 +46,8 @@ def validate_verdict(
             errs.append(f"missing required field: {k}")
         elif not isinstance(rec[k], str) or not rec[k].strip():
             errs.append(f"invalid or empty required string field: {k}")
+        elif k in ("reviewer_id", "case_id", "run_id") and rec[k] != rec[k].strip():
+            errs.append(f"leading or trailing whitespace not allowed in {k}: {rec[k]!r}")
     if "findings" not in rec:
         errs.append("missing required field: findings")
     if "is_arbitration" in rec and not isinstance(rec["is_arbitration"], bool):
@@ -191,9 +193,9 @@ def summarize_verdicts(
         arbs = [r for r in crecs if r.get("is_arbitration") is True]
         eval_recs = primaries if primaries else crecs
         primary_verdicts = {r["verdict"] for r in primaries}
-        primary_revs = {r.get("reviewer_id") for r in primaries}
-        # Only honor independent arbitrators distinct from all primary reviewers!
-        independent_arbs = [r for r in arbs if r.get("reviewer_id") not in primary_revs]
+        primary_revs = {str(r.get("reviewer_id") or "").strip() for r in primaries}
+        # Only honor independent arbitrators distinct from all primary reviewers (whitespace-normalized)!
+        independent_arbs = [r for r in arbs if str(r.get("reviewer_id") or "").strip() not in primary_revs]
         valid_arb = bool(independent_arbs) and len(primary_revs) >= 2 and len(primary_verdicts) >= 2
         resolved = [independent_arbs[-1]] if valid_arb else eval_recs
 
@@ -351,6 +353,7 @@ def summarize_verdicts(
     n_cases = len(by_key)
     return {
         "run_ids": sorted(run_ids),
+        "run_case_pairs": sorted(f"{rid}::{cid}" for rid, cid in by_key),
         "total_verdicts": len(rows),
         "unique_cases": n_cases,
         "case_ids": sorted({cid for _, cid in by_key}),
@@ -582,8 +585,15 @@ def score_calibration(
                     tb["tn"] += 1
                     lb["tn"] += 1
 
-            exp_rids = exp.get("expected_rubric_ids") or []
-            if is_defect and not exp_rids:
+            raw_exp_rids = exp.get("expected_rubric_ids") or []
+            valid_dims_set = {str(v.get("dimension") or "").strip() for v in rubric_map.values() if v.get("dimension")}
+            exp_rids = [
+                str(x).strip()
+                for x in raw_exp_rids
+                if isinstance(x, str) and str(x).strip() and (str(x).strip() in rubric_map or str(x).strip() in valid_dims_set)
+            ]
+            has_invalid_label = isinstance(raw_exp_rids, list) and len(exp_rids) != len(raw_exp_rids)
+            if is_defect and (not exp_rids or has_invalid_label):
                 unlabeled_defect_cases += 1
             if exp_rids:
                 got_rids = {
@@ -592,7 +602,7 @@ def score_calibration(
                 got_dims = {rubric_map[rid]["dimension"] for rid in got_rids if rid in rubric_map}
                 for eid in exp_rids:
                     rubric_total += 1
-                    edim = rubric_map[eid]["dimension"] if eid in rubric_map else "OPEN"
+                    edim = rubric_map[eid]["dimension"] if eid in rubric_map else eid
                     if eid in got_rids:
                         rubric_hits += 1
                         dim_or_id_hits += 1
@@ -695,11 +705,20 @@ def score_calibration(
             gate_failure_reasons.append("NO_DEFECT_CASES_EVALUATED: split lacks defect/errata cases required to prove recall")
         elif recall is not None and recall < min_recall:
             gate_failure_reasons.append(f"LOW_RECALL: {recall:.1%} < {min_recall:.1%}")
-        gt_unlabeled_defects = sum(
-            1
-            for exp_it in gt.values()
-            if exp_it.get("expected_verdict") in ("FAIL", "CONDITIONAL_PASS") and not (exp_it.get("expected_rubric_ids") or [])
-        )
+        valid_dims_all = {str(v.get("dimension") or "").strip() for v in rubric_map.values() if v.get("dimension")}
+        gt_unlabeled_defects = 0
+        for exp_it in gt.values():
+            if exp_it.get("expected_verdict") in ("FAIL", "CONDITIONAL_PASS"):
+                raw_eids = exp_it.get("expected_rubric_ids")
+                if not isinstance(raw_eids, list) or not raw_eids:
+                    gt_unlabeled_defects += 1
+                elif any(
+                    not isinstance(x, str)
+                    or not x.strip()
+                    or (x.strip() not in rubric_map and x.strip() not in valid_dims_all)
+                    for x in raw_eids
+                ):
+                    gt_unlabeled_defects += 1
         if is_checklist_rev and pos_n > 0:
             if defect_loc_rec is None or unlabeled_defect_cases > 0 or gt_unlabeled_defects > 0:
                 gate_failure_reasons.append(

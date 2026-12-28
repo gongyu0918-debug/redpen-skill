@@ -417,8 +417,14 @@ def mark_packet_imported(
     return imp_path
 
 
-def resolve_packet_key_file(state_dir: Path, packet_dir: Path, filename: str) -> Path:
-    """Locate private answer key via packet_ref.json -> state_dir/packets/<id>/, with legacy fallback."""
+def resolve_packet_key_file(
+    state_dir: Path,
+    packet_dir: Path,
+    filename: str,
+    *,
+    allow_legacy: bool = False,
+) -> Path:
+    """Locate authoritative private answer key via packet_ref.json -> state_dir/packets/<id>/ (refuses forged packet-local keys by default)."""
     for ref_cand in (
         packet_dir / "packet_ref.json",
         packet_dir / "blind" / "packet_ref.json",
@@ -428,17 +434,28 @@ def resolve_packet_key_file(state_dir: Path, packet_dir: Path, filename: str) ->
             try:
                 ref = json.loads(ref_cand.read_text(encoding="utf-8"))
                 pid = str(ref.get("packet_id") or "").strip()
-                if pid:
-                    cand = packet_private_dir(state_dir, pid) / filename
-                    if cand.is_file():
+                if pid and "/" not in pid and "\\" not in pid and ".." not in pid:
+                    pdir = packet_private_dir(state_dir, pid)
+                    cand = pdir / filename
+                    idx_p = pdir / "packet_index.json"
+                    if cand.is_file() and idx_p.is_file():
+                        idx_obj = json.loads(idx_p.read_text(encoding="utf-8"))
+                        key_obj = json.loads(cand.read_text(encoding="utf-8"))
+                        if str(idx_obj.get("packet_id") or "").strip() != pid:
+                            raise ValueError(f"Packet index identity mismatch for '{pid}'.")
+                        if str(key_obj.get("packet_id") or "").strip() != pid:
+                            raise ValueError(f"Private key identity mismatch for '{pid}'.")
                         return cand
+            except ValueError:
+                raise
             except Exception:
                 pass
-    for legacy in (packet_dir / "private" / filename, packet_dir / filename):
-        if legacy.is_file():
-            return legacy
+    if allow_legacy:
+        for legacy in (packet_dir / "private" / filename, packet_dir / filename):
+            if legacy.is_file():
+                return legacy
     raise FileNotFoundError(
-        f"Private packet key '{filename}' not found in state_dir/packets/ (via packet_ref.json) or {packet_dir}"
+        f"Authoritative private packet key '{filename}' not found in state_dir/packets/ via packet_ref.json for {packet_dir}"
     )
 
 

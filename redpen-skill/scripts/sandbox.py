@@ -123,6 +123,53 @@ def max_tree_mtime_ns(root: Path) -> int:
     return mx
 
 
+def _collect_filtered_target_files(
+    target: Path,
+    *,
+    exclude_paths: tuple[str, ...] = _DEFAULT_EXAM_REL_EXCLUDES,
+) -> set[str]:
+    """Collect relative paths in target_repo using the exact same exclusions as _copy_skill_tree."""
+    t_root = target.resolve()
+    rels: set[str] = set()
+
+    def _walk(cur: Path) -> None:
+        for item in sorted(cur.iterdir()):
+            if item.name in _SKIP_DIRS or item.name == ".DS_Store" or item.name.endswith(".pyc"):
+                continue
+            rel_posix = item.relative_to(t_root).as_posix()
+            if _is_excluded_rel(rel_posix, exclude_paths):
+                continue
+            if item.is_symlink():
+                if not item.exists() or not _is_within(item, t_root):
+                    continue
+                resolved = item.resolve()
+                res_rel = resolved.relative_to(t_root).as_posix()
+                if (
+                    _is_excluded_rel(res_rel, exclude_paths)
+                    or _is_exam_filename(resolved.name)
+                    or _path_under_exam_marker_dir(resolved, t_root)
+                ):
+                    continue
+                if resolved.is_dir():
+                    if _dir_contains_exam_markers(resolved):
+                        continue
+                    _walk(resolved)
+                elif resolved.is_file():
+                    rels.add(rel_posix)
+                continue
+            if item.is_dir():
+                if _dir_contains_exam_markers(item):
+                    continue
+                _walk(item)
+            elif item.is_file():
+                if _is_exam_filename(item.name):
+                    continue
+                rels.add(rel_posix)
+
+    _walk(t_root)
+    return rels
+
+
 def _is_within(path: Path, root: Path) -> bool:
     try:
         path.resolve().relative_to(root.resolve())
@@ -355,9 +402,11 @@ def record_sandbox_evaluation(
     packet_id: str = "",
     packet_created_at_ns: int = 0,
     require_export_binding: bool = True,
+    case_ids: list[str] | None = None,
+    source_hashes: list[str] | None = None,
     details: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Bind an evaluation outcome to arm_b_candidate's exact snapshot, rejecting target/pre-import mutation drift & replay."""
+    """Bind an evaluation outcome to arm_b_candidate's exact snapshot, rejecting target/pre-import mutation drift, replay & subset supersession."""
     _, meta_path, meta, cur_hash = verify_sandbox_binding(
         sandbox_dir,
         kind=kind,
@@ -368,18 +417,28 @@ def record_sandbox_evaluation(
         packet_created_at_ns=packet_created_at_ns,
         require_export_binding=require_export_binding,
     )
-    if passed and packet_id:
+    norm_cids = sorted({str(c).strip() for c in (case_ids or []) if str(c).strip()})
+    norm_hashes = sorted({str(h).strip() for h in (source_hashes or []) if str(h).strip()})
+    if passed:
         for ev in meta.get("evaluations") or []:
-            if (
-                ev.get("kind") == kind
-                and ev.get("arm_b_tree_sha256") == cur_hash
-                and str(ev.get("packet_id") or "") == packet_id
-                and ev.get("passed") is not True
-            ):
-                raise ValueError(
-                    f"Refusing to overwrite recorded failure on {kind} packet '{packet_id}' with a replay pass. "
-                    "Export a fresh packet to re-evaluate."
-                )
+            if ev.get("kind") == kind and ev.get("arm_b_tree_sha256") == cur_hash and ev.get("passed") is not True:
+                if packet_id and str(ev.get("packet_id") or "") == packet_id:
+                    raise ValueError(
+                        f"Refusing to overwrite recorded failure on {kind} packet '{packet_id}' with a replay pass. "
+                        "Export a fresh packet to re-evaluate."
+                    )
+                prev_cids = set(str(c).strip() for c in (ev.get("case_ids") or []) if str(c).strip())
+                prev_hashes = set(str(h).strip() for h in (ev.get("source_hashes") or []) if str(h).strip())
+                if prev_cids and not prev_cids.issubset(set(norm_cids)):
+                    missing_c = sorted(prev_cids - set(norm_cids))
+                    raise ValueError(
+                        f"Refusing to supersede failed {kind} evaluation '{ev.get('run_id')}' with a smaller case population "
+                        f"(missing previously failed case(s): {missing_c[:10]})."
+                    )
+                if prev_hashes and not prev_hashes.issubset(set(norm_hashes)):
+                    raise ValueError(
+                        f"Refusing to supersede failed {kind} evaluation '{ev.get('run_id')}' with a subset/different source population."
+                    )
     rec = {
         "kind": kind,
         "run_id": run_id,
@@ -388,6 +447,8 @@ def record_sandbox_evaluation(
         "passed": bool(passed),
         "arm_b_tree_sha256": cur_hash,
         "bound_at_export": bool(bound_tree_sha256),
+        "case_ids": norm_cids,
+        "source_hashes": norm_hashes,
         "recorded_at": utc_now_iso(),
         "details": details or {},
     }
@@ -607,6 +668,20 @@ def promote_sandbox(
             )
         if not passing_evals:
             raise ValueError("Promotion refused: zero passing verification gates on current snapshot.")
+        # Defense-in-depth: even if sandbox_meta.json already contains a later pass, ensure it covered EVERY previously failed population of the same gate!
+        for k, (_, latest_ev) in latest_by_kind.items():
+            if latest_ev.get("passed") is True:
+                lat_cids = set(str(c).strip() for c in (latest_ev.get("case_ids") or []) if str(c).strip())
+                lat_hashes = set(str(h).strip() for h in (latest_ev.get("source_hashes") or []) if str(h).strip())
+                for prev_ev in matching_evals:
+                    if prev_ev.get("kind") == k and prev_ev.get("passed") is not True:
+                        pc = set(str(c).strip() for c in (prev_ev.get("case_ids") or []) if str(c).strip())
+                        ph = set(str(h).strip() for h in (prev_ev.get("source_hashes") or []) if str(h).strip())
+                        if (pc and not pc.issubset(lat_cids)) or (ph and not ph.issubset(lat_hashes)):
+                            raise ValueError(
+                                f"Promotion refused: latest passing {k} evaluation '{latest_ev.get('run_id')}' "
+                                f"does not cover previously failed population from '{prev_ev.get('run_id')}'."
+                            )
         b_delta = d.get("budget_delta")
         if b_delta and b_delta.get("candidate_budget_passed") is False:
             raise ValueError(
@@ -619,16 +694,22 @@ def promote_sandbox(
             raise ValueError("Promotion refused: candidate deleted required entry file SKILL.md.")
 
     conflicts: list[str] = []
-    for rel in d["modified"] + d["deleted"]:
+    # Check EVERY file in arm_a AND every non-excluded file in target so untouched-file drift NEVER yields an unevaluated live tree!
+    arm_a_files = set(_collect_rel_files(arm_a))
+    target_files = _collect_filtered_target_files(target)
+    all_check_rels = sorted(arm_a_files | target_files | set(d["added"]) | set(d["modified"]) | set(d["deleted"]))
+    for rel in all_check_rels:
         t_file = target / rel
         a_file = arm_a / rel
-        if t_file.exists() != a_file.exists():
-            conflicts.append(rel)
-        elif t_file.is_file() and a_file.is_file() and not filecmp.cmp(t_file, a_file, shallow=False):
-            conflicts.append(rel)
-    for rel in d["added"]:
-        if (target / rel).exists():
-            conflicts.append(rel)
+        if rel in arm_a_files:
+            if not t_file.exists() or not t_file.is_file():
+                conflicts.append(rel)
+            elif not filecmp.cmp(t_file, a_file, shallow=False):
+                conflicts.append(rel)
+        else:
+            if t_file.exists():
+                conflicts.append(rel)
+    conflicts = sorted(set(conflicts))
 
     if conflicts and not force:
         raise ValueError(
