@@ -8,6 +8,8 @@ import re
 from typing import Any
 
 from common import (
+    DEFAULT_GOVERNANCE,
+    canonical_text_hash,
     git_head_short,
     group_verdict_sources,
     is_calibration_run_dir,
@@ -19,6 +21,8 @@ from common import (
     resolve_packet_key_file,
     resolve_path,
     rubric_item_map,
+    run_timestamp_key,
+    sha256_text,
     state_dir_for_target,
     utc_now_iso,
     write_json,
@@ -28,11 +32,15 @@ from latency_ux import evaluate_batch_latency, evaluate_draft_latency
 from ledger import NON_REAL_CARRIERS, SEVERITY_RANK, score_calibration, validate_verdict
 
 _WEB_CHROME_RE = re.compile(
-    r"^(?:Published\s*:|Updated\s*:|Last\s+Updated\s*:|Share\s+this|Print\s+page|Skip\s+to\s+main\s+content|Breadcrumb\s*:|>\s*\S)",
+    r"^(?:Published\s*:|Updated\s*:|Last\s+Updated\s*:|Share\s+this|Print\s+page|Skip\s+to\s+main\s+content|Breadcrumb\s*:|>\s*\S|"
+    r"发布时间\s*[:：]|发布日期\s*[:：]|文章来源\s*[:：]|来源\s*[:：]|打印本页|关闭窗口|分享到|字体\s*[:：]|大\s*中\s*小$|"
+    r"无障碍浏览|网站首页|您当前(?:所在)?位置|位置\s*[:：]\s*首页)",
     re.I,
 )
 _FOOTER_STOP_RE = re.compile(
-    r"^(?:Related\s+Articles$|All\s+Rights\s+Reserved|Privacy\s+Policy|Terms\s+of\s+Service)",
+    r"^(?:Related\s+Articles$|All\s+Rights\s+Reserved|Privacy\s+Policy|Terms\s+of\s+Service|"
+    r"相关文章\s*[:：]?$|热点推荐\s*[:：]?$|延伸阅读\s*[:：]?$|相关政策与解读|版权所有|"
+    r"[京津沪渝冀晋辽吉黑苏浙皖闽赣鲁豫鄂湘粤桂琼川贵云藏陕甘青宁新]ICP备\d+号)",
     re.I,
 )
 
@@ -291,8 +299,20 @@ def _sanitize_verdict(
     reviewer_family: str,
     rmap: dict[str, dict[str, Any]],
     strict_calibration: bool = False,
-) -> tuple[dict[str, Any], list[str]]:
-    """Normalize host output formatting; during strict_calibration, flag policy/rubric violations instead of masking them."""
+) -> tuple[dict[str, Any] | None, list[str], str | None]:
+    """Validate & normalize host output; strictly reject missing/malformed verdicts rather than defaulting to PASS."""
+    raw_v_val = raw_obj.get("verdict")
+    if not isinstance(raw_v_val, str) or not raw_v_val.strip():
+        return None, ["missing_verdict"], "missing required field: verdict"
+    raw_v = raw_v_val.upper().strip()
+    if raw_v not in ("PASS", "CONDITIONAL_PASS", "FAIL"):
+        return None, [f"invalid_verdict:{raw_v}"], f"invalid verdict value: {raw_v!r}"
+
+    raw_findings_val = raw_obj.get("findings")
+    if raw_findings_val is not None and not isinstance(raw_findings_val, list):
+        return None, ["invalid_findings_type"], "findings must be a JSON list"
+    raw_findings = list(raw_findings_val or [])
+
     out = dict(raw_obj)
     out["run_id"] = run_id
     out["build_commit"] = build_commit
@@ -305,9 +325,9 @@ def _sanitize_verdict(
 
     policy_violations: list[str] = []
     cleaned_findings: list[dict[str, Any]] = []
-    raw_findings = out.get("findings") or []
     for f in raw_findings:
         if not isinstance(f, dict):
+            policy_violations.append("non_object_finding")
             continue
         rid = str(f.get("rubric_id") or ("OPEN_NEW" if review_mode == "open" else "")).strip()
         if review_mode == "checklist" and rid not in rmap:
@@ -315,8 +335,7 @@ def _sanitize_verdict(
             if m and m.group(1) in rmap:
                 rid = m.group(1)
             else:
-                if strict_calibration:
-                    policy_violations.append(f"unknown_rubric_id:{rid or '<empty>'}")
+                policy_violations.append(f"unknown_rubric_id:{rid or '<empty>'}")
                 continue
         fmid = re.sub(r"[^a-z0-9_]+", "_", str(f.get("failure_mode_id") or "unspecified_defect").lower()).strip("_")
         if not re.match(r"^[a-z]", fmid):
@@ -329,15 +348,16 @@ def _sanitize_verdict(
             if cmodes and fmid not in cmodes and not fmid.startswith("novel_"):
                 fmid = _snap_to_canonical_mode(fmid, cmodes)
 
-        sev = str(f.get("severity") or "P2").upper().strip()
-        if sev not in ("P0", "P1", "P2"):
-            sev = "P2"
+        sev_raw = str(f.get("severity") or "").upper().strip()
+        if sev_raw not in ("P0", "P1", "P2"):
+            policy_violations.append(f"missing_or_invalid_severity:{sev_raw or '<empty>'}")
+            continue
+        sev = sev_raw
         basis_str = str(f.get("basis") or "").strip()
         if review_mode == "checklist" and rid in rmap:
             max_sev = rmap[rid].get("max_severity", "P0")
             if SEVERITY_RANK[sev] > SEVERITY_RANK[max_sev]:
-                if strict_calibration:
-                    policy_violations.append(f"severity_cap_violation:{rid}:{sev}_gt_{max_sev}")
+                policy_violations.append(f"severity_cap_violation:{rid}:{sev}_gt_{max_sev}")
                 basis_str = f"{basis_str} [capped_from_{sev}_to_{max_sev}]".strip()
                 sev = max_sev
 
@@ -345,8 +365,11 @@ def _sanitize_verdict(
         if carrier not in ("L1_engine_or_script", "L2_domain_leaf", "L3_core_rule", "ignore", "renderer_artifact"):
             carrier = rmap[rid].get("default_carrier", "L2_domain_leaf") if rid in rmap else "L2_domain_leaf"
 
-        ev = str(f.get("evidence_quote") or "").strip() or "(no quote)"
-        rsn = str(f.get("reason") or "").strip() or "(no reason)"
+        ev = str(f.get("evidence_quote") or "").strip()
+        rsn = str(f.get("reason") or "").strip()
+        if len(ev) < 2 or len(rsn) < 2:
+            policy_violations.append(f"missing_evidence_or_reason:{rid or 'OPEN_NEW'}")
+            continue
         cleaned_findings.append(
             {
                 "rubric_id": rid,
@@ -363,45 +386,55 @@ def _sanitize_verdict(
     real_fs = [f for f in cleaned_findings if f["recommended_carrier"] not in NON_REAL_CARRIERS]
     has_p0 = any(f["severity"] == "P0" for f in real_fs)
     has_p1 = any(f["severity"] == "P1" for f in real_fs)
-    raw_v = str(out.get("verdict") or "PASS").upper().strip()
 
-    if strict_calibration and raw_v in ("FAIL", "CONDITIONAL_PASS") and not (has_p0 or has_p1) and policy_violations:
-        # Preserve the judge's false-alarm signal during calibration instead of masking FAIL -> PASS
-        if review_mode == "checklist" and rmap:
-            p0_rids = [rid for rid, meta in rmap.items() if meta.get("max_severity", "P0") == "P0"]
-            p1_rids = [rid for rid, meta in rmap.items() if meta.get("max_severity", "P0") in ("P0", "P1")]
-            fallback_rid = p0_rids[0] if p0_rids else (p1_rids[0] if p1_rids else next(iter(rmap)))
-            max_cap = rmap[fallback_rid].get("max_severity", "P0")
-            if raw_v == "FAIL" and max_cap == "P0":
-                fallback_sev = "P0"
-            elif max_cap in ("P0", "P1"):
-                fallback_sev = "P1"
+    if raw_v in ("FAIL", "CONDITIONAL_PASS") and not (has_p0 or has_p1):
+        if strict_calibration and policy_violations:
+            # Preserve false-alarm signal during calibration when judge cited invalid rubric IDs or empty evidence
+            if review_mode == "checklist" and rmap:
+                p0_rids = [rid for rid, meta in rmap.items() if meta.get("max_severity", "P0") == "P0"]
+                p1_rids = [rid for rid, meta in rmap.items() if meta.get("max_severity", "P0") in ("P0", "P1")]
+                fallback_rid = p0_rids[0] if p0_rids else (p1_rids[0] if p1_rids else next(iter(rmap)))
+                max_cap = rmap[fallback_rid].get("max_severity", "P0")
+                if raw_v == "FAIL" and max_cap == "P0":
+                    fallback_sev = "P0"
+                elif max_cap in ("P0", "P1"):
+                    fallback_sev = "P1"
+                else:
+                    fallback_sev = "P2"
+                    raw_v = "PASS"
             else:
-                fallback_sev = "P2"
-                raw_v = "PASS"
-        else:
-            fallback_rid = "OPEN_NEW"
-            fallback_sev = "P0" if raw_v == "FAIL" else "P1"
-        cleaned_findings.append(
-            {
-                "rubric_id": fallback_rid,
-                "failure_mode_id": "invalid_rubric_citation",
-                "severity": fallback_sev,
-                "evidence_quote": "(judge cited unknown rubric_id)",
-                "reason": f"Judge returned {raw_v} with invalid rubric_id(s): {', '.join(policy_violations)}",
-                "basis": "calibration_policy_violation",
-                "recommended_carrier": "L3_core_rule",
-            }
+                fallback_rid = "OPEN_NEW"
+                fallback_sev = "P0" if raw_v == "FAIL" else "P1"
+            cleaned_findings.append(
+                {
+                    "rubric_id": fallback_rid,
+                    "failure_mode_id": "invalid_rubric_citation",
+                    "severity": fallback_sev,
+                    "evidence_quote": "(invalid finding rejected during strict calibration)",
+                    "reason": f"Judge returned {raw_v} with invalid finding(s): {', '.join(policy_violations)}",
+                    "basis": "calibration_policy_violation",
+                    "recommended_carrier": "L3_core_rule",
+                }
+            )
+            out["findings"] = cleaned_findings
+            out["verdict"] = raw_v
+            return out, policy_violations, None
+        return None, policy_violations + ["unsubstantiated_rejection"], (
+            f"verdict={raw_v} has zero valid real P0/P1 findings with non-empty evidence_quote and reason"
         )
-        out["findings"] = cleaned_findings
-        out["verdict"] = raw_v
-    elif has_p0:
+
+    if raw_v == "PASS" and (has_p0 or has_p1):
+        policy_violations.append("verdict_findings_contradiction")
+        if not strict_calibration:
+            return None, policy_violations, "verdict=PASS contradicts real P0/P1 findings"
+
+    if has_p0:
         out["verdict"] = "FAIL"
     elif has_p1:
         out["verdict"] = raw_v if raw_v in ("FAIL", "CONDITIONAL_PASS") else "CONDITIONAL_PASS"
     else:
         out["verdict"] = "PASS"
-    return out, policy_violations
+    return out, policy_violations, None
 
 
 def _apply_strict_recipient_gates(
@@ -480,29 +513,218 @@ def record_val_certifications(
     rubric_version: str,
     run_id: str,
     cal_report: dict[str, Any],
+    reviewer_families: dict[str, str] | None = None,
+    open_persona: str | None = None,
+    dataset_sha256: str = "",
 ) -> dict[str, Any]:
-    """Persist val-split calibration certification status per (model_alias, mode)."""
+    """Persist val-split calibration certification evidence per (model_alias, mode)."""
     reg = load_certified_reviewers(state_dir)
     revs = reg.setdefault("reviewers", {})
+    fam_map = reviewer_families or {}
     for rev_id, stats in (cal_report.get("per_reviewer") or {}).items():
         alias = rev_id[: -(len(mode) + 1)] if rev_id.endswith(f"_{mode}") else rev_id
         key = f"{alias}:{mode}"
         revs[key] = {
             "model_alias": alias,
             "reviewer_id": rev_id,
+            "reviewer_family": fam_map.get(alias) or fam_map.get(rev_id),
             "mode": mode,
             "rubric_version": rubric_version,
+            "open_persona": open_persona if mode == "open" else None,
+            "dataset_sha256": dataset_sha256 or None,
             "run_id": run_id,
             "certified_at": utc_now_iso(),
             "passed_gate": bool(stats.get("passed_gate")),
+            "evaluated_cases": stats.get("evaluated_cases"),
+            "expected_cases": stats.get("expected_cases"),
             "coverage_rate": stats.get("coverage_rate"),
+            "tp": stats.get("tp"),
+            "fn": stats.get("fn"),
+            "fp": stats.get("fp"),
+            "tn": stats.get("tn"),
             "defect_recall": stats.get("defect_recall"),
+            "defect_localization_recall": stats.get("defect_localization_recall"),
+            "rubric_id_recall": stats.get("rubric_id_recall"),
             "clean_control_fpr": stats.get("weighted_clean_fpr", stats.get("clean_control_fpr")),
+            "high_tier_fpr": stats.get("high_tier_fpr"),
             "clean_control_p0_cases": stats.get("high_tier_p0_cases", stats.get("clean_control_p0_cases")),
+            "policy_violation_count": stats.get("policy_violation_count", 0),
             "gate_failure_reasons": stats.get("gate_failure_reasons") or [],
         }
     write_json(state_dir / "calibration" / "certified_reviewers.json", reg)
     return reg
+
+
+def _load_calibration_evidence_for_entry(state_dir: Path, entry: dict[str, Any]) -> dict[str, Any] | None:
+    """Load the originating runs/<run_id>/calibration_summary_<mode>.json stats for a registry entry if present."""
+    run_id = str(entry.get("run_id") or "").strip()
+    mode = str(entry.get("mode") or "checklist").strip()
+    if not run_id:
+        return None
+    sum_p = state_dir / "runs" / run_id / f"calibration_summary_{mode}.json"
+    if not sum_p.is_file():
+        return None
+    try:
+        obj = json.loads(sum_p.read_text(encoding="utf-8"))
+        if obj.get("split") != "val":
+            return None
+        pr = (obj.get("calibration_report") or {}).get("per_reviewer") or {}
+        rev_id = str(entry.get("reviewer_id") or f"{entry.get('model_alias', '')}_{mode}")
+        st = pr.get(rev_id)
+        if st is None:
+            alias = str(entry.get("model_alias") or "")
+            st = pr.get(f"{alias}_{mode}") or pr.get(alias)
+        if isinstance(st, dict):
+            return {
+                "summary": obj,
+                "stats": st,
+            }
+    except Exception:
+        return None
+    return None
+
+
+def evaluate_active_certifications(
+    state_dir: Path,
+    *,
+    rubric_version: str = "",
+    governance: dict[str, Any] | None = None,
+    open_persona: str | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Single authoritative eligibility evaluator used by audit-import, caliper-health, and status.
+
+    Re-verifies persisted certifications against active rubric_version, current governance thresholds
+    (coverage >= 95%, recall, FPR, zero high-tier P0, zero policy violations, checklist localization),
+    and originating run summaries so stale or low-coverage historical entries can NEVER pass.
+    """
+    gov = dict(DEFAULT_GOVERNANCE)
+    if governance:
+        gov.update(governance)
+    min_recall = float(gov["calibration_min_recall"])
+    max_fpr = float(gov["calibration_max_fpr"])
+    min_cov = float(gov.get("calibration_min_coverage", 0.95))
+    min_rubric_match = float(gov.get("calibration_min_rubric_match", 0.50))
+    allow_p0 = bool(gov.get("calibration_allow_clean_p0", False))
+
+    reg = load_certified_reviewers(state_dir)
+    revs = reg.get("reviewers") or {}
+    out: dict[str, dict[str, Any]] = {}
+
+    for key, entry in sorted(revs.items()):
+        mode = str(entry.get("mode") or ("open" if key.endswith(":open") else "checklist"))
+        alias = str(entry.get("model_alias") or key.split(":", 1)[0])
+        ev = _load_calibration_evidence_for_entry(state_dir, entry)
+        st = (ev or {}).get("stats") or {}
+
+        cov = st.get("coverage_rate") if st.get("coverage_rate") is not None else entry.get("coverage_rate")
+        if cov is None and st.get("evaluated_cases") is not None and st.get("expected_cases"):
+            cov = round(float(st["evaluated_cases"]) / max(1, int(st["expected_cases"])), 4)
+        rec = st.get("defect_recall") if st.get("defect_recall") is not None else entry.get("defect_recall")
+        wfpr = st.get("weighted_clean_fpr")
+        if wfpr is None:
+            wfpr = st.get("clean_control_fpr") if st.get("clean_control_fpr") is not None else entry.get("clean_control_fpr")
+        high_fpr = st.get("high_tier_fpr") if st.get("high_tier_fpr") is not None else entry.get("high_tier_fpr")
+        hp0 = st.get("high_tier_p0_cases")
+        if hp0 is None:
+            hp0 = st.get("clean_control_p0_cases") if st.get("clean_control_p0_cases") is not None else entry.get("clean_control_p0_cases")
+        pol_viols = int(st.get("policy_violation_count", entry.get("policy_violation_count", 0)) or 0)
+        loc_rec = st.get("defect_localization_recall")
+        if loc_rec is None:
+            loc_rec = entry.get("defect_localization_recall")
+        tp_v = st.get("tp", entry.get("tp"))
+        fn_v = st.get("fn", entry.get("fn"))
+        fp_v = st.get("fp", entry.get("fp"))
+        tn_v = st.get("tn", entry.get("tn"))
+        pos_n = (int(tp_v) + int(fn_v)) if (tp_v is not None and fn_v is not None) else None
+        neg_n = (int(fp_v) + int(tn_v)) if (fp_v is not None and tn_v is not None) else None
+        entry_rv = str(entry.get("rubric_version") or "")
+        entry_persona = entry.get("open_persona")
+
+        reasons: list[str] = []
+        status = "CERTIFIED"
+        if rubric_version and mode == "checklist" and entry_rv and entry_rv != rubric_version:
+            reasons.append(f"STALE_RUBRIC: certified on '{entry_rv}', active rubric is '{rubric_version}'")
+            status = "STALE_RUBRIC"
+        elif rubric_version and mode == "open" and entry_rv and entry_rv != rubric_version:
+            reasons.append(f"STALE_RUBRIC: certified on '{entry_rv}', active rubric is '{rubric_version}'")
+            status = "STALE_RUBRIC"
+        if open_persona and mode == "open" and entry_persona and entry_persona != open_persona:
+            reasons.append(f"PERSONA_MISMATCH: certified with '{entry_persona}', requested '{open_persona}'")
+            if status == "CERTIFIED":
+                status = "PERSONA_MISMATCH"
+        if not bool(entry.get("passed_gate")):
+            reasons.append("FAILED_VAL_GATE: recorded passed_gate=False")
+            if status == "CERTIFIED":
+                status = "FAILED_VAL_GATE"
+        if cov is None:
+            reasons.append("MISSING_COVERAGE_EVIDENCE: coverage_rate unavailable; re-certify on --split val")
+            if status == "CERTIFIED":
+                status = "INSUFFICIENT_COVERAGE"
+        elif float(cov) < min_cov:
+            reasons.append(f"LOW_COVERAGE: {float(cov):.1%} < {min_cov:.1%}")
+            if status == "CERTIFIED":
+                status = "INSUFFICIENT_COVERAGE"
+        if pos_n is not None and pos_n < 1:
+            reasons.append("NO_DEFECT_CASES_EVALUATED")
+            if status == "CERTIFIED":
+                status = "FAILED_VAL_GATE"
+        if rec is None or float(rec) < min_recall:
+            reasons.append(f"LOW_RECALL: {rec} < {min_recall}")
+            if status == "CERTIFIED":
+                status = "FAILED_VAL_GATE"
+        if neg_n is not None and neg_n < 1:
+            reasons.append("NO_CLEAN_CONTROLS_EVALUATED")
+            if status == "CERTIFIED":
+                status = "FAILED_VAL_GATE"
+        if wfpr is None or float(wfpr) > max_fpr:
+            reasons.append(f"HIGH_FPR: {wfpr} > {max_fpr}")
+            if status == "CERTIFIED":
+                status = "FAILED_VAL_GATE"
+        if high_fpr is not None and float(high_fpr) > max_fpr:
+            reasons.append(f"HIGH_TIER_FPR_EXCEEDED: {high_fpr} > {max_fpr}")
+            if status == "CERTIFIED":
+                status = "FAILED_VAL_GATE"
+        if not allow_p0 and hp0 is not None and int(hp0) > 0:
+            reasons.append(f"CLEAN_CONTROL_P0: {hp0}")
+            if status == "CERTIFIED":
+                status = "FAILED_VAL_GATE"
+        if pol_viols > 0:
+            reasons.append(f"POLICY_VIOLATIONS: {pol_viols}")
+            if status == "CERTIFIED":
+                status = "FAILED_VAL_GATE"
+        if mode == "checklist" and loc_rec is not None and float(loc_rec) < min_rubric_match:
+            reasons.append(f"LOW_DEFECT_LOCALIZATION: {float(loc_rec):.1%} < {min_rubric_match:.1%}")
+            if status == "CERTIFIED":
+                status = "FAILED_VAL_GATE"
+
+        eligible = len(reasons) == 0
+        out[key] = {
+            "key": key,
+            "model_alias": alias,
+            "reviewer_id": entry.get("reviewer_id") or f"{alias}_{mode}",
+            "reviewer_family": entry.get("reviewer_family"),
+            "mode": mode,
+            "rubric_version": entry_rv or None,
+            "open_persona": entry_persona,
+            "run_id": entry.get("run_id"),
+            "certified_at": entry.get("certified_at"),
+            "eligible": eligible,
+            "status": "CERTIFIED" if eligible else status,
+            "reasons": reasons,
+            "coverage_rate": cov,
+            "defect_recall": rec,
+            "defect_localization_recall": loc_rec,
+            "errata_recall": st.get("errata_recall"),
+            "weighted_clean_fpr": wfpr,
+            "high_tier_fpr": high_fpr,
+            "high_tier_p0_cases": hp0,
+            "per_tier_stats": st.get("per_tier_stats") or {},
+            "per_length_bucket_stats": st.get("per_length_bucket_stats") or {},
+            "length_distortion_alarm": bool(st.get("length_distortion_alarm", False)),
+            "length_distortion_reasons": st.get("length_distortion_reasons") or [],
+            "tier_monotonicity_ok": st.get("tier_monotonicity_ok"),
+        }
+    return out
 
 
 def check_reviewer_certifications(
@@ -510,16 +732,22 @@ def check_reviewer_certifications(
     models: list[str],
     *,
     mode: str,
+    rubric_version: str = "",
+    governance: dict[str, Any] | None = None,
+    open_persona: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Return warnings for any host reviewer that has not passed val-split calibration for the requested mode."""
-    reg = load_certified_reviewers(state_dir)
-    revs = reg.get("reviewers") or {}
+    """Return warnings for any host reviewer lacking valid active val-split certification for mode & rubric."""
+    evals = evaluate_active_certifications(
+        state_dir,
+        rubric_version=rubric_version,
+        governance=governance,
+        open_persona=open_persona,
+    )
     warnings: list[dict[str, Any]] = []
     for m in models:
-        entry = revs.get(f"{m}:{mode}")
-        if entry is None and "@" in m:
-            entry = revs.get(f"{m.split('@', 1)[0]}:{mode}")
-        if entry is None:
+        alias = m.split("@", 1)[0] if "@" in m else m
+        ev = evals.get(f"{alias}:{mode}")
+        if ev is None:
             warnings.append(
                 {
                     "model": m,
@@ -528,20 +756,20 @@ def check_reviewer_certifications(
                     "message": f"Reviewer {m} ({mode}) has not been certified on --split val yet.",
                 }
             )
-        elif not entry.get("passed_gate"):
+        elif not ev["eligible"]:
             warnings.append(
                 {
                     "model": m,
                     "mode": mode,
-                    "status": "FAILED_VAL_GATE",
-                    "defect_recall": entry.get("defect_recall"),
-                    "clean_control_fpr": entry.get("clean_control_fpr"),
-                    "clean_control_p0_cases": entry.get("clean_control_p0_cases"),
-                    "run_id": entry.get("run_id"),
-                    "message": (
-                        f"Reviewer {m} ({mode}) failed the val calibration gate "
-                        f"(recall={entry.get('defect_recall')}, fpr={entry.get('clean_control_fpr')}, p0={entry.get('clean_control_p0_cases')})."
-                    ),
+                    "status": ev["status"],
+                    "reasons": ev["reasons"],
+                    "coverage_rate": ev.get("coverage_rate"),
+                    "defect_recall": ev.get("defect_recall"),
+                    "clean_control_fpr": ev.get("weighted_clean_fpr"),
+                    "clean_control_p0_cases": ev.get("high_tier_p0_cases"),
+                    "rubric_version": ev.get("rubric_version"),
+                    "run_id": ev.get("run_id"),
+                    "message": f"Reviewer {m} ({mode}) failed active certification ({ev['status']}): {'; '.join(ev['reasons'])}",
                 }
             )
     return warnings
@@ -589,17 +817,24 @@ def export_blind_packets(
     manifest = []
     blind_cases = []
     key_cases = {}
+    blind_to_real: dict[str, str] = {}
+    real_to_blind: dict[str, str] = {}
     sample_txt = ""
-    for item in items:
+    dataset_hash_parts: list[str] = []
+    for idx, item in enumerate(items, 1):
         txt = load_case_text(target_repo, item, state_dir=state_dir, gt_dir=gt_dir)
         if not sample_txt:
             sample_txt = txt
-        cid = item["case_id"]
-        pkt_file = cases_dir / f"{cid}.txt"
+        real_cid = str(item["case_id"])
+        blind_id = f"BLIND_{idx:03d}"
+        blind_to_real[blind_id] = real_cid
+        real_to_blind[real_cid] = blind_id
+        dataset_hash_parts.append(f"{real_cid}:{canonical_text_hash(txt)}:{item.get('expected_verdict', '')}")
+        pkt_file = cases_dir / f"{blind_id}.txt"
         pkt_file.write_text(txt, encoding="utf-8")
-        manifest.append({"case_id": cid, "genre": item["genre"], "file": str(pkt_file), "chars": len(txt)})
+        manifest.append({"blind_id": blind_id, "case_id": real_cid, "genre": item["genre"], "file": str(pkt_file), "chars": len(txt)})
         case_entry: dict[str, Any] = {
-            "case_id": cid,
+            "case_id": blind_id,
             "genre": item["genre"],
             "source_brief": item.get("source_brief", ""),
             "text": txt,
@@ -609,14 +844,16 @@ def export_blind_packets(
                 txt, item["genre"], item.get("source_brief", ""), domain=domain_str
             )
         blind_cases.append(case_entry)
-        key_cases[cid] = {
-            "case_id": cid,
+        key_cases[real_cid] = {
+            "case_id": real_cid,
+            "blind_id": blind_id,
             "split": item.get("split", split),
             "genre": item["genre"],
             "chars": len(txt),
             "wall_sec": item.get("wall_sec"),
             "has_docx": bool(item.get("has_docx", False)),
         }
+    dataset_sha256 = sha256_text("\n".join(sorted(dataset_hash_parts)))[:16]
 
     use_zh = _is_cjk_heavy(sample_txt)
     persona_tag, persona_txt = resolve_open_persona(cfg, open_persona, use_zh=use_zh)
@@ -673,7 +910,8 @@ def export_blind_packets(
         out_dir=out_dir,
         item_count=len(manifest),
         shard_count=len(chunks),
-        extra={"split": split, "mode": mode},
+        shard_files=shard_files,
+        extra={"split": split, "mode": mode, "open_persona": persona_tag if mode == "open" else None},
     )
     write_json(priv_dir / "blind_manifest.json", {"rubric_version": rubric["rubric_version"], "split": split, "mode": mode, "cases": manifest})
     write_json(
@@ -684,6 +922,9 @@ def export_blind_packets(
             "mode": mode,
             "open_persona": persona_tag if mode == "open" else None,
             "rubric_version": rubric["rubric_version"],
+            "dataset_sha256": dataset_sha256,
+            "blind_to_real": blind_to_real,
+            "real_to_blind": real_to_blind,
             "cases": key_cases,
             "ground_truth": items,
         },
@@ -796,6 +1037,8 @@ def import_calibration_verdicts(
     split = str(key_obj.get("split") or "all")
     mode = str(key_obj.get("mode") or "checklist")
     persona_tag = key_obj.get("open_persona")
+    dataset_sha256 = str(key_obj.get("dataset_sha256") or "")
+    blind_to_real: dict[str, str] = key_obj.get("blind_to_real") or {}
     items = key_obj.get("ground_truth") or []
     cases_meta = key_obj.get("cases") or {}
 
@@ -811,12 +1054,15 @@ def import_calibration_verdicts(
     parse_failures: list[dict[str, Any]] = []
     coverage_by_reviewer: dict[str, dict[str, Any]] = {}
     policy_violations_by_reviewer: dict[str, int] = {}
+    reviewer_families: dict[str, str] = {}
     expected_reviewers: list[str] = []
     judge_ids: list[str] = []
 
     for judge_id, judge_family, paths in grouped:
         judge_ids.append(judge_id)
         reviewer_id = f"{judge_id}_{mode}"
+        reviewer_families[judge_id] = judge_family
+        reviewer_families[reviewer_id] = judge_family
         expected_reviewers.append(reviewer_id)
         valid_for_judge = 0
         pol_viol_count = 0
@@ -830,12 +1076,13 @@ def import_calibration_verdicts(
             for raw_v in rows_in:
                 if not isinstance(raw_v, dict):
                     continue
-                cid = str(raw_v.get("case_id") or "")
+                raw_cid = str(raw_v.get("case_id") or "").strip()
+                cid = blind_to_real.get(raw_cid, "" if blind_to_real else raw_cid)
                 cmeta = cases_meta.get(cid)
                 if not cmeta or cid in seen_cids:
                     continue
                 seen_cids.add(cid)
-                verdict, pvs = _sanitize_verdict(
+                verdict, pvs, fatal_err = _sanitize_verdict(
                     raw_v,
                     run_id=run_id,
                     build_commit=build_commit,
@@ -849,6 +1096,9 @@ def import_calibration_verdicts(
                     strict_calibration=True,
                 )
                 pol_viol_count += len(pvs)
+                if fatal_err or verdict is None:
+                    parse_failures.append({"judge_id": judge_id, "case_id": cid, "errors": [fatal_err or "malformed verdict"]})
+                    continue
                 if mode == "open":
                     lat_info = None
                     if cmeta.get("wall_sec") is not None:
@@ -864,6 +1114,7 @@ def import_calibration_verdicts(
                     )
                 errs = validate_verdict(verdict, rmap)
                 if errs:
+                    pol_viol_count += len(errs)
                     parse_failures.append({"judge_id": judge_id, "case_id": cid, "errors": errs})
                     continue
                 all_verdicts.append(verdict)
@@ -898,11 +1149,15 @@ def import_calibration_verdicts(
             rubric_version=rubric["rubric_version"],
             run_id=run_id,
             cal_report=score,
+            reviewer_families=reviewer_families,
+            open_persona=persona_tag,
+            dataset_sha256=dataset_sha256,
         )
     expected_total = len(items) * len(grouped)
     summary = {
         "run_type": "calibration",
         "run_id": run_id,
+        "rubric_version": rubric["rubric_version"],
         "split": split,
         "mode": mode,
         "open_persona": persona_tag if mode == "open" else None,
@@ -953,21 +1208,35 @@ def export_audit_packets(
     persona_tag, persona_txt = resolve_open_persona(cfg, open_persona, use_zh=_is_cjk_heavy(first_txt))
     domain_str = str(cfg.get("domain") or "general_writing")
 
-    chk_cases = [
-        {"case_id": it["case_id"], "genre": it["genre"], "source_brief": it.get("source_brief", ""), "text": it["text"]}
-        for it in drafts_items
-    ]
-    # Never leak latency/telemetry signals into the blind prose packet; latency is merged deterministically on import.
-    opn_cases = [
-        {
-            "case_id": it["case_id"],
-            "genre": it["genre"],
-            "recipient_role_hint": infer_recipient_role(it["text"], it["genre"], it.get("source_brief", ""), domain=domain_str),
-            "source_brief": it.get("source_brief", ""),
-            "text": it["text"],
-        }
-        for it in drafts_items
-    ]
+    ordered_items = list(drafts_items)
+    rng = random.Random(int(sha256_text(packet_id)[:8], 16))
+    rng.shuffle(ordered_items)
+    blind_to_real: dict[str, str] = {}
+    real_to_blind: dict[str, str] = {}
+    source_hashes: dict[str, str] = {}
+    chk_cases: list[dict[str, Any]] = []
+    opn_cases: list[dict[str, Any]] = []
+    for idx, it in enumerate(ordered_items, 1):
+        real_cid = str(it["case_id"])
+        blind_id = f"ITEM_{idx:03d}"
+        blind_to_real[blind_id] = real_cid
+        real_to_blind[real_cid] = blind_id
+        pm = (positive_meta or {}).get(real_cid) or {}
+        src_hash = str(it.get("source_sha256") or pm.get("source_sha256") or canonical_text_hash(it["text"]))
+        source_hashes[real_cid] = src_hash
+        chk_cases.append(
+            {"case_id": blind_id, "genre": it["genre"], "source_brief": it.get("source_brief", ""), "text": it["text"]}
+        )
+        # Never leak latency/telemetry signals or raw case_id into the blind prose packet.
+        opn_cases.append(
+            {
+                "case_id": blind_id,
+                "genre": it["genre"],
+                "recipient_role_hint": infer_recipient_role(it["text"], it["genre"], it.get("source_brief", ""), domain=domain_str),
+                "source_brief": it.get("source_brief", ""),
+                "text": it["text"],
+            }
+        )
 
     chk_chunks = _chunk_list(chk_cases, shard_size)
     opn_chunks = _chunk_list(opn_cases, shard_size)
@@ -997,7 +1266,12 @@ def export_audit_packets(
         out_dir=out_dir,
         item_count=len(drafts_items),
         shard_count=len(chk_chunks),
-        extra={"open_persona": persona_tag},
+        shard_files=chk_shard_files + opn_shard_files,
+        extra={
+            "open_persona": persona_tag,
+            "checklist_shards": chk_shard_files,
+            "open_shards": opn_shard_files,
+        },
     )
     write_json(
         priv_dir / "audit_meta.json",
@@ -1006,6 +1280,9 @@ def export_audit_packets(
             "domain": domain_str,
             "rubric_version": rubric["rubric_version"],
             "open_persona": persona_tag,
+            "blind_to_real": blind_to_real,
+            "real_to_blind": real_to_blind,
+            "source_hashes": source_hashes,
             "drafts_items": drafts_items,
             "latency_records": latency_records or [],
             "positive_meta": positive_meta or {},
@@ -1107,8 +1384,9 @@ def import_audit_verdicts(
     run_kind: str = "auto",
     min_progress_batch: int = 12,
     require_certified: bool = False,
+    sandbox_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Import checklist + optional adversarial verdicts (merging shards per judge) and run full governance."""
+    """Import checklist + adversarial verdicts (merging shards per judge), enforcing dual-channel & content freshness."""
     from ledger import load_validated_verdicts, summarize_verdicts
     from open_diff import compare_checklist_vs_open
     from reconstruct import _fact_token_recall, evaluate_length_guard
@@ -1123,19 +1401,44 @@ def import_audit_verdicts(
     drafts_items: list[dict[str, str]] = meta.get("drafts_items") or []
     latency_records: list[dict[str, Any]] = meta.get("latency_records") or []
     positive_meta: dict[str, dict[str, Any]] = meta.get("positive_meta") or {}
+    blind_to_real: dict[str, str] = meta.get("blind_to_real") or {}
+    source_hashes: dict[str, str] = meta.get("source_hashes") or {}
     domain_str = str(meta.get("domain") or cfg.get("domain") or "general_writing")
     persona_tag = str(meta.get("open_persona") or "strict_recipient")
 
     chk_grouped = group_verdict_sources(checklist_sources)
     opn_grouped = group_verdict_sources(list(open_sources or []))
 
+    if require_certified and not opn_grouped:
+        raise ValueError(
+            "--require-certified production audit requires both --checklist-verdicts and --open-verdicts "
+            "(checklist-only runs are exploratory and ineligible for production certification)."
+        )
+
     rmap = rubric_item_map(rubric)
     build_commit = git_head_short(target_repo)
 
     chk_ids = [jid for jid, _, _ in chk_grouped]
     opn_ids = [jid for jid, _, _ in opn_grouped]
-    uncal_chk = check_reviewer_certifications(state_dir, chk_ids, mode="checklist")
-    uncal_opn = check_reviewer_certifications(state_dir, opn_ids, mode="open") if opn_ids else []
+    uncal_chk = check_reviewer_certifications(
+        state_dir,
+        chk_ids,
+        mode="checklist",
+        rubric_version=rubric["rubric_version"],
+        governance=cfg.get("governance"),
+    )
+    uncal_opn = (
+        check_reviewer_certifications(
+            state_dir,
+            opn_ids,
+            mode="open",
+            rubric_version=rubric["rubric_version"],
+            governance=cfg.get("governance"),
+            open_persona=persona_tag,
+        )
+        if opn_ids
+        else []
+    )
     uncalibrated_warnings = uncal_chk + uncal_opn
     if require_certified and uncalibrated_warnings:
         raise ValueError(
@@ -1144,7 +1447,8 @@ def import_audit_verdicts(
         )
 
     runs_root = state_dir / "runs"
-    prior_seen_cases: set[str] = set()
+    prior_seen_hashes: set[str] = set()
+    prior_seen_legacy_cases: set[str] = set()
     if runs_root.is_dir():
         for prev_dir in runs_root.iterdir():
             if not prev_dir.is_dir() or prev_dir.name == run_id or is_calibration_run_dir(prev_dir):
@@ -1156,8 +1460,11 @@ def import_audit_verdicts(
                         if '"case_id"' in line:
                             try:
                                 obj = json.loads(line)
-                                if obj.get("case_id"):
-                                    prior_seen_cases.add(str(obj["case_id"]))
+                                sh = str(obj.get("source_content_sha256") or "").strip()
+                                if sh:
+                                    prior_seen_hashes.add(sh)
+                                elif obj.get("case_id"):
+                                    prior_seen_legacy_cases.add(str(obj["case_id"]))
                             except Exception:
                                 pass
 
@@ -1187,12 +1494,13 @@ def import_audit_verdicts(
                 for rv in rows_in:
                     if not isinstance(rv, dict):
                         continue
-                    cid = str(rv.get("case_id") or "")
+                    raw_cid = str(rv.get("case_id") or "").strip()
+                    cid = blind_to_real.get(raw_cid, "" if blind_to_real else raw_cid)
                     if cid not in item_map or cid in seen_cids:
                         continue
                     seen_cids.add(cid)
                     r_id = f"{jid}_{mode}"
-                    v, _ = _sanitize_verdict(
+                    v, _, fatal_err = _sanitize_verdict(
                         rv,
                         run_id=run_id,
                         build_commit=build_commit,
@@ -1205,12 +1513,18 @@ def import_audit_verdicts(
                         rmap=rmap,
                         strict_calibration=False,
                     )
+                    if fatal_err or v is None:
+                        fails.append({"judge_id": jid, "case_id": cid, "mode": mode, "errors": [fatal_err or "malformed verdict"]})
+                        continue
                     if mode == "open":
                         v = _apply_strict_recipient_gates(v, latency_info=lat_by_cid.get(cid))
                     errs = validate_verdict(v, rmap)
                     if errs:
                         fails.append({"judge_id": jid, "case_id": cid, "mode": mode, "errors": errs})
                         continue
+                    sh = source_hashes.get(cid)
+                    if sh:
+                        v["source_content_sha256"] = sh
                     out_v.append(v)
                     m_valid += 1
             cov[jid] = {
@@ -1231,26 +1545,47 @@ def import_audit_verdicts(
 
     min_cov = float((cfg.get("governance") or {}).get("calibration_min_coverage", 0.95))
     chk_cov_ok = bool(chk_cov) and all(c["rate"] >= min_cov for c in chk_cov.values())
+    has_open_channel = bool(opn_grouped) and bool(opn_verdicts)
     opn_cov_ok = (not opn_grouped) or (bool(opn_cov) and all(c["rate"] >= min_cov for c in opn_cov.values()))
+    dual_channel_complete = bool(chk_verdicts) and chk_cov_ok and has_open_channel and opn_cov_ok
     audit_coverage_ok = bool(drafts_items) and bool(chk_verdicts) and chk_cov_ok and opn_cov_ok
+    evidence_level = "dual_channel_production" if dual_channel_complete else "exploratory_checklist_only"
 
     evaluated_cids = sorted({v["case_id"] for v in chk_verdicts})
-    fresh_cases = [c for c in evaluated_cids if c not in prior_seen_cases]
-    retest_cases = [c for c in evaluated_cids if c in prior_seen_cases]
+    fresh_cases: list[str] = []
+    retest_cases: list[str] = []
+    for cid in evaluated_cids:
+        sh = source_hashes.get(cid)
+        if sh:
+            if sh in prior_seen_hashes:
+                retest_cases.append(cid)
+            else:
+                fresh_cases.append(cid)
+        elif cid in prior_seen_legacy_cases:
+            retest_cases.append(cid)
+        else:
+            fresh_cases.append(cid)
+
     eff_kind = run_kind if run_kind in ("progress", "retest") else ("retest" if is_retest_run_id(run_id) else "progress")
     prog_reasons: list[str] = []
     if not audit_coverage_ok:
         prog_reasons.append(f"INCOMPLETE_AUDIT_COVERAGE: one or more reviewers fell below {min_cov:.0%} shard coverage")
+    if not dual_channel_complete:
+        prog_reasons.append("MISSING_OPEN_CHANNEL: checklist-only audit is exploratory and ineligible for production progress")
     if eff_kind != "progress":
         prog_reasons.append("RETEST_RUN_KIND: retest runs verify targeted fixes and do not count on progress curves")
     if len(evaluated_cids) < min_progress_batch:
         prog_reasons.append(f"SMALL_BATCH_LT_{min_progress_batch}: only {len(evaluated_cids)} evaluated cases (recommended >= {min_progress_batch})")
     if len(fresh_cases) < min_progress_batch and eff_kind == "progress":
         prog_reasons.append(f"INSUFFICIENT_FRESH_CASES: {len(fresh_cases)} fresh vs {len(retest_cases)} repeated")
+    if uncal_chk:
+        prog_reasons.append("UNCALIBRATED_CHECKLIST_REVIEWER: checklist reviewer lacks active val certification")
     if uncal_opn:
-        prog_reasons.append("UNCALIBRATED_OPEN_REVIEWER: open adversarial reviewer has not passed val gate")
+        prog_reasons.append("UNCALIBRATED_OPEN_REVIEWER: open adversarial reviewer lacks active val certification")
     progress_validity = {
         "run_kind": eff_kind,
+        "evidence_level": evidence_level,
+        "dual_channel_complete": dual_channel_complete,
         "counts_as_progress": len(prog_reasons) == 0,
         "total_cases": len(drafts_items),
         "evaluated_cases": len(evaluated_cids),
@@ -1287,9 +1622,11 @@ def import_audit_verdicts(
     wl_path = state_dir / "watchlist.json"
     wl = load_watchlist(wl_path)
     history_rows = []
+    skipped_history_runs: list[str] = []
     if runs_root.is_dir():
         chk_res = chk_path.resolve()
-        for hp in sorted(runs_root.glob("*/verdicts.jsonl")):
+        hist_files = sorted(runs_root.glob("*/verdicts.jsonl"), key=lambda hp: (run_timestamp_key(hp.parent), hp.parent.name))
+        for hp in hist_files:
             if hp.resolve() == chk_res or is_calibration_run_dir(hp.parent):
                 continue
             try:
@@ -1297,11 +1634,19 @@ def import_audit_verdicts(
                 if hrows:
                     history_rows.append((hp.parent.name, hrows))
             except ValueError:
+                skipped_history_runs.append(hp.parent.name)
                 continue
 
-    ledger_sum = summarize_verdicts(chk_verdicts, rmap, watchlist=wl, history_run_rows=history_rows, governance=cfg["governance"])
+    ledger_sum = summarize_verdicts(
+        chk_verdicts,
+        rmap,
+        watchlist=wl,
+        history_run_rows=history_rows,
+        governance=cfg["governance"],
+        skipped_history_runs=skipped_history_runs,
+    )
     stop_blocked_by_open = False
-    if (open_p01_findings > 0 or not audit_coverage_ok) and ledger_sum.get("stop_signal"):
+    if (open_p01_findings > 0 or not dual_channel_complete) and ledger_sum.get("stop_signal"):
         ledger_sum["stop_signal"] = False
         stop_blocked_by_open = open_p01_findings > 0
     wl_ing = ingest_verdicts(wl, chk_verdicts, governance=cfg["governance"])
@@ -1325,7 +1670,7 @@ def import_audit_verdicts(
     save_watchlist(wl_path, wl)
 
     req_families = {fam for _, fam, _ in chk_grouped}
-    dual_degraded = (not audit_coverage_ok) or (
+    dual_degraded = (not dual_channel_complete) or (
         len(chk_grouped) >= 2
         and (
             any(c["rate"] < min_cov for c in chk_cov.values())
@@ -1464,12 +1809,15 @@ def import_audit_verdicts(
     )
     floor_gate = {
         "role": "floor_gate_only",
+        "evidence_level": evidence_level,
+        "dual_channel_complete": dual_channel_complete,
         "coverage_ok": audit_coverage_ok,
         "min_coverage_required": min_cov,
         "checklist_p0_rate": ledger_sum.get("p0_rate"),
         "open_pass_rate": open_pass_rate,
-        "passed_floor": audit_coverage_ok and (ledger_sum.get("p0_cases", 0) == 0) and (open_flagged_cases == 0),
-        "note": "Single-draft pass rate is a floor gate only. True progress is measured by paired Turing fool rate, healthy length ratio, and fact retention.",
+        "checklist_floor_passed": audit_coverage_ok and (ledger_sum.get("p0_cases", 0) == 0),
+        "passed_floor": dual_channel_complete and (ledger_sum.get("p0_cases", 0) == 0) and (open_flagged_cases == 0),
+        "note": "Single-draft pass rate is a floor gate only and requires both checklist and adversarial open channels. True progress is measured by paired Turing fool rate, healthy length ratio, and fact retention.",
     }
 
     summary = {
@@ -1477,6 +1825,8 @@ def import_audit_verdicts(
         "run_id": run_id,
         "recorded_at": utc_now_iso(),
         "host_harness_import": True,
+        "evidence_level": evidence_level,
+        "dual_channel_complete": dual_channel_complete,
         "audit_coverage_ok": audit_coverage_ok,
         "domain": domain_str,
         "draft_count": len(drafts_items),
@@ -1506,6 +1856,16 @@ def import_audit_verdicts(
         "open_watchlist_ingest": open_ing,
     }
     write_json(run_dir / "draft_audit_summary.json", summary)
-    mark_packet_imported(state_dir, packet_dir, packet_type="audit", run_id=run_id, complete=audit_coverage_ok)
+    mark_packet_imported(state_dir, packet_dir, packet_type="audit", run_id=run_id, complete=dual_channel_complete)
+    if sandbox_dir is not None:
+        from sandbox import record_sandbox_evaluation
+
+        record_sandbox_evaluation(
+            sandbox_dir,
+            kind="audit",
+            run_id=run_id,
+            passed=bool(floor_gate["passed_floor"] and not gaming_alarm["suspected_gaming"]),
+            details={"dual_channel_complete": dual_channel_complete, "gaming_alarm": gaming_alarm["suspected_gaming"]},
+        )
     return summary
 

@@ -5,26 +5,32 @@ import json
 from pathlib import Path
 from typing import Any
 
-from calibrator import load_certified_reviewers
-from common import utc_now_iso, write_json
+from calibrator import evaluate_active_certifications
+from common import run_timestamp_key, utc_now_iso, write_json
 from corpus_conveyor import summarize_conveyor
 
 
 def build_caliper_health_report(
     state_dir: Path,
     *,
+    rubric_version: str = "",
+    governance: dict[str, Any] | None = None,
     calibration_files: list[Path] | None = None,
     gold_vs_gold_files: list[Path] | None = None,
     out_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Build pass/demoted caliper health table from latest weighted val calibrations & gold-vs-gold runs."""
+    """Build pass/demoted caliper health table aligned strictly with active certification eligibility."""
     runs_dir = state_dir / "runs"
     conveyor_sum = summarize_conveyor(state_dir)
-    cert_reg = load_certified_reviewers(state_dir).get("reviewers") or {}
+    active_certs = evaluate_active_certifications(
+        state_dir,
+        rubric_version=rubric_version,
+        governance=governance,
+    )
 
     cal_paths: list[Path] = list(calibration_files or [])
     if not cal_paths and runs_dir.is_dir():
-        for p in sorted(runs_dir.glob("*/calibration_summary_*.json"), key=lambda x: x.stat().st_mtime):
+        for p in sorted(runs_dir.glob("*/calibration_summary_*.json"), key=lambda x: (run_timestamp_key(x.parent), x.stat().st_mtime)):
             try:
                 obj = json.loads(p.read_text(encoding="utf-8"))
                 if obj.get("split") == "val":
@@ -34,7 +40,10 @@ def build_caliper_health_report(
 
     gvg_paths: list[Path] = list(gold_vs_gold_files or [])
     if not gvg_paths and runs_dir.is_dir():
-        gvg_paths = sorted(runs_dir.glob("*/gold_vs_gold_summary.json"), key=lambda x: x.stat().st_mtime)
+        gvg_paths = sorted(
+            runs_dir.glob("*/gold_vs_gold_summary.json"),
+            key=lambda x: (run_timestamp_key(x.parent), x.stat().st_mtime),
+        )
 
     latest_cal: dict[str, dict[str, Any]] = {}
     for cp in cal_paths:
@@ -43,6 +52,17 @@ def build_caliper_health_report(
             mode = str(obj.get("mode") or "checklist")
             run_id = str(obj.get("run_id") or cp.parent.name)
             rep = obj.get("calibration_report") or {}
+            # Infer rubric_version from verdicts file if not stored directly in summary
+            sum_rv = str(obj.get("rubric_version") or "")
+            if not sum_rv:
+                vf = cp.parent / ("verdicts.jsonl" if mode == "checklist" else "open_verdicts.jsonl")
+                if vf.is_file():
+                    first_ln = vf.read_text(encoding="utf-8", errors="ignore").splitlines()
+                    if first_ln:
+                        try:
+                            sum_rv = str(json.loads(first_ln[0]).get("rubric_version") or "")
+                        except Exception:
+                            pass
             for rev_id, st in (rep.get("per_reviewer") or {}).items():
                 alias = rev_id[: -(len(mode) + 1)] if rev_id.endswith(f"_{mode}") else rev_id
                 key = f"{alias}:{mode}"
@@ -50,9 +70,13 @@ def build_caliper_health_report(
                     "key": key,
                     "model": alias,
                     "mode": mode,
+                    "rubric_version": sum_rv or None,
                     "run_id": run_id,
                     "evaluated_cases": st.get("evaluated_cases"),
+                    "expected_cases": st.get("expected_cases"),
+                    "coverage_rate": st.get("coverage_rate"),
                     "defect_recall": st.get("defect_recall"),
+                    "defect_localization_recall": st.get("defect_localization_recall"),
                     "errata_recall": st.get("errata_recall"),
                     "weighted_clean_fpr": st.get("weighted_clean_fpr", st.get("clean_control_fpr")),
                     "raw_clean_fpr": st.get("clean_control_fpr"),
@@ -90,76 +114,116 @@ def build_caliper_health_report(
             continue
 
     rows: list[dict[str, Any]] = []
-    for key in sorted(set(latest_cal) | set(cert_reg)):
+    historical_rows: list[dict[str, Any]] = []
+    for key in sorted(set(latest_cal) | set(active_certs)):
+        reg = active_certs.get(key)
         c = latest_cal.get(key)
-        reg = cert_reg.get(key) or {}
-        model = (c or {}).get("model") or reg.get("model_alias") or key.split(":")[0]
-        mode = (c or {}).get("mode") or reg.get("mode") or "unknown"
-        passed = c["passed_gate"] if c is not None else bool(reg.get("passed_gate"))
-        wfpr = (c or {}).get("weighted_clean_fpr")
-        if wfpr is None:
-            wfpr = reg.get("clean_control_fpr")
-        hp0 = (c or {}).get("high_tier_p0_cases")
-        if hp0 is None:
-            hp0 = reg.get("clean_control_p0_cases")
-        rec = (c or {}).get("defect_recall")
-        if rec is None:
-            rec = reg.get("defect_recall")
-        status = "CERTIFIED" if passed else "DEMOTED"
-        rows.append(
-            {
+        if reg is not None:
+            # Certified registry evaluated through the single authoritative eligibility function
+            status = reg["status"] if reg["eligible"] else (reg["status"] if reg["status"] in ("STALE_RUBRIC", "INSUFFICIENT_COVERAGE", "PERSONA_MISMATCH") else "DEMOTED")
+            row = {
                 "caliper": key,
-                "model": model,
-                "mode": mode,
-                "run_id": (c or {}).get("run_id") or reg.get("run_id"),
+                "model": reg["model_alias"],
+                "mode": reg["mode"],
+                "rubric_version": reg.get("rubric_version"),
+                "run_id": reg.get("run_id"),
                 "status": status,
-                "defect_recall": rec,
-                "errata_recall": (c or {}).get("errata_recall"),
-                "weighted_clean_fpr": wfpr,
-                "high_tier_fpr": (c or {}).get("high_tier_fpr"),
-                "high_tier_p0": hp0,
-                "per_tier_stats": (c or {}).get("per_tier_stats") or {},
-                "per_length_bucket_stats": (c or {}).get("per_length_bucket_stats") or {},
-                "length_distortion_alarm": bool((c or {}).get("length_distortion_alarm", False)),
-                "length_distortion_reasons": (c or {}).get("length_distortion_reasons") or [],
-                "tier_monotonicity_ok": (c or {}).get("tier_monotonicity_ok"),
+                "eligible": reg["eligible"],
+                "ineligibility_reasons": reg["reasons"],
+                "coverage_rate": reg.get("coverage_rate"),
+                "defect_recall": reg.get("defect_recall"),
+                "defect_localization_recall": reg.get("defect_localization_recall"),
+                "errata_recall": reg.get("errata_recall") if reg.get("errata_recall") is not None else (c or {}).get("errata_recall"),
+                "weighted_clean_fpr": reg.get("weighted_clean_fpr"),
+                "high_tier_fpr": reg.get("high_tier_fpr") if reg.get("high_tier_fpr") is not None else (c or {}).get("high_tier_fpr"),
+                "high_tier_p0": reg.get("high_tier_p0_cases"),
+                "per_tier_stats": reg.get("per_tier_stats") or (c or {}).get("per_tier_stats") or {},
+                "per_length_bucket_stats": reg.get("per_length_bucket_stats") or (c or {}).get("per_length_bucket_stats") or {},
+                "length_distortion_alarm": bool(reg.get("length_distortion_alarm") or (c or {}).get("length_distortion_alarm", False)),
+                "length_distortion_reasons": reg.get("length_distortion_reasons") or (c or {}).get("length_distortion_reasons") or [],
+                "tier_monotonicity_ok": reg.get("tier_monotonicity_ok") if reg.get("tier_monotonicity_ok") is not None else (c or {}).get("tier_monotonicity_ok"),
             }
-        )
+            rows.append(row)
+        elif c is not None:
+            # Historical run not in active certified registry — NEVER falsely advertise as CERTIFIED!
+            c_rv = c.get("rubric_version")
+            is_stale = bool(rubric_version and c_rv and c_rv != rubric_version)
+            st_lbl = "STALE_RUBRIC" if is_stale else "UNREGISTERED_HISTORICAL"
+            historical_rows.append(
+                {
+                    "caliper": key,
+                    "model": c["model"],
+                    "mode": c["mode"],
+                    "rubric_version": c_rv,
+                    "run_id": c["run_id"],
+                    "status": st_lbl,
+                    "eligible": False,
+                    "ineligibility_reasons": [
+                        f"Not present in active certified_reviewers.json (run rubric={c_rv or 'unknown'}, active={rubric_version or 'unspecified'})"
+                    ],
+                    "coverage_rate": c.get("coverage_rate"),
+                    "defect_recall": c.get("defect_recall"),
+                    "errata_recall": c.get("errata_recall"),
+                    "weighted_clean_fpr": c.get("weighted_clean_fpr"),
+                    "high_tier_fpr": c.get("high_tier_fpr"),
+                    "high_tier_p0": c.get("high_tier_p0_cases"),
+                    "per_tier_stats": c.get("per_tier_stats") or {},
+                    "per_length_bucket_stats": c.get("per_length_bucket_stats") or {},
+                    "length_distortion_alarm": bool(c.get("length_distortion_alarm", False)),
+                    "length_distortion_reasons": c.get("length_distortion_reasons") or [],
+                    "tier_monotonicity_ok": c.get("tier_monotonicity_ok"),
+                }
+            )
 
     gvg_rows = list(latest_gvg.values())
     report = {
         "generated_at": utc_now_iso(),
+        "active_rubric_version": rubric_version or None,
         "conveyor_summary": conveyor_sum,
         "calipers": rows,
+        "historical_unregistered_calipers": historical_rows,
         "turing_gold_vs_gold": gvg_rows,
         "certified_count": sum(1 for r in rows if r["status"] == "CERTIFIED"),
-        "demoted_count": sum(1 for r in rows if r["status"] == "DEMOTED"),
+        "demoted_count": sum(1 for r in rows if r["status"] != "CERTIFIED"),
     }
 
     md_lines = [
         "# RedPen Caliper Health Scorecard",
         "",
         f"- Generated at: `{report['generated_at']}`",
+        f"- Active rubric version: `{rubric_version or 'unspecified'}`",
         f"- Conveyor corpus total: `{conveyor_sum['total_docs']}` docs (`sealed={conveyor_sum['by_pool']['sealed']}` / `eval={conveyor_sum['by_pool']['eval']}` / `calibrate={conveyor_sum['by_pool']['calibrate']}` / `retired={conveyor_sum['by_pool']['retired']}`)",
         f"- Quality tier breakdown: `high(1.0)={conveyor_sum['by_quality_tier']['high']}` / `medium(0.6)={conveyor_sum['by_quality_tier']['medium']}` / `low(0.25)={conveyor_sum['by_quality_tier']['low']}`",
         "",
-        "## 1. Review Calipers (Weighted FPR, Defect Recall & Tier Discrimination)",
+        "## 1. Review Calipers (Weighted FPR, Defect Recall & Active Eligibility)",
         "",
-        "| Caliper | Status | Defect Recall | Errata Recall | Weighted FPR | High-Tier FPR / P0 | Medium FPR | Low FPR | Monotonic | Run ID |",
-        "|---|---|---:|---:|---:|---:|---:|---:|---|---|",
+        "| Caliper | Status | Rubric | Coverage | Defect Recall | Errata Recall | Weighted FPR | High-Tier FPR / P0 | Monotonic | Run ID |",
+        "|---|---|---|---:|---:|---:|---:|---:|---|---|",
     ]
     for r in rows:
-        pts = r.get("per_tier_stats") or {}
-        m_fpr = pts.get("medium", {}).get("fpr")
-        l_fpr = pts.get("low", {}).get("fpr")
         h_fpr = r.get("high_tier_fpr")
         h_p0 = r.get("high_tier_p0")
         fmt_pct = lambda v: f"{v*100:.1f}%" if isinstance(v, (int, float)) else "—"
         md_lines.append(
-            f"| `{r['caliper']}` | **{r['status']}** | {fmt_pct(r['defect_recall'])} | {fmt_pct(r['errata_recall'])} "
+            f"| `{r['caliper']}` | **{r['status']}** | `{r.get('rubric_version') or '—'}` | {fmt_pct(r.get('coverage_rate'))} "
+            f"| {fmt_pct(r['defect_recall'])} | {fmt_pct(r['errata_recall'])} "
             f"| {fmt_pct(r['weighted_clean_fpr'])} | {fmt_pct(h_fpr)} / {h_p0 if h_p0 is not None else '—'} "
-            f"| {fmt_pct(m_fpr)} | {fmt_pct(l_fpr)} | {r['tier_monotonicity_ok'] if r['tier_monotonicity_ok'] is not None else '—'} | `{r['run_id']}` |"
+            f"| {r['tier_monotonicity_ok'] if r['tier_monotonicity_ok'] is not None else '—'} | `{r['run_id']}` |"
         )
+    if historical_rows:
+        md_lines += [
+            "",
+            "### Historical / Unregistered Runs (Not Eligible for Active Production Enforcement)",
+            "",
+            "| Caliper | Status | Rubric | Defect Recall | Weighted FPR | Run ID |",
+            "|---|---|---|---:|---:|---|",
+        ]
+        for hr in historical_rows:
+            fmt_pct = lambda v: f"{v*100:.1f}%" if isinstance(v, (int, float)) else "—"
+            md_lines.append(
+                f"| `{hr['caliper']}` | **{hr['status']}** | `{hr.get('rubric_version') or '—'}` "
+                f"| {fmt_pct(hr['defect_recall'])} | {fmt_pct(hr['weighted_clean_fpr'])} | `{hr['run_id']}` |"
+            )
     if gvg_rows:
         md_lines += [
             "",

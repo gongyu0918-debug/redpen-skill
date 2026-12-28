@@ -251,7 +251,7 @@ def extract_latency_records(
             continue
         chars = int(t_arm.get("chars") or len(draft_txt))
         scripts = t_arm.get("scripts_run") or []
-        has_docx = d_docx or any("docx" in str(s).lower() for s in scripts)
+        has_docx = d_docx or any(k in str(s).lower() for s in scripts for k in ("docx", "doc_engine"))
         ref_reads = len(t_arm["ref_reads"]) if isinstance(t_arm.get("ref_reads"), list) else None
         tool_calls = len(t_arm["tool_seq"]) if isinstance(t_arm.get("tool_seq"), list) else None
         records.append(

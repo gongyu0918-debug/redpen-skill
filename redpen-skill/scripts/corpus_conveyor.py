@@ -28,9 +28,22 @@ QUALITY_TIER_WEIGHTS: dict[str, float] = {
     "low": 0.25,
 }
 
-HIGH_ISSUER_LEVELS = {"tier1", "flagship", "high"}
-MEDIUM_ISSUER_LEVELS = {"tier2", "standard", "medium"}
-LOW_ISSUER_LEVELS = {"tier3", "baseline", "low"}
+HIGH_ISSUER_LEVELS = {"tier1", "flagship", "high", "central", "provincial", "soe_central"}
+MEDIUM_ISSUER_LEVELS = {"tier2", "standard", "medium", "municipal", "soe_local", "soe_county_plus"}
+LOW_ISSUER_LEVELS = {"tier3", "baseline", "low", "county_general", "township_street", "grassroots_or_other"}
+
+_ZH_CENTRAL_OR_PROV_RE = re.compile(
+    r"(?:国务院|中共中央|全国人大|最高人民(?:法院|检察院)|国家[一-龥]{1,10}(?:委|部|局|署|办)|"
+    r"(?:财政|教育|民政|司法|自然资源|生态环境|住房城乡建设|交通运输|水利|农业农村|商务|文化和旅游|卫生健康|应急管理|审计|外交|国防|工业和信息化|公安|人力资源社会保障)部|"
+    r"(?:北京|天津|上海|重庆)市(?:人民)?政府|[一-龥]{2,4}(?:省|自治区)(?:人民)?政府|"
+    r"[一-龥]{2,4}(?:省|自治区)[一-龥]{1,10}(?:厅|委|局|办))"
+)
+_ZH_CENTRAL_SOE_RE = re.compile(
+    r"(?:中国(?:石油|石化|海油|国家电网|南方电网|电信|移动|联通|铁路|中车|交建|铁建|中铁|建筑|电建|能建|华能|大唐|华电|国电投|三峡|核工业|航天|航空|船舶|兵器|商飞|五矿|中粮|宝武|中化|邮政|远洋|通用技术|国投|招商局|华润|保利|中煤|中信|光大))"
+)
+_ZH_MUNICIPAL_RE = re.compile(r"[一-龥]{2,6}市(?:人民)?政府|[一-龥]{2,6}市[一-龥]{1,10}(?:局|委|办|财政|发改)")
+_ZH_LOCAL_SOE_RE = re.compile(r"(?:省属|市属|国有|国资|城投|交投|产投|农投|水投|文旅投|国投|集团(?:有限)?公司)")
+_ZH_LOW_GRASSROOTS_RE = re.compile(r"(?:街道办事处|镇人民政府|乡人民政府|村民委员会|社区居委会|村委会)")
 
 GENRE_TO_PURPOSE: dict[str, str] = {
     "policy": "normative_rule",
@@ -48,12 +61,45 @@ GENRE_TO_PURPOSE: dict[str, str] = {
     "advisory": "public_notice_explain",
     "announcement": "public_notice_explain",
     "documentation": "public_notice_explain",
+    "news": "media_news",
     "errata": "errata_correction",
     "correction": "errata_correction",
     "retraction": "errata_correction",
     "journal_paper": "academic_research",
     "thesis": "academic_research",
     "literature_review": "academic_research",
+    # Chinese domain genres
+    "办法": "normative_rule",
+    "意见": "normative_rule",
+    "决定": "normative_rule",
+    "决议": "normative_rule",
+    "应急预案": "normative_rule",
+    "通知": "action_deployment",
+    "通报": "action_deployment",
+    "工作方案": "action_deployment",
+    "会议纪要": "action_deployment",
+    "请示": "upward_report",
+    "工作报告": "upward_report",
+    "调研报告": "upward_report",
+    "整改报告": "upward_report",
+    "政府工作报告": "upward_report",
+    "党代会报告": "upward_report",
+    "绩效与报告": "upward_report",
+    "批复": "reply_coordination",
+    "复函": "reply_coordination",
+    "函": "reply_coordination",
+    "通告公告": "public_notice_explain",
+    "政策解读": "public_notice_explain",
+    "起草说明": "public_notice_explain",
+    "人事任免": "action_deployment",
+    "考察会见简报": "media_commentary",
+    "央媒时评要闻": "media_commentary",
+    "更正勘误": "errata_correction",
+    "学术论文": "academic_research",
+    "学位论文": "academic_research",
+    "开题报告": "academic_research",
+    "文献综述": "academic_research",
+    "新闻报道": "media_news",
 }
 
 _AD_SPAM_RE = re.compile(
@@ -155,10 +201,83 @@ def classify_fine_length_bucket(chars: int) -> str:
     return "extra_long"
 
 
-def infer_genre(title: str, text: str = "", hint: str = "") -> str:
-    if hint:
-        return hint
-    low = f"{title} {text[:360]}".lower()
+def infer_genre(title: str, text: str = "", hint: str = "", *, custom_rules: list[dict[str, str]] | None = None) -> str:
+    if hint and hint.strip():
+        return hint.strip()
+    probe = f"{title} {text[:360]}"
+    low = probe.lower()
+    for rule in custom_rules or []:
+        pat = rule.get("pattern")
+        gname = rule.get("genre")
+        if pat and gname and re.search(pat, probe, re.I):
+            return gname
+
+    # Chinese document genres (checked when title/head contains CJK)
+    if re.search(r"[\u4e00-\u9fff]", probe):
+        if any(k in probe for k in ("勘误", "更正公告", "更正通知", "更正说明", "更正公示")):
+            return "更正勘误"
+        if any(k in probe for k in ("答记者问", "回答了记者提问", "回答记者提问", "政策解读", "问答解读")):
+            return "政策解读"
+        if "开题报告" in title:
+            return "开题报告"
+        if "文献综述" in title:
+            return "文献综述"
+        if any(k in title for k in ("学位论文", "硕士论文", "博士论文")):
+            return "学位论文"
+        if any(k in probe for k in ("人民日报", "任平", "任仲平", "新华社")):
+            return "央媒时评要闻"
+        if "起草说明" in probe or "文件说明" in probe:
+            return "起草说明"
+        if "党代会报告" in title:
+            return "党代会报告"
+        if "会议纪要" in probe or "纪要" in title:
+            return "会议纪要"
+        if "整改" in title and "报告" in title:
+            return "整改报告"
+        if "政府工作报告" in title:
+            return "政府工作报告"
+        if "调研报告" in title:
+            return "调研报告"
+        if "绩效" in title and "报告" in title:
+            return "绩效与报告"
+        if "应急预案" in title:
+            return "应急预案"
+        if any(k in title for k in ("工作方案", "实施方案", "行动方案", "补偿方案")):
+            return "工作方案"
+        if title.endswith("的决定") or "的决定" in title:
+            return "决定"
+        if title.endswith("决议") or "全会决议" in title:
+            return "决议"
+        if "通知" in title and title.rstrip("】)）").endswith("的通知") and "第一条" not in text[:1800] and "一、总体要求" not in text[:1800]:
+            return "通知"
+        if any(k in title for k in ("办法", "规定", "细则", "操作规则", "指南")):
+            return "办法"
+        if "意见" in title:
+            return "意见"
+        if "批复" in title:
+            return "批复"
+        if any(k in title for k in ("复函", "建议的答复", "提案的答复", "提案答复")):
+            return "复函"
+        if "任免" in title or "免去" in text[:180]:
+            return "人事任免"
+        if "会见" in title or "考察" in title:
+            return "考察会见简报"
+        if "通报" in title:
+            return "通报"
+        if any(k in title for k in ("通告", "公告", "公示")):
+            return "通告公告"
+        if "请示" in title:
+            return "请示"
+        if "报告" in title:
+            return "工作报告"
+        if "通知" in title:
+            return "通知"
+        if "函" in title:
+            return "函"
+        if "摘要" in text[:360] and "关键词" in text[:360]:
+            return "学术论文"
+
+    # English document genres
     if any(k in low for k in ("errata", "corrigendum", "correction notice", "retraction")):
         return "errata"
     if "postmortem" in low or "incident report" in low:
@@ -177,9 +296,9 @@ def infer_genre(title: str, text: str = "", hint: str = "") -> str:
 
 
 def infer_purpose(genre: str, source_kind: str = "real_clean") -> str:
-    if source_kind == "official_errata" or genre.lower() in ("errata", "correction"):
+    if source_kind == "official_errata" or genre.lower() in ("errata", "correction") or genre == "更正勘误":
         return "errata_correction"
-    return GENRE_TO_PURPOSE.get(genre.lower(), "general_prose")
+    return GENRE_TO_PURPOSE.get(genre, GENRE_TO_PURPOSE.get(genre.lower(), "general_prose"))
 
 
 def classify_quality_tier(
@@ -190,7 +309,7 @@ def classify_quality_tier(
     text: str = "",
     explicit_tier: str = "",
 ) -> tuple[str, float, str]:
-    """Classify into (quality_tier, weight, normalized_issuer_level) from explicit tier or issuer_level metadata."""
+    """Classify into (quality_tier, weight, normalized_issuer_level) from explicit tier, issuer_level, or CJK authority cues."""
     lvl = (issuer_level or "").strip().lower()
     if explicit_tier in QUALITY_TIER_WEIGHTS:
         norm_lvl = lvl or ("tier1" if explicit_tier == "high" else ("tier2" if explicit_tier == "medium" else "tier3"))
@@ -201,7 +320,33 @@ def classify_quality_tier(
         return "medium", QUALITY_TIER_WEIGHTS["medium"], lvl
     if lvl in LOW_ISSUER_LEVELS:
         return "low", QUALITY_TIER_WEIGHTS["low"], lvl
+
+    probe = f"{issuer_name}\n{title}\n{text[:260]}\n{text[-220:]}"
+    if re.search(r"[\u4e00-\u9fff]", probe):
+        if _ZH_LOW_GRASSROOTS_RE.search(probe):
+            return "low", QUALITY_TIER_WEIGHTS["low"], "township_street"
+        if _ZH_LOCAL_SOE_RE.search(probe) and not _ZH_CENTRAL_SOE_RE.search(probe):
+            return "medium", QUALITY_TIER_WEIGHTS["medium"], "soe_local"
+        if re.search(r"(?:县|区)(?:人民)?政府|(?:县|区)[一-龥]{1,8}(?:局|委|办|站|所)", issuer_name or title):
+            if _ZH_LOCAL_SOE_RE.search(probe) or "国有" in (issuer_name or "") or "国投" in (issuer_name or ""):
+                return "medium", QUALITY_TIER_WEIGHTS["medium"], "soe_county_plus"
+            return "low", QUALITY_TIER_WEIGHTS["low"], "county_general"
+        if _ZH_CENTRAL_SOE_RE.search(probe):
+            return "high", QUALITY_TIER_WEIGHTS["high"], "soe_central"
+        if _ZH_CENTRAL_OR_PROV_RE.search(probe):
+            norm = "central" if any(k in probe for k in ("国务院", "中共中央", "全国人大", "最高人民", "国家", "部")) else "provincial"
+            return "high", QUALITY_TIER_WEIGHTS["high"], norm
+        if _ZH_MUNICIPAL_RE.search(probe):
+            return "medium", QUALITY_TIER_WEIGHTS["medium"], "municipal"
     return "medium", QUALITY_TIER_WEIGHTS["medium"], lvl or "standard"
+
+
+def _resolve_conveyor_text_file(state_dir: Path, raw_path: str) -> Path:
+    """Resolve either portable state-relative ('conveyor/docs/X.txt') or legacy absolute paths."""
+    p = Path(raw_path).expanduser()
+    if p.is_absolute():
+        return p
+    return (state_dir / p).resolve()
 
 
 def conveyor_paths(state_dir: Path) -> tuple[Path, Path]:
@@ -241,12 +386,15 @@ def ingest_document(
     strict_screen: bool = True,
     errata_spec: dict[str, Any] | None = None,
     notes: str = "",
+    allow_update: bool = False,
+    custom_genre_rules: list[dict[str, str]] | None = None,
+    extra_drop_patterns: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Ingest a real document into the 4-pool conveyor with cleanliness screening, SHA256 dedup & 3-tier weighting."""
+    """Ingest a real document into the 4-pool conveyor with pool-boundary protection, SHA256 dedup & portable paths."""
     if pool not in POOL_INDEX:
         raise ValueError(f"Invalid pool '{pool}'; expected one of {POOL_ORDER}")
-    cleaned = clean_document_text(raw_text) if strip_chrome else raw_text.strip()
-    resolved_genre = infer_genre(title, cleaned, hint=genre)
+    cleaned = clean_document_text(raw_text, extra_drop_patterns=extra_drop_patterns) if strip_chrome else raw_text.strip()
+    resolved_genre = infer_genre(title, cleaned, hint=genre, custom_rules=custom_genre_rules)
     screen = screen_document_cleanliness(
         title=title,
         text=cleaned,
@@ -259,6 +407,21 @@ def ingest_document(
 
     idx = load_conveyor_index(state_dir)
     docs = idx.setdefault("docs", {})
+    existing_rec = docs.get(doc_id)
+    if existing_rec is not None:
+        if not allow_update:
+            return {
+                "status": "ALREADY_EXISTS",
+                "doc_id": doc_id,
+                "existing_pool": existing_rec.get("pool"),
+                "message": f"doc_id '{doc_id}' already exists in pool '{existing_rec.get('pool')}' (pass allow_update/--allow-update to update without moving backwards).",
+            }
+        cur_pool = str(existing_rec.get("pool") or "sealed")
+        if POOL_INDEX[pool] < POOL_INDEX[cur_pool]:
+            raise ValueError(
+                f"Anti-contamination violation for {doc_id}: cannot re-ingest into earlier pool ({cur_pool} -> {pool})."
+            )
+
     digest = sha256_text(cleaned)
     for existing_id, existing in docs.items():
         if existing.get("content_sha256") == digest and existing_id != doc_id:
@@ -279,12 +442,19 @@ def ingest_document(
     docs_dir.mkdir(parents=True, exist_ok=True)
     doc_file = docs_dir / f"{doc_id}.txt"
     doc_file.write_text(cleaned + "\n", encoding="utf-8")
+    rel_doc_file = f"conveyor/docs/{doc_id}.txt"
 
-    rec = {
+    pool_history = list(existing_rec.get("pool_history") or []) if existing_rec else []
+    if not pool_history or pool_history[-1].get("pool") != pool:
+        pool_history.append({"pool": pool, "at": utc_now_iso()})
+    else:
+        pool_history.append({"pool": pool, "at": utc_now_iso(), "note": "updated_in_place"})
+
+    rec: dict[str, Any] = {
         "doc_id": doc_id,
         "title": title.strip(),
         "pool": pool,
-        "pool_history": [{"pool": pool, "at": utc_now_iso()}],
+        "pool_history": pool_history,
         "quality_tier": tier,
         "quality_weight": weight,
         "issuer_level": norm_lvl,
@@ -297,14 +467,16 @@ def ingest_document(
         "source_url": source_url.strip(),
         "source_kind": source_kind,
         "content_sha256": digest,
-        "text_file": str(doc_file),
+        "text_file": rel_doc_file,
         "errata_spec": errata_spec,
         "notes": notes.strip(),
-        "ingested_at": utc_now_iso(),
+        "ingested_at": (existing_rec.get("ingested_at") if existing_rec else None) or utc_now_iso(),
     }
+    if existing_rec and existing_rec.get("cal_split") in ("dev", "val"):
+        rec["cal_split"] = existing_rec["cal_split"]
     docs[doc_id] = rec
     save_conveyor_index(state_dir, idx)
-    return {"status": "INGESTED", "doc_id": doc_id, "record": rec}
+    return {"status": "UPDATED" if existing_rec else "INGESTED", "doc_id": doc_id, "record": rec}
 
 
 def promote_pool(
@@ -361,12 +533,17 @@ def summarize_conveyor(state_dir: Path) -> dict[str, Any]:
     }
 
 
-def _assign_stratified_cal_splits(docs: dict[str, dict[str, Any]], *, val_ratio: float = 0.5) -> bool:
-    """Assign permanent, disjoint dev/val splits stratified by (source_kind, quality_tier, genre) so dev and val NEVER overlap."""
+def _assign_stratified_cal_splits(
+    docs: dict[str, dict[str, Any]],
+    *,
+    target_pools: tuple[str, ...] = ("calibrate",),
+    val_ratio: float = 0.5,
+) -> bool:
+    """Assign permanent, disjoint dev/val splits stratified within target_pools only (never mixes retired into calibrate)."""
     changed = False
     strata: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
     for d in sorted(docs.values(), key=lambda x: x["doc_id"]):
-        if d.get("pool") not in ("calibrate", "retired"):
+        if d.get("pool") not in target_pools:
             continue
         key = (str(d.get("source_kind", "real_clean")), str(d.get("quality_tier", "medium")), str(d.get("genre", "document")))
         strata.setdefault(key, []).append(d)
@@ -389,6 +566,29 @@ def _assign_stratified_cal_splits(docs: dict[str, dict[str, Any]], *, val_ratio:
     return changed
 
 
+def backfill_cal_splits(
+    state_dir: Path,
+    *,
+    val_doc_ids: set[str] | None = None,
+    dev_doc_ids: set[str] | None = None,
+) -> dict[str, int]:
+    """Lock historical val/dev split memberships permanently in index.json before running new stratified exports."""
+    idx = load_conveyor_index(state_dir)
+    docs = idx.get("docs") or {}
+    locked_val = locked_dev = 0
+    for did in sorted(val_doc_ids or ()):
+        if did in docs and not docs[did].get("cal_split"):
+            docs[did]["cal_split"] = "val"
+            locked_val += 1
+    for did in sorted(dev_doc_ids or ()):
+        if did in docs and not docs[did].get("cal_split"):
+            docs[did]["cal_split"] = "dev"
+            locked_dev += 1
+    if locked_val or locked_dev:
+        save_conveyor_index(state_dir, idx)
+    return {"locked_val": locked_val, "locked_dev": locked_dev}
+
+
 def export_calibration_ground_truth(
     state_dir: Path,
     *,
@@ -406,7 +606,7 @@ def export_calibration_ground_truth(
             raise ValueError(f"Pool '{p}' is reserved for release/Skill eval and CANNOT be exported to calibrate calipers!")
     idx = load_conveyor_index(state_dir)
     all_docs = idx.get("docs") or {}
-    if _assign_stratified_cal_splits(all_docs):
+    if _assign_stratified_cal_splits(all_docs, target_pools=pools):
         save_conveyor_index(state_dir, idx)
 
     docs = [
@@ -534,8 +734,8 @@ def export_gold_vs_gold_pairs(
             d1, d2 = cands[0], cands[1]
             used_ids.add(d1["doc_id"])
             used_ids.add(d2["doc_id"])
-            t1 = Path(d1["text_file"]).read_text(encoding="utf-8", errors="ignore").strip()
-            t2 = Path(d2["text_file"]).read_text(encoding="utf-8", errors="ignore").strip()
+            t1 = _resolve_conveyor_text_file(state_dir, d1["text_file"]).read_text(encoding="utf-8", errors="ignore").strip()
+            t2 = _resolve_conveyor_text_file(state_dir, d2["text_file"]).read_text(encoding="utf-8", errors="ignore").strip()
             pairs.append(
                 {
                     "pair_id": f"GVG_{len(pairs) + 1:02d}",
@@ -550,3 +750,70 @@ def export_gold_vs_gold_pairs(
                 }
             )
     return pairs
+
+
+def export_eval_specs(
+    state_dir: Path,
+    *,
+    pools: tuple[str, ...] = ("eval",),
+    tiers: tuple[str, ...] = ("high", "medium", "low"),
+    max_docs: int = 0,
+    allow_sealed: bool = False,
+    out_path: Path | None = None,
+) -> dict[str, Any]:
+    """Export eval-pool real documents (balanced across fine length buckets) as doc specs for reconstruct extract-export."""
+    for p in pools:
+        if p == "sealed" and not allow_sealed:
+            raise ValueError("Pool 'sealed' is release-holdout only (pass --allow-sealed explicitly only for release audits).")
+    idx = load_conveyor_index(state_dir)
+    cands = [
+        d
+        for d in sorted((idx.get("docs") or {}).values(), key=lambda x: x["doc_id"])
+        if d.get("pool") in pools
+        and d.get("quality_tier", "medium") in tiers
+        and d.get("source_kind", "real_clean") == "real_clean"
+    ]
+    if max_docs > 0 and len(cands) > max_docs:
+        fine_order = ("ultra_short", "short", "medium", "long", "extra_long")
+        by_fb: dict[str, list[dict[str, Any]]] = {fb: [] for fb in fine_order}
+        for d in cands:
+            by_fb[classify_fine_length_bucket(int(d.get("chars") or 0))].append(d)
+        selected: list[dict[str, Any]] = []
+        while len(selected) < max_docs and any(by_fb.values()):
+            for fb in fine_order:
+                if len(selected) >= max_docs:
+                    break
+                if by_fb[fb]:
+                    selected.append(by_fb[fb].pop(0))
+    else:
+        selected = cands
+
+    specs: list[dict[str, Any]] = []
+    doc_args: list[str] = []
+    for d in selected:
+        tf = _resolve_conveyor_text_file(state_dir, d["text_file"])
+        specs.append(
+            {
+                "doc_id": d["doc_id"],
+                "genre": d["genre"],
+                "quality_tier": d.get("quality_tier", "medium"),
+                "fine_length_bucket": classify_fine_length_bucket(int(d.get("chars") or 0)),
+                "chars": int(d.get("chars") or 0),
+                "text_file": str(tf),
+                "doc_arg": f"{d['genre']}:{tf}",
+            }
+        )
+        doc_args.append(f"{d['genre']}:{tf}")
+
+    result = {
+        "exported": len(specs),
+        "pools": list(pools),
+        "by_fine_length": dict(Counter(s["fine_length_bucket"] for s in specs)),
+        "by_genre": dict(Counter(s["genre"] for s in specs)),
+        "doc_args": doc_args,
+        "docs": specs,
+    }
+    if out_path is not None:
+        write_json(out_path, result)
+        result["out_path"] = str(out_path)
+    return result

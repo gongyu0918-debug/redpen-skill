@@ -9,9 +9,37 @@ import subprocess
 from typing import Any
 
 from budget import check_budget
-from common import git_head_short, utc_now_iso, write_json
+from common import git_head_short, sha256_text, utc_now_iso, write_json
 
-_SKIP_DIRS = {".git", ".redpen", "__pycache__", ".pytest_cache", "node_modules", ".venv", "venv"}
+_SKIP_DIRS = {
+    ".git",
+    ".redpen",
+    ".flywheel",
+    ".redpen_state",
+    "__pycache__",
+    ".pytest_cache",
+    "node_modules",
+    ".venv",
+    "venv",
+}
+_DEFAULT_EXAM_REL_EXCLUDES = ("eval/review", "eval/runs", "calibration", "holdouts")
+_EXAM_MARKER_FILES = {"ground_truth.json", "verdicts.jsonl", "open_verdicts.jsonl", "certified_reviewers.json"}
+
+
+def _is_excluded_rel(rel_posix: str, extra_excludes: tuple[str, ...]) -> bool:
+    norm = rel_posix.strip("/")
+    for ex in extra_excludes:
+        ex_norm = ex.strip("/")
+        if ex_norm and (norm == ex_norm or norm.startswith(ex_norm + "/")):
+            return True
+    return False
+
+
+def _dir_contains_exam_markers(path: Path) -> bool:
+    try:
+        return any((path / m).is_file() for m in _EXAM_MARKER_FILES)
+    except Exception:
+        return False
 
 
 def _is_within(path: Path, root: Path) -> bool:
@@ -22,12 +50,18 @@ def _is_within(path: Path, root: Path) -> bool:
         return False
 
 
-def _copy_skill_tree(src: Path, dst: Path) -> tuple[int, list[str]]:
-    """Copy skill files safely into dst, rejecting external/dangling symlinks so the sandbox stays 100% isolated."""
+def _copy_skill_tree(
+    src: Path,
+    dst: Path,
+    *,
+    exclude_paths: tuple[str, ...] = _DEFAULT_EXAM_REL_EXCLUDES,
+) -> tuple[int, list[str], list[str]]:
+    """Copy skill files safely into dst, excluding state/exam directories and external/dangling symlinks."""
     src_root = src.resolve()
     dst.mkdir(parents=True, exist_ok=True)
     copied = 0
     skipped_symlinks: list[str] = []
+    excluded_exam_dirs: list[str] = []
 
     def _walk(cur_src: Path, cur_dst: Path) -> None:
         nonlocal copied
@@ -35,44 +69,123 @@ def _copy_skill_tree(src: Path, dst: Path) -> tuple[int, list[str]]:
         for item in sorted(cur_src.iterdir()):
             if item.name in _SKIP_DIRS or item.name == ".DS_Store" or item.name.endswith(".pyc"):
                 continue
+            rel_posix = item.relative_to(src_root).as_posix()
+            if _is_excluded_rel(rel_posix, exclude_paths):
+                excluded_exam_dirs.append(rel_posix)
+                continue
             target = cur_dst / item.name
             if item.is_symlink():
                 if not item.exists() or not _is_within(item, src_root):
-                    skipped_symlinks.append(item.relative_to(src_root).as_posix())
+                    skipped_symlinks.append(rel_posix)
                     continue
                 resolved = item.resolve()
                 if resolved.is_dir():
+                    if _dir_contains_exam_markers(resolved):
+                        excluded_exam_dirs.append(rel_posix)
+                        continue
                     _walk(resolved, target)
                 elif resolved.is_file():
                     shutil.copy2(resolved, target)
                     copied += 1
             elif item.is_dir():
+                if _dir_contains_exam_markers(item):
+                    excluded_exam_dirs.append(rel_posix)
+                    continue
                 _walk(item, target)
             elif item.is_file():
+                if item.name in _EXAM_MARKER_FILES:
+                    excluded_exam_dirs.append(rel_posix)
+                    continue
                 shutil.copy2(item, target)
                 copied += 1
 
     _walk(src_root, dst)
-    return copied, skipped_symlinks
+    return copied, skipped_symlinks, sorted(set(excluded_exam_dirs))
 
 
-def _export_git_ref_tree(repo: Path, git_ref: str, dst: Path) -> bool:
-    """Export a clean snapshot of git_ref into dst without sharing .git state."""
+def _export_git_ref_tree(
+    repo: Path,
+    git_ref: str,
+    dst: Path,
+    *,
+    exclude_paths: tuple[str, ...] = _DEFAULT_EXAM_REL_EXCLUDES,
+) -> tuple[bool, list[str]]:
+    """Export a clean snapshot of git_ref into dst without sharing .git or exam/answer-key subtrees."""
     dst.mkdir(parents=True, exist_ok=True)
     proc = subprocess.run(
         ["git", "-C", str(repo), "archive", "--format=tar", git_ref],
         capture_output=True,
     )
     if proc.returncode != 0 or not proc.stdout:
-        return False
+        return False, []
     unpack = subprocess.run(["tar", "-xf", "-", "-C", str(dst)], input=proc.stdout, capture_output=True)
     if unpack.returncode != 0:
-        return False
+        return False, []
+    excluded: list[str] = []
     for skip in _SKIP_DIRS:
         p = dst / skip
         if p.exists():
             shutil.rmtree(p, ignore_errors=True)
-    return True
+    for ex in exclude_paths:
+        p = dst / ex.strip("/")
+        if p.exists():
+            excluded.append(ex.strip("/"))
+            if p.is_dir():
+                shutil.rmtree(p, ignore_errors=True)
+            else:
+                p.unlink(missing_ok=True)
+    # Also strip any nested directories carrying exam answer-key markers
+    for m_name in _EXAM_MARKER_FILES:
+        for hit in list(dst.rglob(m_name)):
+            if hit.is_file():
+                rel_p = hit.parent.relative_to(dst).as_posix()
+                if rel_p != ".":
+                    excluded.append(rel_p)
+                    shutil.rmtree(hit.parent, ignore_errors=True)
+                else:
+                    excluded.append(m_name)
+                    hit.unlink(missing_ok=True)
+    return True, sorted(set(excluded))
+
+
+def compute_tree_hash(root: Path) -> str:
+    """Compute a deterministic SHA-256 hash over all non-skipped files in a sandbox directory."""
+    parts: list[str] = []
+    for rel in sorted(_collect_rel_files(root)):
+        fp = root / rel
+        digest = sha256_text(fp.read_bytes().decode("latin1"))
+        parts.append(f"{rel}:{digest}")
+    return sha256_text("\n".join(parts))
+
+
+def record_sandbox_evaluation(
+    sandbox_dir: Path,
+    *,
+    kind: str,
+    run_id: str,
+    passed: bool,
+    details: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Bind an evaluation outcome to arm_b_candidate's exact current content tree hash in sandbox_meta.json."""
+    sb = sandbox_dir.expanduser().resolve()
+    meta_path = sb / "sandbox_meta.json"
+    if not meta_path.is_file():
+        raise FileNotFoundError(f"Sandbox metadata not found: {meta_path}")
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    arm_b = Path(meta["arm_b_dir"])
+    rec = {
+        "kind": kind,
+        "run_id": run_id,
+        "passed": bool(passed),
+        "arm_b_tree_sha256": compute_tree_hash(arm_b),
+        "recorded_at": utc_now_iso(),
+        "details": details or {},
+    }
+    evals = list(meta.get("evaluations") or [])
+    evals.append(rec)
+    meta["evaluations"] = evals
+    write_json(meta_path, meta)
+    return rec
 
 
 def _init_local_git(directory: Path) -> None:
@@ -93,6 +206,7 @@ def create_sandbox(
     out_dir: Path,
     baseline_ref: str = "WORKING_TREE",
     force: bool = False,
+    exclude_paths: list[str] | None = None,
 ) -> dict[str, Any]:
     """Create an isolated temporary sandbox with read-only arm_a_baseline and editable arm_b_candidate copies."""
     target = target_repo.expanduser().resolve()
@@ -103,6 +217,7 @@ def create_sandbox(
         shutil.rmtree(sb)
     sb.mkdir(parents=True, exist_ok=True)
 
+    eff_excludes = tuple(dict.fromkeys((*_DEFAULT_EXAM_REL_EXCLUDES, *(exclude_paths or []))))
     arm_a = sb / "arm_a_baseline"
     arm_b = sb / "arm_b_candidate"
     packets_dir = sb / "packets"
@@ -111,30 +226,34 @@ def create_sandbox(
     used_git_ref = False
     baseline_warning = None
     skipped_symlinks: list[str] = []
+    excluded_exam_paths: list[str] = []
     if baseline_ref and baseline_ref.upper() != "WORKING_TREE":
-        used_git_ref = _export_git_ref_tree(target, baseline_ref, arm_a)
+        used_git_ref, excluded_exam_paths = _export_git_ref_tree(target, baseline_ref, arm_a, exclude_paths=eff_excludes)
         if not used_git_ref:
             if baseline_ref.upper() == "HEAD":
                 baseline_warning = (
                     f"Target '{target}' has no valid git HEAD; fell back cleanly to WORKING_TREE snapshot."
                 )
-                _, skipped_symlinks = _copy_skill_tree(target, arm_a)
+                _, skipped_symlinks, excluded_exam_paths = _copy_skill_tree(target, arm_a, exclude_paths=eff_excludes)
             else:
                 raise ValueError(f"Could not export git ref '{baseline_ref}' from {target}")
     else:
-        _, skipped_symlinks = _copy_skill_tree(target, arm_a)
+        _, skipped_symlinks, excluded_exam_paths = _copy_skill_tree(target, arm_a, exclude_paths=eff_excludes)
 
-    _copy_skill_tree(arm_a, arm_b)
+    _copy_skill_tree(arm_a, arm_b, exclude_paths=eff_excludes)
     _init_local_git(arm_b)
 
     meta = {
-        "schema_version": "1.0",
+        "schema_version": "1.1",
         "created_at": utc_now_iso(),
         "target_repo": str(target),
         "target_git_head": git_head_short(target),
         "baseline_ref": baseline_ref if used_git_ref else "WORKING_TREE",
         "baseline_warning": baseline_warning,
         "skipped_external_symlinks": skipped_symlinks,
+        "excluded_exam_paths": excluded_exam_paths,
+        "arm_a_tree_sha256": compute_tree_hash(arm_a),
+        "evaluations": [],
         "sandbox_dir": str(sb),
         "arm_a_dir": str(arm_a),
         "arm_b_dir": str(arm_b),
@@ -201,17 +320,53 @@ def diff_sandbox(sandbox_dir: Path, cfg: dict[str, Any] | None = None) -> dict[s
 def promote_sandbox(
     sandbox_dir: Path,
     *,
+    expected_target: Path | None = None,
+    cfg: dict[str, Any] | None = None,
     dry_run: bool = False,
     force: bool = False,
+    allow_unverified: bool = False,
 ) -> dict[str, Any]:
-    """Apply verified candidate edits from arm_b_candidate back into the real target skill repository."""
+    """Apply verified candidate edits from arm_b_candidate back into target_repo (enforces snapshot evaluation binding)."""
     sb = sandbox_dir.expanduser().resolve()
     meta = json.loads((sb / "sandbox_meta.json").read_text(encoding="utf-8"))
     target = Path(meta["target_repo"]).expanduser().resolve()
+    if expected_target is not None and expected_target.expanduser().resolve() != target:
+        raise ValueError(
+            f"Target repository mismatch: --target is '{expected_target.expanduser().resolve()}', "
+            f"but sandbox belongs to '{target}'."
+        )
     arm_a = Path(meta["arm_a_dir"])
     arm_b = Path(meta["arm_b_dir"])
 
-    d = diff_sandbox(sb)
+    d = diff_sandbox(sb, cfg=cfg)
+    cur_hash = compute_tree_hash(arm_b)
+    all_evals = list(meta.get("evaluations") or [])
+    matching_evals = [e for e in all_evals if e.get("arm_b_tree_sha256") == cur_hash]
+    passing_evals = [e for e in matching_evals if e.get("passed") is True]
+
+    if not allow_unverified:
+        if not all_evals:
+            raise ValueError(
+                "Promotion refused: arm_b_candidate has no recorded verification runs. "
+                "Pass --sandbox <dir> during ab-import / turing-import / audit-import before promoting "
+                "(or pass --allow-unverified for an explicit manual override)."
+            )
+        if not matching_evals:
+            raise ValueError(
+                "Promotion refused: arm_b_candidate was modified AFTER its last recorded evaluation "
+                f"(current tree hash {cur_hash[:12]} does not match any evaluated snapshot). Re-verify before promoting."
+            )
+        if not passing_evals:
+            raise ValueError(
+                "Promotion refused: candidate snapshot failed its verification gate(s): "
+                + ", ".join(f"{e.get('kind')}:{e.get('run_id')}" for e in matching_evals)
+            )
+        b_delta = d.get("budget_delta")
+        if b_delta and b_delta.get("candidate_budget_passed") is False:
+            raise ValueError(
+                f"Promotion refused: candidate exceeded rule character budget ({b_delta.get('candidate_violations')})."
+            )
+
     conflicts: list[str] = []
     for rel in d["modified"] + d["deleted"]:
         t_file = target / rel
@@ -243,9 +398,12 @@ def promote_sandbox(
             if dst.is_symlink() or dst.is_file():
                 dst.unlink()
 
+    status_lbl = "DRY_RUN" if dry_run else ("PROMOTED_UNVERIFIED" if (allow_unverified and not passing_evals) else "PROMOTED")
     return {
-        "status": "DRY_RUN" if dry_run else "PROMOTED",
+        "status": status_lbl,
         "target_repo": str(target),
+        "arm_b_tree_sha256": cur_hash,
+        "verified_evaluations": passing_evals,
         "added": d["added"],
         "modified": d["modified"],
         "deleted": d["deleted"],

@@ -137,6 +137,7 @@ def summarize_verdicts(
     watchlist: dict[str, Any] | None = None,
     history_run_rows: list[tuple[str, list[dict[str, Any]]]] | None = None,
     governance: dict[str, Any] | None = None,
+    skipped_history_runs: list[str] | None = None,
 ) -> dict[str, Any]:
     gov = dict(DEFAULT_GOVERNANCE)
     if governance:
@@ -322,6 +323,11 @@ def summarize_verdicts(
             break
     stop_signal = clean_tail_rounds >= stop_thresh
 
+    skipped_hist = list(skipped_history_runs or [])
+    history_incomplete = bool(skipped_hist)
+    if history_incomplete:
+        # Suppress stop_signal when incompatible historical runs prevented full consecutive-round verification
+        stop_signal = False
     n_cases = len(by_key)
     return {
         "run_ids": sorted(run_ids),
@@ -356,6 +362,8 @@ def summarize_verdicts(
         "needs_arbitration": arbitrations,
         "clean_tail_rounds": clean_tail_rounds,
         "stop_signal": stop_signal,
+        "history_incomplete": history_incomplete,
+        "skipped_incompatible_history_runs": skipped_hist,
     }
 
 
@@ -408,6 +416,7 @@ def score_calibration(
     min_recall = float(gov["calibration_min_recall"])
     max_fpr = float(gov["calibration_max_fpr"])
     min_coverage = float(gov.get("calibration_min_coverage", 0.95))
+    min_rubric_match = float(gov.get("calibration_min_rubric_match", 0.50))
     allow_clean_p0 = bool(gov["calibration_allow_clean_p0"])
     pv_map = policy_violations_by_reviewer or {}
 
@@ -446,7 +455,7 @@ def score_calibration(
         weighted_clean_total = 0.0
         tier_buckets: dict[str, dict[str, Any]] = {}
         len_buckets: dict[str, dict[str, Any]] = {}
-        rubric_hits = rubric_total = 0
+        rubric_hits = dim_or_id_hits = rubric_total = 0
         missed_cases: list[str] = []
         fp_cases: list[dict[str, Any]] = []
         known_slip_cases: list[dict[str, Any]] = []
@@ -561,8 +570,10 @@ def score_calibration(
                     edim = rubric_map[eid]["dimension"] if eid in rubric_map else "OPEN"
                     if eid in got_rids:
                         rubric_hits += 1
+                        dim_or_id_hits += 1
                         dim_tp[edim] += 1
                     elif edim in got_dims:
+                        dim_or_id_hits += 1
                         dim_tp[edim] += 1
                     else:
                         dim_fn[edim] += 1
@@ -647,6 +658,9 @@ def score_calibration(
         high_ok = True if high_fpr is None else (high_fpr <= max_fpr)
         p0_ok = allow_clean_p0 or ((high_p0 == 0) if has_tiered else (clean_p0_cases == 0))
         pol_viols = int(pv_map.get(rev, 0))
+        is_checklist_rev = any(r.get("review_mode") == "checklist" for r in rlist)
+        rubric_id_rec = round(rubric_hits / rubric_total, 4) if rubric_total else 1.0
+        defect_loc_rec = round(dim_or_id_hits / rubric_total, 4) if rubric_total else None
         gate_failure_reasons: list[str] = []
         if coverage < min_coverage:
             gate_failure_reasons.append(f"LOW_COVERAGE: {coverage:.1%} < {min_coverage:.1%} ({total_evaluated}/{len(gt)})")
@@ -654,6 +668,11 @@ def score_calibration(
             gate_failure_reasons.append("NO_DEFECT_CASES_EVALUATED: split lacks defect/errata cases required to prove recall")
         elif recall is not None and recall < min_recall:
             gate_failure_reasons.append(f"LOW_RECALL: {recall:.1%} < {min_recall:.1%}")
+        if is_checklist_rev and pos_n > 0 and defect_loc_rec is not None and defect_loc_rec < min_rubric_match:
+            gate_failure_reasons.append(
+                f"LOW_DEFECT_LOCALIZATION: expected defect dimension/rubric match {defect_loc_rec:.1%} < {min_rubric_match:.1%} "
+                f"(exact rubric_id_recall={rubric_id_rec:.1%})"
+            )
         if neg_n == 0:
             gate_failure_reasons.append("NO_CLEAN_CONTROLS_EVALUATED: split lacks clean controls required to measure FPR")
         elif eff_fpr_for_gate is not None and eff_fpr_for_gate > max_fpr:
@@ -663,7 +682,7 @@ def score_calibration(
         if not p0_ok:
             gate_failure_reasons.append(f"CLEAN_CONTROL_P0: {high_p0 if has_tiered else clean_p0_cases} blocking P0 false positive(s)")
         if pol_viols > 0:
-            gate_failure_reasons.append(f"POLICY_OR_SCHEMA_VIOLATIONS: {pol_viols} finding(s) broke rubric ID or severity-cap rules")
+            gate_failure_reasons.append(f"POLICY_OR_SCHEMA_VIOLATIONS: {pol_viols} finding(s) broke rubric ID, schema, or severity-cap rules")
         passed_gate = len(gate_failure_reasons) == 0
         per_reviewer[rev] = {
             "evaluated_cases": total_evaluated,
@@ -691,7 +710,8 @@ def score_calibration(
             "tier_monotonicity_ok": tier_mono,
             "known_source_slip_hits": known_slip_hits,
             "known_source_slip_cases": known_slip_cases,
-            "rubric_id_recall": round(rubric_hits / rubric_total, 4) if rubric_total else 1.0,
+            "rubric_id_recall": rubric_id_rec,
+            "defect_localization_recall": defect_loc_rec,
             "missed_cases": missed_cases,
             "false_positive_cases": fp_cases,
             "passed_gate": passed_gate,
@@ -730,6 +750,7 @@ def score_calibration(
             "min_recall": min_recall,
             "max_fpr": max_fpr,
             "min_coverage": min_coverage,
+            "min_rubric_match": min_rubric_match,
             "allow_clean_p0": allow_clean_p0,
         },
         "all_reviewers_passed": all_passed,

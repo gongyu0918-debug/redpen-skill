@@ -11,6 +11,25 @@ from typing import Any
 
 from calibrator import strip_web_chrome
 
+DEFAULT_PUBLIC_GENRE_TOKENS = ("公示", "通告", "公告", "答复", "公开", "public", "gongshi", "disclosure")
+
+
+def _linter_supports_flag(linter_script: Path, flag: str) -> bool:
+    """Safely check once via --help whether the target linter accepts a flag (e.g. --public)."""
+    if not flag or not flag.strip():
+        return False
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-B", "-X", "utf8", str(linter_script), "--help"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=10,
+        )
+        return flag in ((proc.stdout or "") + "\n" + (proc.stderr or ""))
+    except Exception:
+        return False
+
 
 def _run_linter(linter_script: Path, target_file: Path, *, extra_args: list[str] | None = None) -> list[dict[str, Any]]:
     cmd = [sys.executable, "-B", "-X", "utf8", str(linter_script), "--json"]
@@ -79,6 +98,9 @@ def run_script_audit_bench(
     extra_args: list[str] | None = None,
     min_doc_recall: float = 0.60,
     max_clean_fpr: float = 0.0,
+    auto_public_flag: bool = True,
+    public_flag: str = "--public",
+    public_genre_tokens: tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     """Zero-judge deterministic benchmark: score script defect recall & clean-control FPR on an error-injection suite."""
     data = json.loads(dataset_path.expanduser().resolve().read_text(encoding="utf-8"))
@@ -86,6 +108,8 @@ def run_script_audit_bench(
     tp = fn = fp = tn = 0
     missed: list[str] = []
     fp_cases: list[dict[str, Any]] = []
+    pub_tokens = tuple(public_genre_tokens) if public_genre_tokens else DEFAULT_PUBLIC_GENRE_TOKENS
+    can_auto_public = bool(auto_public_flag and public_flag and _linter_supports_flag(linter_script, public_flag))
 
     with tempfile.TemporaryDirectory(prefix="redpen_audit_bench_") as td:
         tdir = Path(td)
@@ -98,6 +122,15 @@ def run_script_audit_bench(
             if is_clean:
                 txt = strip_web_chrome(txt)
             doc_args = list(extra_args or [])
+            if (
+                can_auto_public
+                and public_flag not in doc_args
+                and (
+                    bool(doc.get("is_public"))
+                    or any(tok in genre or tok in cid.lower() for tok in pub_tokens)
+                )
+            ):
+                doc_args.append(public_flag)
             fp_txt = tdir / f"{cid}.txt"
             fp_txt.write_text(txt, encoding="utf-8")
             findings = _run_linter(linter_script, fp_txt, extra_args=doc_args)

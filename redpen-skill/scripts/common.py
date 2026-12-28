@@ -28,6 +28,7 @@ DEFAULT_GOVERNANCE: dict[str, Any] = {
     "calibration_min_recall": 0.80,
     "calibration_max_fpr": 0.10,
     "calibration_min_coverage": 0.95,
+    "calibration_min_rubric_match": 0.50,
     "calibration_allow_clean_p0": False,
     "watchlist_min_genres": 2,
     "watchlist_min_families": 2,
@@ -97,6 +98,37 @@ def sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def canonical_text_hash(text: str) -> str:
+    """Whitespace-normalized short SHA-256 content fingerprint for cross-run freshness detection."""
+    norm = re.sub(r"\s+", " ", (text or "").strip())
+    return sha256_text(norm)[:16]
+
+
+def run_timestamp_key(run_dir: Path) -> str:
+    """Return chronological ISO timestamp for a run directory (prefers recorded_at over mtime/dirname)."""
+    for cand in ("draft_audit_summary.json", "turing_summary.json", "reconstruct_summary.json", "gold_vs_gold_summary.json"):
+        p = run_dir / cand
+        if p.is_file():
+            try:
+                rec_at = str(json.loads(p.read_text(encoding="utf-8")).get("recorded_at") or "").strip()
+                if rec_at:
+                    return rec_at
+            except Exception:
+                pass
+    for p in sorted(run_dir.glob("calibration_summary_*.json")):
+        try:
+            rec_at = str(json.loads(p.read_text(encoding="utf-8")).get("recorded_at") or "").strip()
+            if rec_at:
+                return rec_at
+        except Exception:
+            pass
+    try:
+        ts = datetime.fromtimestamp(run_dir.stat().st_mtime, tz=timezone.utc).replace(microsecond=0)
+        return ts.isoformat().replace("+00:00", "Z")
+    except Exception:
+        return run_dir.name
+
+
 def slugify_name(raw: str) -> str:
     s = re.sub(r"[^a-zA-Z0-9_\-\u4e00-\u9fff]+", "-", raw.strip()).strip("-")
     return s or "skill"
@@ -108,16 +140,17 @@ def infer_family_from_judge_id(judge_id: str) -> str:
     if not low:
         return "host"
     for prefix, fam in (
-        ("carbon", "gemini_carbon"),
-        ("neon", "gemini_neon"),
-        ("helium", "gemini_helium"),
-        ("hydrogen", "gemini_hydrogen"),
+        ("carbon", "google"),
+        ("neon", "google"),
+        ("helium", "google"),
+        ("hydrogen", "google"),
         ("gemini", "google"),
         ("claude", "anthropic"),
         ("opus", "anthropic"),
         ("sonnet", "anthropic"),
         ("haiku", "anthropic"),
         ("codex", "openai"),
+        ("astra", "openai"),
         ("gpt", "openai"),
         ("o3", "openai"),
         ("o4", "openai"),
@@ -229,15 +262,23 @@ def state_dir_for_target(target_repo: Path, *, config_path: Path | None = None) 
     return target_resolved / ".redpen"
 
 
-def resolve_state_path(target_repo: Path, state_dir: Path, raw: str) -> Path:
-    """Resolve paths referenced in config.json: absolute, .redpen-relative, state-relative, or repo-relative."""
+def resolve_state_path(
+    target_repo: Path,
+    state_dir: Path,
+    raw: str,
+    *,
+    prefer_state: bool = False,
+) -> Path:
+    """Resolve paths referenced in config.json: absolute, .redpen/.flywheel-relative, state-relative, or repo-relative."""
     p = Path(raw).expanduser()
     if p.is_absolute():
         return p
     if raw.startswith(".redpen/"):
         return (state_dir / raw[len(".redpen/") :]).resolve()
+    if raw.startswith(".flywheel/"):
+        return (state_dir / raw[len(".flywheel/") :]).resolve()
     cand_state = (state_dir / raw).resolve()
-    if cand_state.exists():
+    if prefer_state or cand_state.exists():
         return cand_state
     return (target_repo.expanduser().resolve() / raw).resolve()
 
@@ -266,6 +307,7 @@ def write_packet_index(
     out_dir: Path,
     item_count: int,
     shard_count: int,
+    shard_files: list[str] | None = None,
     extra: dict[str, Any] | None = None,
 ) -> Path:
     """Record non-secret packet tracking metadata in state_dir/packets/<id>/packet_index.json for status routing."""
@@ -277,6 +319,7 @@ def write_packet_index(
         "out_dir": str(out_dir.expanduser().resolve()),
         "item_count": int(item_count),
         "shard_count": int(shard_count),
+        "shard_files": list(shard_files or []),
     }
     if extra:
         payload.update(extra)

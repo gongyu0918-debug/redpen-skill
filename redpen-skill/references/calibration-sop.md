@@ -27,18 +27,21 @@ sealed (release holdout) -> eval (skill evaluation) -> calibrate (caliper tuning
 `conveyor export-calibration` assigns permanent, disjoint stratified `dev` and `val` splits by `(source_kind, quality_tier, genre)` so `dev` and `val` never overlap:
 
 - Tune rubric wording and false-positive guards exclusively on `--split dev`.
+- Every calibration export replaces raw case IDs with shuffled opaque packet-local IDs (`BLIND_001`, ...) and stores the mapping exclusively inside external `<state_dir>/packets/`.
 - Certify host models exclusively on `--split val`, requiring:
-  - `coverage_rate >= 0.95`
+  - `coverage_rate >= 0.95` (missing/malformed verdicts are rejected rather than defaulted to `PASS`)
   - `pos_n >= 1` (real errata / defect controls present) and `neg_n >= 1`
   - `defect_recall >= 0.80`
+  - `defect_localization_recall >= 0.50` in checklist mode (proving the reviewer caught the expected defect dimension/clause rather than guessing PASS/FAIL)
   - `weighted_clean_fpr <= 0.10`
   - `high_tier_p0 == 0`
-  - zero rubric-ID or severity-cap policy violations
+  - zero rubric-ID, schema, or severity-cap policy violations
+- Active certifications are bound to the active `rubric_version` and re-verified from evidence across `caliper-health`, `status`, and `audit-import --require-certified`.
 - If a rubric clause triggers repeated false positives on high-tier real documents, tighten or delete the rubric clause first — never weaken the skill to appease a broken rubric.
 
 ## 3. Gold-vs-Gold Anti-Bias Audit & Length Distortion Check
 
-- Pair two unmodified real documents of the same genre and quality tier using `reconstruct gvg-export` and `reconstruct gvg-import` in a fresh isolated host session. A trustworthy Turing judge must cover 100% of pairs, keep `high_conf_false_ai_rate <= 0.20`, avoid excessive swap-consistent false AI claims (`<= 0.67`), stay balanced on shorter-vs-longer picks, and make zero carrier-artifact shortcuts.
+- Pair two unmodified real documents of the same genre and quality tier using `reconstruct gvg-export` and `reconstruct gvg-import` in fresh isolated host sessions. GVG packets use the exact same opaque `T_xxx` IDs, separated orientation shards, and neutral Paired Turing prompt so control pairs are indistinguishable from real Turing evaluations. A trustworthy Turing judge must cover 100% of pairs with explicit picks and clues, keep `high_conf_false_ai_rate <= 0.20`, avoid excessive swap-consistent false AI claims (`<= 0.67`), stay balanced on shorter-vs-longer picks, and make zero carrier-artifact shortcuts.
 - Inspect the 5-bucket length distribution (`ultra_short`, `short`, `medium`, `long`, `extra_long`) in `caliper-health --markdown` to catch judges that unfairly penalize very short or very long documents.
 
 ## 4. Human Edit Diff Weighting

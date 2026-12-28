@@ -32,12 +32,14 @@ from common import (  # noqa: E402
     resolve_cli_input_path,
     resolve_state_path,
     rubric_item_map,
+    run_timestamp_key,
     sidecar_dir_for_repo,
     utc_now_iso,
     write_json,
 )
 from corpus_conveyor import (  # noqa: E402
     export_calibration_ground_truth,
+    export_eval_specs,
     export_gold_vs_gold_pairs,
     ingest_document,
     promote_pool,
@@ -284,12 +286,12 @@ def _redact_for_writer(kind: str, rep: dict[str, Any]) -> dict[str, Any]:
     if kind == "turing":
         pr = rep.get("primary") or {}
         sh = rep.get("shadow_judge_report") or {}
+        # Aggregate-only clusters in writer_view (omit raw sample_clues to avoid verbatim original text leakage)
         clusters = [
             {
                 "category": c["category"],
                 "count": c["count"],
                 "genres": c["genres"],
-                "sample_clues": c["sample_clues"][:2],
             }
             for c in (rep.get("clue_clusters") or [])
         ]
@@ -299,6 +301,8 @@ def _redact_for_writer(kind: str, rep: dict[str, Any]) -> dict[str, Any]:
             "domain": rep.get("domain"),
             "run_kind": rep.get("run_kind"),
             "counts_as_progress": rep.get("counts_as_progress"),
+            "fresh_pair_count": rep.get("fresh_pair_count"),
+            "retest_pair_count": rep.get("retest_pair_count"),
             "pair_count": rep.get("pair_count"),
             "north_star": rep.get("north_star"),
             "judges": pr.get("judges"),
@@ -315,7 +319,7 @@ def _redact_for_writer(kind: str, rep: dict[str, Any]) -> dict[str, Any]:
             "clue_clusters": clusters,
             "filtered_carrier_artifacts": rep.get("filtered_carrier_artifacts"),
             "turing_watchlist_ingest": rep.get("turing_watchlist_ingest"),
-            "note": "Full per-pair transcripts are isolated in external sidecar state; non-carrier clues are clustered into the watchlist.",
+            "note": "Full per-pair transcripts and raw clue excerpts are isolated in external sidecar state; non-carrier clues are aggregated into category counts and the watchlist.",
         }
     return rep
 
@@ -513,10 +517,12 @@ def cmd_measure(args: argparse.Namespace) -> int:
 
 def _load_history_runs(history_dir: Path | None, rubric_map: dict[str, dict[str, Any]], exclude_path: Path):
     if history_dir is None or not history_dir.is_dir():
-        return []
+        return [], []
     out = []
+    skipped: list[str] = []
     ex_res = exclude_path.resolve()
-    for p in sorted(history_dir.glob("*/verdicts.jsonl")):
+    files = sorted(history_dir.glob("*/verdicts.jsonl"), key=lambda p: (run_timestamp_key(p.parent), p.parent.name))
+    for p in files:
         if p.resolve() == ex_res or is_calibration_run_dir(p.parent):
             continue
         try:
@@ -524,8 +530,9 @@ def _load_history_runs(history_dir: Path | None, rubric_map: dict[str, dict[str,
             if rows:
                 out.append((p.parent.name, rows))
         except ValueError:
+            skipped.append(p.parent.name)
             continue
-    return out
+    return out, skipped
 
 
 def cmd_ledger(args: argparse.Namespace) -> int:
@@ -543,8 +550,15 @@ def cmd_ledger(args: argparse.Namespace) -> int:
     if args.ledger_cmd == "summarize":
         wl = load_watchlist(state_dir / "watchlist.json")
         hdir = Path(args.history_dir).expanduser().resolve() if args.history_dir else None
-        history = _load_history_runs(hdir, rmap, jsonl_path)
-        rep = summarize_verdicts(rows, rmap, watchlist=wl, history_run_rows=history, governance=cfg["governance"])
+        history, skipped = _load_history_runs(hdir, rmap, jsonl_path)
+        rep = summarize_verdicts(
+            rows,
+            rmap,
+            watchlist=wl,
+            history_run_rows=history,
+            governance=cfg["governance"],
+            skipped_history_runs=skipped,
+        )
         _print_json(rep)
         return 0
     if args.ledger_cmd == "calibrate":
@@ -628,7 +642,7 @@ def cmd_anchor_diff(args: argparse.Namespace) -> int:
     cfg = load_config(target, config_path=cfg_p)
     state_dir = Path(cfg["_state_dir"])
     ledger_rel = (cfg.get("external_anchors") or {}).get("human_edits_ledger") or ".redpen/anchors/human_edits.jsonl"
-    ledger_path = resolve_state_path(target, state_dir, ledger_rel)
+    ledger_path = resolve_state_path(target, state_dir, ledger_rel, prefer_state=True)
 
     if args.ad_cmd == "extract":
         d_txt = Path(args.draft).expanduser().read_text(encoding="utf-8")
@@ -661,7 +675,7 @@ def cmd_reconstruct(args: argparse.Namespace) -> int:
     cfg = load_config(target, config_path=cfg_p)
     state_dir = Path(cfg["_state_dir"])
     ledger_rel = (cfg.get("external_anchors") or {}).get("reconstruct_ledger") or ".redpen/anchors/reconstruct_runs.jsonl"
-    ledger_path = resolve_state_path(target, state_dir, ledger_rel)
+    ledger_path = resolve_state_path(target, state_dir, ledger_rel, prefer_state=True)
 
     if args.rec_cmd == "extract-export":
         specs = []
@@ -701,6 +715,7 @@ def cmd_reconstruct(args: argparse.Namespace) -> int:
             export_draft_packet(
                 dataset_path=ds_p,
                 out_dir=Path(args.out_dir).expanduser().resolve(),
+                state_dir=state_dir,
             )
         )
         return 0
@@ -709,7 +724,26 @@ def cmd_reconstruct(args: argparse.Namespace) -> int:
         a_paths = [Path(p).expanduser().resolve() for p in (args.arm_a_json or [])]
         b_paths = [Path(p).expanduser().resolve() for p in args.arm_b_json]
         out_p = Path(args.out).expanduser().resolve() if args.out else (state_dir / "datasets" / "drafts.json")
-        _print_json(import_drafts_bundle(arm_a_paths=a_paths, arm_b_paths=b_paths, out_path=out_p))
+        wall_ov: dict[str, float] = {}
+        for spec in args.wall_sec or []:
+            if "=" not in spec:
+                raise ValueError(f"Invalid --wall-sec format '{spec}' (expected case_id=seconds or arm:case_id=seconds)")
+            k_part, v_part = spec.split("=", 1)
+            wall_ov[k_part.strip()] = float(v_part.strip())
+        host_tel = Path(args.telemetry_json).expanduser().resolve() if args.telemetry_json else None
+        pkt_d = Path(args.packet_dir).expanduser().resolve() if args.packet_dir else None
+        _print_json(
+            import_drafts_bundle(
+                arm_a_paths=a_paths,
+                arm_b_paths=b_paths,
+                out_path=out_p,
+                merge_existing=bool(args.merge),
+                host_telemetry_path=host_tel,
+                wall_sec_overrides=wall_ov or None,
+                state_dir=state_dir,
+                packet_dir=pkt_d,
+            )
+        )
         return 0
 
     if args.rec_cmd == "ab-export":
@@ -747,6 +781,7 @@ def cmd_reconstruct(args: argparse.Namespace) -> int:
             build_commit=args.build_commit or git_head_short(target),
             baseline_ref=args.baseline_ref,
             domain=str(cfg.get("domain") or ""),
+            sandbox_dir=Path(args.sandbox).expanduser().resolve() if args.sandbox else None,
         )
         _print_json(_redact_for_writer("reconstruct", rep) if args.writer_view else rep)
         return 0 if rep["passed"] else 3
@@ -770,7 +805,7 @@ def cmd_reconstruct(args: argparse.Namespace) -> int:
     if args.rec_cmd == "turing-import":
         run_id = args.run_id or make_run_id("turing-host")
         tur_rel = (cfg.get("external_anchors") or {}).get("turing_ledger") or ".redpen/anchors/turing_runs.jsonl"
-        tur_ledger = resolve_state_path(target, state_dir, tur_rel)
+        tur_ledger = resolve_state_path(target, state_dir, tur_rel, prefer_state=True)
         sources = parse_verdict_specs(
             args.verdicts,
             single_path=args.verdicts_json,
@@ -790,6 +825,7 @@ def cmd_reconstruct(args: argparse.Namespace) -> int:
             governance=cfg.get("governance"),
             build_commit=args.build_commit or git_head_short(target),
             run_kind=args.run_kind,
+            sandbox_dir=Path(args.sandbox).expanduser().resolve() if args.sandbox else None,
         )
         _print_json(_redact_for_writer("turing", rep) if args.writer_view else rep)
         return 0
@@ -946,6 +982,7 @@ def cmd_audit_export(args: argparse.Namespace) -> int:
             else (t_entry if isinstance(t_entry, dict) else {})
         )
         positive_meta[cid] = {
+            "source_sha256": meta.get("source_sha256"),
             "must_preserve_facts": meta.get("must_preserve_facts") or [],
             "reference_chars": meta.get("reference_chars"),
             "skill_triggered": t_arm.get("skill_triggered") if isinstance(t_arm, dict) else None,
@@ -954,6 +991,7 @@ def cmd_audit_export(args: argparse.Namespace) -> int:
         items.append(
             {
                 "case_id": cid,
+                "source_sha256": str(meta.get("source_sha256") or ""),
                 "genre": str(meta.get("genre") or "document"),
                 "text": txt,
                 "source_brief": (str(meta.get("user_prompt", "")) + "\n" + str(meta.get("dirty_brief", ""))).strip(),
@@ -1004,6 +1042,7 @@ def cmd_audit_import(args: argparse.Namespace) -> int:
         run_kind=args.run_kind,
         min_progress_batch=args.min_progress_batch,
         require_certified=args.require_certified,
+        sandbox_dir=Path(args.sandbox).expanduser().resolve() if args.sandbox else None,
     )
     _print_json(_redact_for_writer("audit", rep) if args.writer_view else rep)
     return 4 if (rep.get("dual_review_degraded") or not rep.get("audit_coverage_ok", True)) else 0
@@ -1021,9 +1060,19 @@ def cmd_visual(args: argparse.Namespace) -> int:
         if suf == ".docx":
             out_d = Path(args.out_dir).expanduser().resolve() if args.out_dir else art.parent / f"{art.stem}_inspect"
             struct_cmd = ""
+            render_cmd = ""
+            fc_path: Path | None = None
+            extra_fonts: list[str] = []
             try:
                 cfg_opt = load_config(target, config_path=cfg_p)
-                struct_cmd = str((cfg_opt.get("visual") or {}).get("structural_audit_cmd") or "")
+                st_opt = Path(cfg_opt["_state_dir"])
+                v_opt = cfg_opt.get("visual") or {}
+                struct_cmd = str(v_opt.get("structural_audit_cmd") or "")
+                render_cmd = str(v_opt.get("render_cmd") or "")
+                fc_raw = str(v_opt.get("fontconfig_path") or "").strip()
+                if fc_raw:
+                    fc_path = resolve_cli_input_path(target, st_opt, fc_raw)
+                extra_fonts = list(v_opt.get("extra_font_dirs") or [])
             except FileNotFoundError:
                 pass
             rep = inspect_docx_artifact(
@@ -1032,6 +1081,9 @@ def cmd_visual(args: argparse.Namespace) -> int:
                 out_dir=out_d,
                 render_pages=not args.no_render,
                 structural_audit_cmd=struct_cmd,
+                render_cmd=render_cmd,
+                fontconfig_path=fc_path,
+                extra_font_dirs=extra_fonts or None,
             )
             _print_json(rep)
             return 0
@@ -1082,16 +1134,33 @@ def cmd_corpus_gate(args: argparse.Namespace) -> int:
     target, cfg_p = _require_target(args)
     cfg = load_config(target, config_path=cfg_p)
     state_dir = Path(cfg["_state_dir"])
-    linter_raw = args.linter or (cfg.get("deterministic") or {}).get("linter_script")
+    det_cfg = cfg.get("deterministic") or {}
+    linter_raw = args.linter or det_cfg.get("linter_script")
+    if not linter_raw:
+        # Legacy compatibility with deterministic_linters list/dict key
+        legacy_linters = cfg.get("deterministic_linters")
+        if isinstance(legacy_linters, list) and legacy_linters:
+            first_l = legacy_linters[0]
+            linter_raw = first_l.get("script") if isinstance(first_l, dict) else str(first_l)
+        elif isinstance(legacy_linters, dict):
+            linter_raw = legacy_linters.get("linter_script") or legacy_linters.get("script")
     if not linter_raw:
         raise ValueError("Missing --linter or deterministic.linter_script in config.json")
-    linter_p = resolve_cli_input_path(target, state_dir, linter_raw)
-    extra = [x for x in (args.linter_args or "").split() if x]
+    linter_p = resolve_cli_input_path(target, state_dir, str(linter_raw))
+    cfg_extra = det_cfg.get("linter_args") or []
+    if isinstance(cfg_extra, str):
+        cfg_extra = [x for x in cfg_extra.split() if x]
+    cli_extra = [x for x in (args.linter_args or "").split() if x]
+    extra = list(cfg_extra) + cli_extra
     if args.bench_dataset:
+        pub_tokens = det_cfg.get("public_genre_tokens")
         rep = run_script_audit_bench(
             linter_script=linter_p,
             dataset_path=Path(args.bench_dataset).expanduser().resolve(),
             extra_args=extra,
+            auto_public_flag=bool(det_cfg.get("auto_public_flag", True)),
+            public_flag=str(det_cfg.get("public_flag", "--public")),
+            public_genre_tokens=tuple(pub_tokens) if pub_tokens else None,
         )
     else:
         cdir_raw = args.corpus_dir or (cfg.get("external_anchors") or {}).get("authoritative_corpus_dir")
@@ -1114,6 +1183,7 @@ def cmd_conveyor(args: argparse.Namespace) -> int:
     if args.conv_cmd == "ingest":
         raw_text = Path(args.file).expanduser().read_text(encoding="utf-8")
         errata_spec = json.loads(args.errata_json) if args.errata_json else None
+        conv_cfg = cfg.get("conveyor") or {}
         rep = ingest_document(
             state_dir,
             doc_id=args.doc_id,
@@ -1128,15 +1198,30 @@ def cmd_conveyor(args: argparse.Namespace) -> int:
             strict_screen=not args.no_screen,
             errata_spec=errata_spec,
             notes=args.notes,
+            allow_update=bool(getattr(args, "allow_update", False)),
+            custom_genre_rules=conv_cfg.get("genre_rules"),
+            extra_drop_patterns=conv_cfg.get("portal_drop_patterns"),
         )
         _print_json(rep)
-        return 0 if rep["status"] in ("INGESTED", "DUPLICATE_SKIPPED") else 2
+        return 0 if rep["status"] in ("INGESTED", "UPDATED", "DUPLICATE_SKIPPED") else 2
     if args.conv_cmd == "stats":
         _print_json(summarize_conveyor(state_dir))
         return 0
     if args.conv_cmd == "promote":
         ids = [x.strip() for x in args.doc_ids.split(",") if x.strip()]
         _print_json(promote_pool(state_dir, ids, target_pool=args.to_pool, note=args.note))
+        return 0
+    if args.conv_cmd == "export-eval":
+        out_p = Path(args.out).expanduser().resolve() if args.out else None
+        rep = export_eval_specs(
+            state_dir,
+            pools=tuple(p.strip() for p in args.pools.split(",") if p.strip()),
+            tiers=tuple(t.strip() for t in args.tiers.split(",") if t.strip()),
+            max_docs=args.max_docs,
+            allow_sealed=bool(args.allow_sealed),
+            out_path=out_p,
+        )
+        _print_json(rep)
         return 0
     if args.conv_cmd == "export-calibration":
         limits = {}
@@ -1172,29 +1257,34 @@ def cmd_conveyor(args: argparse.Namespace) -> int:
 
 def cmd_sandbox(args: argparse.Namespace) -> int:
     target, cfg_p = _require_target(args)
+    cfg_opt = None
+    try:
+        cfg_opt = load_config(target, config_path=cfg_p)
+    except FileNotFoundError:
+        pass
     if args.sb_cmd == "create":
+        extra_ex = list((cfg_opt.get("sandbox") or {}).get("exclude_paths") or []) if cfg_opt else []
         rep = create_sandbox(
             target,
             out_dir=Path(args.out_dir).expanduser().resolve(),
             baseline_ref=args.baseline,
             force=args.force,
+            exclude_paths=extra_ex or None,
         )
         _print_json(rep)
         return 0
     if args.sb_cmd == "diff":
-        cfg_opt = None
-        try:
-            cfg_opt = load_config(target, config_path=cfg_p)
-        except FileNotFoundError:
-            pass
         _print_json(diff_sandbox(Path(args.sandbox).expanduser().resolve(), cfg=cfg_opt))
         return 0
     if args.sb_cmd == "promote":
         _print_json(
             promote_sandbox(
                 Path(args.sandbox).expanduser().resolve(),
+                expected_target=target,
+                cfg=cfg_opt,
                 dry_run=args.dry_run,
                 force=args.force,
+                allow_unverified=bool(args.allow_unverified),
             )
         )
         return 0
@@ -1208,8 +1298,18 @@ def cmd_caliper_health(args: argparse.Namespace) -> int:
     target, cfg_p = _require_target(args)
     cfg = load_config(target, config_path=cfg_p)
     state_dir = Path(cfg["_state_dir"])
+    active_rv = ""
+    try:
+        active_rv = str(load_rubric(target, cfg).get("rubric_version") or "")
+    except Exception:
+        active_rv = str((cfg.get("rubric") or {}).get("active_version") or "")
     out_dir = Path(args.out_dir).expanduser().resolve() if args.out_dir else (state_dir / "health")
-    rep = build_caliper_health_report(state_dir, out_dir=out_dir)
+    rep = build_caliper_health_report(
+        state_dir,
+        rubric_version=active_rv,
+        governance=cfg.get("governance"),
+        out_dir=out_dir,
+    )
     if args.markdown:
         print(rep["markdown"])
     else:
@@ -1338,6 +1438,10 @@ def build_parser() -> argparse.ArgumentParser:
     pr_dimp.add_argument("--arm-a-json", action="append", default=[], help="Repeatable arm_a draft JSON path")
     pr_dimp.add_argument("--arm-b-json", action="append", required=True, help="Repeatable arm_b draft JSON path")
     pr_dimp.add_argument("--out", default="", help="Defaults to <state_dir>/datasets/drafts.json")
+    pr_dimp.add_argument("--merge", action="store_true", help="Merge incrementally into existing drafts.json / telemetry.json")
+    pr_dimp.add_argument("--telemetry-json", default="", help="Optional host-measured telemetry.json for verified provenance")
+    pr_dimp.add_argument("--wall-sec", action="append", default=[], help="Repeatable host-measured wall time: case_id=sec or arm_a:case_id=sec")
+    pr_dimp.add_argument("--packet-dir", default="", help="Optional draft packet dir to mark complete")
     pr_dimp.set_defaults(func=cmd_reconstruct)
 
     pr_abexp = rsub.add_parser("ab-export", help="Export sharded AB/BA swapped pairwise packet for host-model judging")
@@ -1359,6 +1463,7 @@ def build_parser() -> argparse.ArgumentParser:
     pr_abimp.add_argument("--run-id", default="")
     pr_abimp.add_argument("--build-commit", default="")
     pr_abimp.add_argument("--baseline-ref", default="arm_a")
+    pr_abimp.add_argument("--sandbox", default="", help="Optional sandbox dir to bind verified AB result to arm_b_candidate snapshot")
     pr_abimp.add_argument("--writer-view", action="store_true")
     pr_abimp.set_defaults(func=cmd_reconstruct)
 
@@ -1382,6 +1487,7 @@ def build_parser() -> argparse.ArgumentParser:
     pr_timp.add_argument("--run-id", default="")
     pr_timp.add_argument("--run-kind", default="auto", choices=["auto", "progress", "retest"])
     pr_timp.add_argument("--build-commit", default="")
+    pr_timp.add_argument("--sandbox", default="", help="Optional sandbox dir to bind verified Turing result to arm_b_candidate snapshot")
     pr_timp.add_argument("--writer-view", action="store_true")
     pr_timp.set_defaults(func=cmd_reconstruct)
 
@@ -1467,6 +1573,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_aimp.add_argument("--min-progress-batch", type=int, default=12)
     p_aimp.add_argument("--require-certified", action="store_true")
     p_aimp.add_argument("--rubric", default=None)
+    p_aimp.add_argument("--sandbox", default="", help="Optional sandbox dir to bind verified audit result to arm_b_candidate snapshot")
     p_aimp.add_argument("--writer-view", action="store_true")
     p_aimp.set_defaults(func=cmd_audit_import)
 
@@ -1514,6 +1621,7 @@ def build_parser() -> argparse.ArgumentParser:
     pcv_i.add_argument("--source-kind", default="real_clean", choices=["real_clean", "official_errata"])
     pcv_i.add_argument("--errata-json", default="")
     pcv_i.add_argument("--no-screen", action="store_true")
+    pcv_i.add_argument("--allow-update", action="store_true", help="Allow updating an existing doc_id in place without moving backwards")
     pcv_i.add_argument("--notes", default="")
     pcv_i.set_defaults(func=cmd_conveyor)
 
@@ -1525,6 +1633,14 @@ def build_parser() -> argparse.ArgumentParser:
     pcv_p.add_argument("--to-pool", required=True, choices=["eval", "calibrate", "retired"])
     pcv_p.add_argument("--note", default="")
     pcv_p.set_defaults(func=cmd_conveyor)
+
+    pcv_ev = cvsub.add_parser("export-eval", help="Export eval-pool real documents (balanced by length) for reconstruct extract-export")
+    pcv_ev.add_argument("--pools", default="eval")
+    pcv_ev.add_argument("--tiers", default="high,medium,low")
+    pcv_ev.add_argument("--max-docs", type=int, default=12)
+    pcv_ev.add_argument("--allow-sealed", action="store_true")
+    pcv_ev.add_argument("--out", default="")
+    pcv_ev.set_defaults(func=cmd_conveyor)
 
     pcv_e = cvsub.add_parser("export-calibration")
     pcv_e.add_argument("--out", default="", help="Defaults to <state_dir>/calibration/ground_truth_<split>.json")
@@ -1551,6 +1667,7 @@ def build_parser() -> argparse.ArgumentParser:
     psb_p.add_argument("--sandbox", required=True)
     psb_p.add_argument("--dry-run", action="store_true")
     psb_p.add_argument("--force", action="store_true")
+    psb_p.add_argument("--allow-unverified", action="store_true", help="Explicitly override snapshot evaluation binding")
     psb_p.set_defaults(func=cmd_sandbox)
 
     psb_x = sbsub.add_parser("clean", help="Delete temporary sandbox workspace")

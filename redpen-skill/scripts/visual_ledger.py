@@ -7,6 +7,7 @@ validation, calibration scoring, and text + visual ledger merging.
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from datetime import date
 import hashlib
 from itertools import combinations
 import json
@@ -20,6 +21,7 @@ import sys
 import tempfile
 from typing import Any
 from xml.etree import ElementTree as ET
+from xml.sax.saxutils import escape as xml_escape
 import zipfile
 
 from common import VALID_SEVERITIES, VALID_VERDICTS, load_jsonl, wilson_ci_95
@@ -265,31 +267,47 @@ def score_visual_calibration(
 
 
 def merge_text_and_visual_summaries(text_summary: dict[str, Any], visual_summary: dict[str, Any]) -> dict[str, Any]:
-    """Unify text verdict ledger + visual verdict ledger into a single release readiness scorecard."""
-    combined_p0 = text_summary.get("p0_cases", 0) + visual_summary.get("p0_cases", 0)
-    combined_fail = text_summary.get("fail_cases", 0) + visual_summary.get("fail_cases", 0)
+    """Unify text verdict ledger + visual verdict ledger into a release readiness scorecard (rejects empty layers)."""
+    text_cases = int(text_summary.get("unique_cases") or 0)
+    vis_cases = int(visual_summary.get("unique_cases") or 0)
+    combined_p0 = int(text_summary.get("p0_cases") or 0) + int(visual_summary.get("p0_cases") or 0)
+    combined_fail = int(text_summary.get("fail_cases") or 0) + int(visual_summary.get("fail_cases") or 0)
     dims = dict(text_summary.get("dimension_counts") or {})
     dims["visual"] = sum((visual_summary.get("severity_counts") or {}).values())
+
+    release_blockers: list[str] = []
+    if text_cases <= 0:
+        release_blockers.append("NO_TEXT_CASES_EVALUATED")
+    if vis_cases <= 0:
+        release_blockers.append("NO_VISUAL_CASES_EVALUATED")
+    if combined_p0 > 0:
+        release_blockers.append(f"P0_DEFECTS_PRESENT:{combined_p0}")
+    if text_summary.get("recurrence_alerts"):
+        release_blockers.append("RECURRENCE_ALERTS_ACTIVE")
+    if text_summary.get("needs_arbitration") or visual_summary.get("needs_arbitration"):
+        release_blockers.append("UNRESOLVED_DUAL_REVIEW_ARBITRATION")
+
     return {
         "combined_text_and_visual": True,
         "text_layer": {
-            "unique_cases": text_summary.get("unique_cases", 0),
-            "p0_cases": text_summary.get("p0_cases", 0),
+            "unique_cases": text_cases,
+            "p0_cases": int(text_summary.get("p0_cases") or 0),
             "fail_rate": text_summary.get("fail_rate", 0.0),
             "recurrence_rate": text_summary.get("recurrence_rate", 0.0),
             "dual_rubric_jaccard_mean": text_summary.get("dual_rubric_jaccard_mean"),
             "stop_signal": text_summary.get("stop_signal", False),
         },
         "visual_layer": {
-            "unique_cases": visual_summary.get("unique_cases", 0),
-            "p0_cases": visual_summary.get("p0_cases", 0),
+            "unique_cases": vis_cases,
+            "p0_cases": int(visual_summary.get("p0_cases") or 0),
             "fail_rate": visual_summary.get("fail_rate", 0.0),
             "dual_rubric_jaccard_mean": visual_summary.get("dual_rubric_jaccard_mean"),
         },
         "dimension_counts": dims,
         "total_p0_cases_across_layers": combined_p0,
         "total_fail_cases_across_layers": combined_fail,
-        "overall_release_ready": combined_p0 == 0 and not text_summary.get("recurrence_alerts"),
+        "release_blockers": release_blockers,
+        "overall_release_ready": len(release_blockers) == 0,
     }
 
 
@@ -426,16 +444,83 @@ def _find_soffice_bin() -> str | None:
     return None
 
 
-def _render_docx_fallback(docx_path: Path, pages_dir: Path, *, dpi: int = 150) -> dict[str, Any]:
-    """Universal LibreOffice + macOS PDFKit / pdftoppm fallback renderer."""
+def _docx_has_cjk_text(docx_path: Path) -> bool:
+    """Inspect OOXML document text directly to detect CJK content regardless of PDF text extraction availability."""
+    try:
+        with zipfile.ZipFile(docx_path, "r") as zf:
+            if "word/document.xml" not in zf.namelist():
+                return False
+            raw = zf.read("word/document.xml").decode("utf-8", errors="ignore")
+            return bool(re.search(r"[\u4e00-\u9fff]", raw))
+    except Exception:
+        return False
+
+
+def _materialize_fontconfig(
+    dest: Path,
+    *,
+    fontconfig_path: Path | None = None,
+    extra_font_dirs: list[str] | None = None,
+) -> Path | None:
+    """Materialize a LibreOffice fontconfig XML covering user fonts (e.g. ~/Library/Fonts) + CJK aliases."""
+    tpl_path = fontconfig_path if (fontconfig_path and fontconfig_path.is_file()) else (Path(__file__).resolve().parent / "lo_fonts.conf.template")
+    if not tpl_path.is_file():
+        return None
+    raw = tpl_path.read_text(encoding="utf-8")
+    # Automatically include user-installed OS font directories (crucial on macOS for ~/Library/Fonts!)
+    cand_dirs: list[Path] = [
+        Path.home() / "Library" / "Fonts",
+        Path.home() / ".local" / "share" / "fonts",
+        Path.home() / ".fonts",
+    ]
+    for d in extra_font_dirs or []:
+        if d and str(d).strip():
+            cand_dirs.append(Path(str(d)).expanduser())
+    dir_tags: list[str] = []
+    seen_dirs: set[str] = set()
+    for d in cand_dirs:
+        try:
+            rd = str(d.resolve())
+        except Exception:
+            rd = str(d)
+        if d.is_dir() and rd not in seen_dirs:
+            seen_dirs.add(rd)
+            dir_tags.append(f"  <dir>{xml_escape(rd)}</dir>")
+    cache_dir = dest.parent / "fc_cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    rendered = raw.replace("{{EXTRA_FONT_DIRS}}", "\n".join(dir_tags)).replace("{{CACHE_DIR}}", xml_escape(str(cache_dir)))
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(rendered, encoding="utf-8")
+    return dest
+
+
+def _render_docx_fallback(
+    docx_path: Path,
+    pages_dir: Path,
+    *,
+    dpi: int = 150,
+    fontconfig_path: Path | None = None,
+    extra_font_dirs: list[str] | None = None,
+) -> dict[str, Any]:
+    """Universal LibreOffice (with user-font FONTCONFIG_FILE) + macOS PDFKit / pdftoppm fallback renderer."""
     soffice = _find_soffice_bin()
     if not soffice:
         return {"fallback_renderer": True, "error": "LibreOffice soffice not found"}
     pages_dir.mkdir(parents=True, exist_ok=True)
     for stale in list(pages_dir.glob("page_*.png")) + list(pages_dir.glob("*.pdf")):
         stale.unlink(missing_ok=True)
+    fc_used: str | None = None
     with tempfile.TemporaryDirectory(prefix="redpen_lo_prof_") as prof_dir:
         prof_path = Path(prof_dir)
+        fc_path = _materialize_fontconfig(
+            prof_path / "lo_fonts.conf",
+            fontconfig_path=fontconfig_path,
+            extra_font_dirs=extra_font_dirs,
+        )
+        env = dict(os.environ)
+        if fc_path is not None:
+            env["FONTCONFIG_FILE"] = str(fc_path)
+            fc_used = str(fc_path.name)
         proc = subprocess.run(
             [
                 soffice,
@@ -453,6 +538,7 @@ def _render_docx_fallback(docx_path: Path, pages_dir: Path, *, dpi: int = 150) -
             text=True,
             encoding="utf-8",
             timeout=90,
+            env=env,
         )
     pdfs = sorted(pages_dir.glob("*.pdf"))
     if not pdfs:
@@ -505,12 +591,12 @@ def _render_docx_fallback(docx_path: Path, pages_dir: Path, *, dpi: int = 150) -
             pages_meta.append({"page": idx, "file": norm_p.name, "orientation": "unknown", "text": ptxt, "non_empty_lines": nel})
     pngs = sorted(str(p) for p in pages_dir.glob("page_*.png"))
     all_text = "\n".join(str(p.get("text") or p.get("text_preview") or "") for p in pages_meta)
-    has_cjk_text = bool(re.search(r"[\u4e00-\u9fff]", all_text)) if text_extracted else False
+    has_cjk_text = _docx_has_cjk_text(docx_path) or bool(re.search(r"[\u4e00-\u9fff]", all_text))
     font_report = inspect_pdf_fonts(pdf_path, has_cjk_text=has_cjk_text)
     anomalies: list[str] = []
-    if text_extracted and not font_report["cjk_fonts_ok"]:
+    if has_cjk_text and not font_report["cjk_fonts_ok"]:
         anomalies.append(
-            "RENDERER_CJK_FONT_MISSING: PDF contains CJK text but embedded zero CJK fonts; inspect FONTCONFIG_FILE and installed fonts."
+            "RENDERER_CJK_FONT_MISSING: DOCX/PDF contains CJK text but embedded zero CJK fonts; PNGs may render blank/tofu boxes. Verify FONTCONFIG_FILE and user fonts (e.g. ~/Library/Fonts)."
         )
     if text_extracted and len(pages_meta) >= 2:
         last_p = pages_meta[-1]
@@ -520,6 +606,7 @@ def _render_docx_fallback(docx_path: Path, pages_dir: Path, *, dpi: int = 150) -
             )
     return {
         "fallback_renderer": True,
+        "fontconfig_applied": fc_used is not None,
         "returncode": sproc_rc,
         "pdf_path": str(pdf_path),
         "dpi": dpi,
@@ -532,6 +619,49 @@ def _render_docx_fallback(docx_path: Path, pages_dir: Path, *, dpi: int = 150) -
     }
 
 
+_SIG_DATE_RE = re.compile(r"^\s*(20\d{2})年(\d{1,2})月(\d{1,2})日\s*$")
+_PRINT_DATE_RE = re.compile(r"(20\d{2})年(\d{1,2})月(\d{1,2})日印发")
+
+
+def inspect_docx_date_consistency(docx_path: Path) -> list[str]:
+    """Deterministic OOXML check: detect invalid Chinese calendar dates or banji print date earlier than signature date."""
+    anomalies: list[str] = []
+    w_ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    try:
+        with zipfile.ZipFile(docx_path, "r") as zf:
+            if "word/document.xml" not in zf.namelist():
+                return anomalies
+            root = ET.fromstring(zf.read("word/document.xml"))
+    except Exception:
+        return anomalies
+
+    sig_dates: list[date] = []
+    print_dates: list[date] = []
+    for p in root.iter(f"{w_ns}p"):
+        txt = "".join(t.text or "" for t in p.iter(f"{w_ns}t")).strip()
+        if not txt:
+            continue
+        m_sig = _SIG_DATE_RE.match(txt)
+        if m_sig:
+            try:
+                sig_dates.append(date(int(m_sig.group(1)), int(m_sig.group(2)), int(m_sig.group(3))))
+            except ValueError:
+                anomalies.append(f"invalid_signature_date: '{txt}'")
+        for m_pr in _PRINT_DATE_RE.finditer(txt):
+            try:
+                print_dates.append(date(int(m_pr.group(1)), int(m_pr.group(2)), int(m_pr.group(3))))
+            except ValueError:
+                anomalies.append(f"invalid_print_date: '{m_pr.group(0)}'")
+    if sig_dates and print_dates:
+        sig_d = sig_dates[-1]
+        pr_d = print_dates[-1]
+        if pr_d < sig_d:
+            anomalies.append(
+                f"banji_date_inversion: print date ({pr_d.isoformat()}) precedes signature date ({sig_d.isoformat()})"
+            )
+    return anomalies
+
+
 def inspect_docx_artifact(
     docx_path: Path,
     *,
@@ -539,8 +669,11 @@ def inspect_docx_artifact(
     out_dir: Path,
     render_pages: bool = True,
     structural_audit_cmd: str = "",
+    render_cmd: str = "",
+    fontconfig_path: Path | None = None,
+    extra_font_dirs: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Zero-dependency DOCX audit: SHA256, embedded media extraction, optional structural hook & 150-DPI PNG render."""
+    """Zero-dependency DOCX audit: SHA256, embedded media, date consistency, profile structural/render hooks & PNG render."""
     docx_path = docx_path.expanduser().resolve()
     out_dir = out_dir.expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -559,7 +692,10 @@ def inspect_docx_artifact(
 
     structural_audit: dict[str, Any] | None = None
     if structural_audit_cmd.strip():
-        cmd = [part.replace("{input}", str(docx_path)) for part in shlex.split(structural_audit_cmd)]
+        cmd = [
+            part.replace("{input}", str(docx_path)).replace("{out_dir}", str(out_dir))
+            for part in shlex.split(structural_audit_cmd)
+        ]
         proc = subprocess.run(cmd, cwd=str(target_repo), capture_output=True, text=True, encoding="utf-8", timeout=60)
         raw = proc.stdout.strip()
         try:
@@ -571,14 +707,39 @@ def inspect_docx_artifact(
     if render_pages:
         pages_dir = out_dir / "pages"
         pages_dir.mkdir(parents=True, exist_ok=True)
-        render_result = _render_docx_fallback(docx_path, pages_dir, dpi=150)
+        if render_cmd.strip():
+            rcmd = [
+                part.replace("{input}", str(docx_path)).replace("{out_dir}", str(pages_dir))
+                for part in shlex.split(render_cmd)
+            ]
+            proc = subprocess.run(rcmd, cwd=str(target_repo), capture_output=True, text=True, encoding="utf-8", timeout=120)
+            manifest_p = pages_dir / "render_manifest.json"
+            if manifest_p.is_file():
+                render_result = json.loads(manifest_p.read_text(encoding="utf-8"))
+            else:
+                raw = proc.stdout.strip()
+                try:
+                    render_result = json.loads(raw) if raw else {"returncode": proc.returncode, "stderr": proc.stderr[:300]}
+                except json.JSONDecodeError:
+                    pngs = sorted(str(p) for p in pages_dir.glob("*.png"))
+                    render_result = {"returncode": proc.returncode, "png_paths": pngs, "measured_pages": len(pngs)}
+        else:
+            render_result = _render_docx_fallback(
+                docx_path,
+                pages_dir,
+                dpi=150,
+                fontconfig_path=fontconfig_path,
+                extra_font_dirs=extra_font_dirs,
+            )
 
+    date_anomalies = inspect_docx_date_consistency(docx_path)
     return {
         "artifact_type": "docx",
         "path": str(docx_path),
         "docx_sha256": sha256,
         "embedded_media_count": len(embedded_media),
         "embedded_media": embedded_media,
+        "date_anomalies": date_anomalies,
         "structural_audit": structural_audit,
         "render": render_result,
     }

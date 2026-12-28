@@ -6,12 +6,13 @@ from pathlib import Path
 import shlex
 from typing import Any
 
-from calibrator import load_certified_reviewers
+from calibrator import evaluate_active_certifications
 from common import (
     git_head_short,
     load_config,
     load_rubric,
     resolve_state_path,
+    run_timestamp_key,
     sidecar_dir_for_repo,
     state_dir_for_target,
 )
@@ -47,37 +48,40 @@ def _pending_packets(state_dir: Path, cli_prefix: str) -> list[dict[str, Any]]:
         ptype = str(idx.get("packet_type") or "unknown")
         out_dir = str(idx.get("out_dir") or "<packet_dir>")
         q_out = shlex.quote(out_dir) if out_dir != "<packet_dir>" else out_dir
+        shard_files = list(idx.get("shard_files") or [])
+        n_shards = max(1, int(idx.get("shard_count") or len(shard_files) or 1))
+        shard_verdict_flags = " ".join(
+            f"--verdicts {shlex.quote(f'model_a@fam_a={out_dir}/out_a_s{i:02d}.json')}"
+            for i in range(1, min(n_shards, 3) + 1)
+        )
+        if n_shards > 3:
+            shard_verdict_flags += f"  # ... repeat through s{n_shards:02d}"
+
         if ptype.startswith("calibration_"):
-            imp_cmd = (
-                f"{cli_prefix} calibrate import --packet-dir {q_out} "
-                f"--verdicts {shlex.quote(f'model_a@fam_a={out_dir}/cal_a_s1.json')}"
-            )
+            imp_cmd = f"{cli_prefix} calibrate import --packet-dir {q_out} {shard_verdict_flags}"
         elif ptype == "audit":
             imp_cmd = (
                 f"{cli_prefix} audit-import --packet-dir {q_out} "
-                f"--checklist-verdicts {shlex.quote(f'model_a@fam_a={out_dir}/chk_a_s1.json')} "
-                f"--open-verdicts {shlex.quote(f'model_b@fam_b={out_dir}/open_b_s1.json')} --require-certified --writer-view"
+                f"--checklist-verdicts {shlex.quote(f'model_a@fam_a={out_dir}/chk_a_s01.json')} "
+                f"--open-verdicts {shlex.quote(f'model_b@fam_b={out_dir}/open_b_s01.json')} --require-certified --writer-view"
             )
         elif ptype == "extract":
             imp_cmd = (
                 f"{cli_prefix} reconstruct extract-import --packet-dir {q_out} "
-                f"--briefs-json {shlex.quote(f'{out_dir}/briefs_s1.json')}"
+                f"--briefs-json {shlex.quote(f'{out_dir}/briefs_s01.json')}"
+            )
+        elif ptype == "draft":
+            imp_cmd = (
+                f"{cli_prefix} reconstruct draft-import --packet-dir {q_out} "
+                f"--arm-a-json {shlex.quote(f'{out_dir}/arm_a_REC_01.json')} "
+                f"--arm-b-json {shlex.quote(f'{out_dir}/arm_b_REC_01.json')}"
             )
         elif ptype == "ab":
-            imp_cmd = (
-                f"{cli_prefix} reconstruct ab-import --packet-dir {q_out} "
-                f"--verdicts {shlex.quote(f'model_a@fam_a={out_dir}/ab_a_s1.json')} --writer-view"
-            )
+            imp_cmd = f"{cli_prefix} reconstruct ab-import --packet-dir {q_out} {shard_verdict_flags} --writer-view"
         elif ptype == "turing":
-            imp_cmd = (
-                f"{cli_prefix} reconstruct turing-import --packet-dir {q_out} "
-                f"--verdicts {shlex.quote(f'model_a@fam_a={out_dir}/turing_a_s1.json')} --writer-view"
-            )
+            imp_cmd = f"{cli_prefix} reconstruct turing-import --packet-dir {q_out} {shard_verdict_flags} --writer-view"
         elif ptype == "gvg":
-            imp_cmd = (
-                f"{cli_prefix} reconstruct gvg-import --packet-dir {q_out} "
-                f"--verdicts {shlex.quote(f'model_a@fam_a={out_dir}/gvg_a_s1.json')}"
-            )
+            imp_cmd = f"{cli_prefix} reconstruct gvg-import --packet-dir {q_out} {shard_verdict_flags}"
         else:
             imp_cmd = f"{cli_prefix} status --markdown"
 
@@ -88,7 +92,8 @@ def _pending_packets(state_dir: Path, cli_prefix: str) -> list[dict[str, Any]]:
                 "created_at": idx.get("created_at"),
                 "out_dir": out_dir,
                 "item_count": int(idx.get("item_count") or 0),
-                "shard_count": int(idx.get("shard_count") or 1),
+                "shard_count": n_shards,
+                "shard_files": shard_files,
                 "import_command": imp_cmd,
             }
         )
@@ -97,12 +102,15 @@ def _pending_packets(state_dir: Path, cli_prefix: str) -> list[dict[str, Any]]:
 
 
 def _gvg_passed_judges(state_dir: Path) -> list[str]:
-    """Return judges whose LATEST Gold-vs-Gold run passed (matching caliper_health.py semantics)."""
+    """Return judges whose LATEST Gold-vs-Gold run passed (chronologically matching caliper_health.py)."""
     runs_dir = state_dir / "runs"
     if not runs_dir.is_dir():
         return []
     latest_by_judge: dict[str, bool] = {}
-    gvg_files = sorted(runs_dir.glob("*/gold_vs_gold_summary.json"), key=lambda p: p.stat().st_mtime)
+    gvg_files = sorted(
+        runs_dir.glob("*/gold_vs_gold_summary.json"),
+        key=lambda p: (run_timestamp_key(p.parent), p.stat().st_mtime),
+    )
     for p in gvg_files:
         try:
             obj = json.loads(p.read_text(encoding="utf-8"))
@@ -168,44 +176,60 @@ def build_status_report(
     runs_dir = state_dir / "runs"
     runs = sorted(p.name for p in runs_dir.iterdir() if p.is_dir()) if runs_dir.is_dir() else []
     cal_rel = (cfg.get("external_anchors") or {}).get("calibration_ground_truth") or ""
+    cal_gt_path: Path | None = None
     cal_count = 0
     cal_splits: dict[str, int] = {}
+    cal_gt_clean = 0
+    cal_gt_defect = 0
     if cal_rel:
-        cp = resolve_state_path(target, state_dir, cal_rel)
+        cp = resolve_state_path(target, state_dir, cal_rel, prefer_state=True)
         if cp.is_file():
+            cal_gt_path = cp
             try:
                 cdata = json.loads(cp.read_text(encoding="utf-8"))
                 cal_count = len(cdata)
                 for c in cdata:
                     sp = str(c.get("split") or "unsplit")
                     cal_splits[sp] = cal_splits.get(sp, 0) + 1
+                    if c.get("expected_verdict") in ("FAIL", "CONDITIONAL_PASS"):
+                        cal_gt_defect += 1
+                    else:
+                        cal_gt_clean += 1
             except Exception:
                 pass
 
     rec_rel = (cfg.get("external_anchors") or {}).get("reconstruct_ledger") or ".redpen/anchors/reconstruct_runs.jsonl"
-    rec_sum = summarize_reconstruct_runs(resolve_state_path(target, state_dir, rec_rel))
+    rec_sum = summarize_reconstruct_runs(resolve_state_path(target, state_dir, rec_rel, prefer_state=True))
     tur_rel = (cfg.get("external_anchors") or {}).get("turing_ledger") or ".redpen/anchors/turing_runs.jsonl"
-    tur_sum = summarize_turing_runs(resolve_state_path(target, state_dir, tur_rel))
+    tur_sum = summarize_turing_runs(resolve_state_path(target, state_dir, tur_rel, prefer_state=True))
 
-    cert_reg = load_certified_reviewers(state_dir).get("reviewers") or {}
+    active_rv = str(rubric.get("rubric_version") or "")
+    active_certs = evaluate_active_certifications(
+        state_dir,
+        rubric_version=active_rv,
+        governance=cfg.get("governance"),
+    )
     cert_summary: dict[str, Any] = {}
     certified_checklist = 0
     certified_open = 0
-    for k, v in sorted(cert_reg.items()):
-        passed = bool(v.get("passed_gate"))
-        mode = str(v.get("mode") or ("open" if k.endswith("_open") else "checklist"))
-        if passed:
+    for k, v in sorted(active_certs.items()):
+        eligible = bool(v.get("eligible"))
+        mode = str(v.get("mode") or "checklist")
+        if eligible:
             if mode == "open":
                 certified_open += 1
             else:
                 certified_checklist += 1
         cert_summary[k] = {
             "mode": mode,
-            "passed_gate": passed,
+            "status": v.get("status"),
+            "eligible": eligible,
+            "reasons": v.get("reasons") or [],
+            "rubric_version": v.get("rubric_version"),
             "coverage": v.get("coverage_rate"),
             "recall": v.get("defect_recall"),
-            "fpr": v.get("clean_control_fpr"),
-            "clean_p0": v.get("clean_control_p0_cases"),
+            "fpr": v.get("weighted_clean_fpr"),
+            "clean_p0": v.get("high_tier_p0_cases"),
         }
 
     conv = summarize_conveyor(state_dir)
@@ -226,13 +250,18 @@ def build_status_report(
         except Exception:
             pass
 
-    holdout_path = state_dir / "datasets" / "holdout.json"
+    holdout_candidates = [state_dir / "datasets" / "holdout.json"]
+    holdouts_dir = state_dir / "holdouts"
+    if holdouts_dir.is_dir():
+        holdout_candidates.extend(sorted(holdouts_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True))
+    holdout_path = next((p for p in holdout_candidates if p.is_file()), state_dir / "datasets" / "holdout.json")
     drafts_path = state_dir / "datasets" / "drafts.json"
     holdout_cases = 0
     drafts_cases = 0
     if holdout_path.is_file():
         try:
-            holdout_cases = len(json.loads(holdout_path.read_text(encoding="utf-8")).get("docs") or [])
+            h_obj = json.loads(holdout_path.read_text(encoding="utf-8"))
+            holdout_cases = len(h_obj.get("docs") or []) if isinstance(h_obj, dict) else (len(h_obj) if isinstance(h_obj, list) else 0)
         except Exception:
             pass
     if drafts_path.is_file():
@@ -244,6 +273,9 @@ def build_status_report(
 
     pending = _pending_packets(state_dir, cli_prefix)
     gvg_passed = _gvg_passed_judges(state_dir)
+    has_external_gt = cal_gt_clean >= 1 and cal_gt_defect >= 1
+    has_conveyor_cal = cal_clean >= 1 and cal_errata >= 1
+    has_gvg_source_docs = (int((conv.get("by_pool") or {}).get("calibrate", 0)) + int((conv.get("by_pool") or {}).get("retired", 0))) >= 2
 
     blockers: list[str] = []
     next_commands: list[dict[str, str]] = []
@@ -258,48 +290,60 @@ def build_status_report(
                     "command": pkt["import_command"],
                 }
             )
-    elif (certified_checklist + certified_open) > 0:
-        stage = "READY_FOR_SANDBOX_LOOP"
+    elif certified_checklist > 0 and certified_open > 0:
         if not gvg_passed:
+            stage = "NEEDS_GVG_ANTI_BIAS"
             blockers.append("Gold-vs-Gold real-vs-real anti-bias check has not passed yet.")
-            next_commands.append(
-                {
-                    "track": "outer_loop_health",
-                    "title": "Run Gold-vs-Gold anti-bias check and inspect Caliper Health Scorecard",
-                    "command": f"{cli_prefix} reconstruct gvg-export --pools calibrate --max-pairs 6 --shard-size 4 --out-dir /tmp/redpen_gvg",
-                }
-            )
-        if holdout_cases == 0:
-            next_commands.append(
-                {
-                    "track": "inner_loop_sandbox",
-                    "title": "Create isolated temporary sandbox and extract dirty briefs from real docs",
-                    "command": f"{cli_prefix} sandbox create --baseline HEAD --out-dir /tmp/redpen_sandbox",
-                }
-            )
-        elif drafts_cases == 0:
-            next_commands.append(
-                {
-                    "track": "inner_loop_sandbox",
-                    "title": f"Export {holdout_cases} per-case blind briefs for 1-case-per-session sandbox drafting",
-                    "command": f"{cli_prefix} reconstruct draft-export --dataset {shlex.quote(str(holdout_path))} --out-dir /tmp/redpen_draft",
-                }
-            )
+            if has_gvg_source_docs:
+                next_commands.append(
+                    {
+                        "track": "outer_loop_health",
+                        "title": "Run Gold-vs-Gold anti-bias check for all Turing judges",
+                        "command": f"{cli_prefix} reconstruct gvg-export --pools calibrate,retired --max-pairs 6 --shard-size 4 --out-dir /tmp/redpen_gvg",
+                    }
+                )
+            else:
+                blockers.append("Conveyor calibrate/retired pools have <2 real documents to form Gold-vs-Gold pairs.")
+                next_commands.append(
+                    {
+                        "track": "step_2_corpus_clean",
+                        "title": "Ingest >=2 cleaned same-genre real documents into conveyor for Gold-vs-Gold anti-bias auditing",
+                        "command": f"{cli_prefix} conveyor ingest --doc-id HIGH_01 --title \"...\" --file real_high.txt --tier high --genre report --pool calibrate",
+                    }
+                )
         else:
-            next_commands.append(
-                {
-                    "track": "inner_loop_sandbox",
-                    "title": f"Run sharded dual-channel blind audit on {drafts_cases} drafted cases",
-                    "command": f"{cli_prefix} audit-export --drafts-json {shlex.quote(str(drafts_path))} --dataset {shlex.quote(str(holdout_path))} --shard-size 5 --out-dir /tmp/redpen_audit",
-                }
-            )
-            next_commands.append(
-                {
-                    "track": "inner_loop_sandbox",
-                    "title": "Run Paired Turing and AB/BA comparison before promoting sandbox edits",
-                    "command": f"{cli_prefix} reconstruct ab-export --dataset {shlex.quote(str(holdout_path))} --drafts-json {shlex.quote(str(drafts_path))} --shard-size 4 --out-dir /tmp/redpen_ab",
-                }
-            )
+            stage = "READY_FOR_SANDBOX_LOOP"
+            if holdout_cases == 0:
+                next_commands.append(
+                    {
+                        "track": "inner_loop_sandbox",
+                        "title": "Create isolated temporary sandbox and extract dirty briefs from real docs",
+                        "command": f"{cli_prefix} sandbox create --baseline HEAD --out-dir /tmp/redpen_sandbox",
+                    }
+                )
+            elif drafts_cases == 0:
+                next_commands.append(
+                    {
+                        "track": "inner_loop_sandbox",
+                        "title": f"Export {holdout_cases} per-case blind briefs from {holdout_path.name} for 1-case-per-session sandbox drafting",
+                        "command": f"{cli_prefix} reconstruct draft-export --dataset {shlex.quote(str(holdout_path))} --out-dir /tmp/redpen_draft",
+                    }
+                )
+            else:
+                next_commands.append(
+                    {
+                        "track": "inner_loop_sandbox",
+                        "title": f"Run sharded dual-channel blind audit on {drafts_cases} drafted cases",
+                        "command": f"{cli_prefix} audit-export --drafts-json {shlex.quote(str(drafts_path))} --dataset {shlex.quote(str(holdout_path))} --shard-size 5 --out-dir /tmp/redpen_audit",
+                    }
+                )
+                next_commands.append(
+                    {
+                        "track": "inner_loop_sandbox",
+                        "title": "Run Paired Turing and AB/BA comparison (bind --sandbox before promoting)",
+                        "command": f"{cli_prefix} reconstruct ab-export --dataset {shlex.quote(str(holdout_path))} --drafts-json {shlex.quote(str(drafts_path))} --shard-size 4 --out-dir /tmp/redpen_ab",
+                    }
+                )
         next_commands.append(
             {
                 "track": "outer_loop_health",
@@ -307,12 +351,12 @@ def build_status_report(
                 "command": f"{cli_prefix} caliper-health --markdown",
             }
         )
-    elif cal_clean < 1 or cal_errata < 1:
+    elif not has_conveyor_cal and not has_external_gt:
         stage = "NEEDS_CALIBRATION_CORPUS"
-        if cal_clean < 1:
-            blockers.append("No cleaned authoritative real documents in the `calibrate` pool yet.")
-        if cal_errata < 1:
-            blockers.append("No dirty/counter-example or official errata case (`--source-kind official_errata`) in the `calibrate` pool yet — required to verify defect recall.")
+        if cal_clean < 1 and cal_gt_clean < 1:
+            blockers.append("No cleaned authoritative real documents in the `calibrate` pool or calibration ground truth yet.")
+        if cal_errata < 1 and cal_gt_defect < 1:
+            blockers.append("No dirty/counter-example or official errata case (`--source-kind official_errata`) yet — required to verify defect recall.")
         next_commands.append(
             {
                 "track": "step_2_corpus_clean",
@@ -329,10 +373,13 @@ def build_status_report(
         )
     else:
         stage = "NEEDS_CALIBRATION"
-        blockers.append("No host reviewer has passed `val` calibration yet (real authoritative docs must pass with low AI signal; frozen counter-examples must fail).")
-        cal_val_path = state_dir / "calibration" / "ground_truth_val.json"
+        if certified_checklist == 0:
+            blockers.append(f"No host reviewer holds an active `val` checklist certification for rubric `{active_rv}`.")
+        if certified_open == 0:
+            blockers.append(f"No host reviewer holds an active `val` adversarial open certification for rubric `{active_rv}`.")
+        cal_val_path = cal_gt_path if (has_external_gt and not has_conveyor_cal and cal_gt_path is not None) else (state_dir / "calibration" / "ground_truth_val.json")
         q_cal_val = shlex.quote(str(cal_val_path))
-        if not cal_val_path.is_file():
+        if has_conveyor_cal and not cal_val_path.is_file():
             next_commands.append(
                 {
                     "track": "step_3_calibrate",
@@ -340,20 +387,22 @@ def build_status_report(
                     "command": f"{cli_prefix} conveyor export-calibration --split val --out {q_cal_val}",
                 }
             )
-        next_commands.append(
-            {
-                "track": "step_3_calibrate",
-                "title": "Export sharded blind checklist calibration packet",
-                "command": f"{cli_prefix} calibrate export --split val --mode checklist --ground-truth {q_cal_val} --shard-size 5 --out-dir /tmp/redpen_cal_chk",
-            }
-        )
-        next_commands.append(
-            {
-                "track": "step_3_calibrate",
-                "title": "Export sharded adversarial open (`strict_recipient`) calibration packet",
-                "command": f"{cli_prefix} calibrate export --split val --mode open --open-persona strict_recipient --ground-truth {q_cal_val} --shard-size 5 --out-dir /tmp/redpen_cal_open",
-            }
-        )
+        if certified_checklist == 0:
+            next_commands.append(
+                {
+                    "track": "step_3_calibrate",
+                    "title": "Export sharded blind checklist calibration packet",
+                    "command": f"{cli_prefix} calibrate export --split val --mode checklist --ground-truth {q_cal_val} --shard-size 5 --out-dir /tmp/redpen_cal_chk",
+                }
+            )
+        if certified_open == 0:
+            next_commands.append(
+                {
+                    "track": "step_3_calibrate",
+                    "title": "Export sharded adversarial open calibration packet (persona auto-resolved from profile)",
+                    "command": f"{cli_prefix} calibrate export --split val --mode open --ground-truth {q_cal_val} --shard-size 5 --out-dir /tmp/redpen_cal_open",
+                }
+            )
 
     if wl_ready_ids:
         next_commands.append(
@@ -429,6 +478,10 @@ def render_status_markdown(report: dict[str, Any]) -> str:
             lines.append(
                 f"- `{p['packet_id']}` (`{p['packet_type']}`, {p['item_count']} items / {p['shard_count']} shards) -> `{p['out_dir']}`"
             )
+            for sf in (p.get("shard_files") or [])[:8]:
+                lines.append(f"  - shard: `{sf}`")
+            if len(p.get("shard_files") or []) > 8:
+                lines.append(f"  - ... ({len(p['shard_files']) - 8} more shard files)")
 
     blockers = report.get("blockers") or []
     if blockers:
