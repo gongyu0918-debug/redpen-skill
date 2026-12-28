@@ -192,14 +192,10 @@ def summarize_verdicts(
         eval_recs = primaries if primaries else crecs
         primary_verdicts = {r["verdict"] for r in primaries}
         primary_revs = {r.get("reviewer_id") for r in primaries}
-        arb_revs = {r.get("reviewer_id") for r in arbs}
-        valid_arb = (
-            bool(arbs)
-            and len(primary_revs) >= 2
-            and len(primary_verdicts) >= 2
-            and bool(arb_revs - primary_revs)
-        )
-        resolved = [arbs[-1]] if valid_arb else eval_recs
+        # Only honor independent arbitrators distinct from all primary reviewers!
+        independent_arbs = [r for r in arbs if r.get("reviewer_id") not in primary_revs]
+        valid_arb = bool(independent_arbs) and len(primary_revs) >= 2 and len(primary_verdicts) >= 2
+        resolved = [independent_arbs[-1]] if valid_arb else eval_recs
 
         case_p0 = case_p1 = case_fail = case_cond = False
         case_novel_p1_families: set[str] = set()
@@ -260,7 +256,7 @@ def summarize_verdicts(
                 cross_family_cases += 1
             if len({r["verdict"] for r in eval_recs}) == 1:
                 dual_agree += 1
-            elif not arbs:
+            elif not independent_arbs:
                 arbitrations.append(
                     {
                         "run_id": run_id,
@@ -687,7 +683,9 @@ def score_calibration(
         high_ok = True if high_fpr is None else (high_fpr <= max_fpr)
         p0_ok = allow_clean_p0 or ((high_p0 == 0) if has_tiered else (clean_p0_cases == 0))
         pol_viols = int(pv_map.get(rev, 0))
-        is_checklist_rev = any(r.get("review_mode") == "checklist" for r in rlist)
+        is_checklist_rev = any(r.get("review_mode") == "checklist" for r in rlist) or (
+            not any(r.get("review_mode") == "open" for r in rlist) and rev.endswith("_checklist")
+        )
         rubric_id_rec = round(rubric_hits / rubric_total, 4) if rubric_total else 1.0
         defect_loc_rec = round(dim_or_id_hits / rubric_total, 4) if rubric_total else None
         gate_failure_reasons: list[str] = []
@@ -697,10 +695,15 @@ def score_calibration(
             gate_failure_reasons.append("NO_DEFECT_CASES_EVALUATED: split lacks defect/errata cases required to prove recall")
         elif recall is not None and recall < min_recall:
             gate_failure_reasons.append(f"LOW_RECALL: {recall:.1%} < {min_recall:.1%}")
+        gt_unlabeled_defects = sum(
+            1
+            for exp_it in gt.values()
+            if exp_it.get("expected_verdict") in ("FAIL", "CONDITIONAL_PASS") and not (exp_it.get("expected_rubric_ids") or [])
+        )
         if is_checklist_rev and pos_n > 0:
-            if defect_loc_rec is None or unlabeled_defect_cases > 0:
+            if defect_loc_rec is None or unlabeled_defect_cases > 0 or gt_unlabeled_defects > 0:
                 gate_failure_reasons.append(
-                    f"MISSING_EXPECTED_RUBRIC_IDS: {max(1, unlabeled_defect_cases)} defect case(s) lack expected_rubric_ids required to verify checklist localization"
+                    f"MISSING_EXPECTED_RUBRIC_IDS: {max(1, unlabeled_defect_cases, gt_unlabeled_defects)} defect case(s) in split lack expected_rubric_ids required to verify checklist localization"
                 )
             elif defect_loc_rec < min_rubric_match:
                 gate_failure_reasons.append(

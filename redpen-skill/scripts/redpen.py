@@ -24,6 +24,7 @@ from calibrator import (  # noqa: E402
     import_calibration_verdicts,
     load_certified_reviewers,
     resolve_open_persona,
+    strip_web_chrome,
 )
 from caliper_health import build_caliper_health_report  # noqa: E402
 from common import (  # noqa: E402
@@ -1019,18 +1020,23 @@ def cmd_audit_export(args: argparse.Namespace) -> int:
         else:
             txt = str(val)
         meta = ds_map.get(cid) or {}
-        live_src_hash = ""
+        live_raw_hash = ""
+        live_stripped_hash = ""
         if meta.get("reference_text"):
-            live_src_hash = canonical_text_hash(str(meta["reference_text"]))
+            raw_ref = str(meta["reference_text"])
+            live_raw_hash = canonical_text_hash(raw_ref)
+            live_stripped_hash = canonical_text_hash(strip_web_chrome(raw_ref))
         elif meta.get("source_file") and Path(str(meta["source_file"])).expanduser().is_file():
-            live_src_hash = canonical_text_hash(Path(str(meta["source_file"])).expanduser().read_text(encoding="utf-8", errors="ignore"))
+            raw_ref = Path(str(meta["source_file"])).expanduser().read_text(encoding="utf-8", errors="ignore")
+            live_raw_hash = canonical_text_hash(raw_ref)
+            live_stripped_hash = canonical_text_hash(strip_web_chrome(raw_ref))
         stored_sha = str(meta.get("source_sha256") or "").strip()
-        if stored_sha and live_src_hash and stored_sha != live_src_hash:
+        if stored_sha and live_raw_hash and stored_sha not in (live_raw_hash, live_stripped_hash):
             raise ValueError(
                 f"Source file content drifted from frozen dataset source_sha256 for {cid} "
-                f"({stored_sha[:12]} != {live_src_hash[:12]}). Re-extract holdout before running audit-export."
+                f"({stored_sha[:12]} != {live_stripped_hash[:12]}). Re-extract holdout before running audit-export."
             )
-        src_hash = live_src_hash or stored_sha
+        src_hash = stored_sha or live_stripped_hash or live_raw_hash
         if not src_hash and meta.get("dirty_brief"):
             src_hash = canonical_text_hash(str(meta["dirty_brief"]))
         t_entry = (tel_raw or {}).get(cid) if isinstance(tel_raw, dict) else None
@@ -1060,15 +1066,27 @@ def cmd_audit_export(args: argparse.Namespace) -> int:
     sb_p = Path(args.sandbox).expanduser().resolve() if getattr(args, "sandbox", "") else None
     if sb_p is not None and args.arm != "arm_b":
         raise ValueError(f"Refusing to bind --sandbox to audit-export of arm='{args.arm}' (must evaluate arm_b).")
-    if sb_p is not None and not args.dataset:
-        raise ValueError(
-            "--dataset is required when binding --sandbox on audit-export so fact-retention and length-collapse guards stay active."
-        )
     bound_hash, bound_sb_dir = (
         resolve_sandbox_binding(drafts_path, sandbox_dir=sb_p, expected_target=target)
         if args.arm == "arm_b"
         else ("", "")
     )
+    if sb_p is not None or bound_sb_dir:
+        if not args.dataset or not ds_map:
+            raise ValueError(
+                "--dataset (with >=1 docs) is required for sandbox-bound audit-export so fact-retention and length-collapse guards stay active."
+            )
+        item_cids = {it["case_id"] for it in items}
+        missing_ds = [cid for cid in ds_map if cid not in item_cids]
+        if missing_ds:
+            raise ValueError(
+                f"Refusing sandbox-bound audit-export: drafts missing dataset case(s) {missing_ds}."
+            )
+        extra_drafts = [cid for cid in item_cids if cid not in ds_map]
+        if extra_drafts:
+            raise ValueError(
+                f"Refusing sandbox-bound audit-export: drafts contain case(s) not in --dataset: {extra_drafts}."
+            )
     bound_drafts_sha = sha256_text(drafts_path.read_text(encoding="utf-8"))
     rep = export_audit_packets(
         target,
@@ -1166,13 +1184,27 @@ def cmd_visual(args: argparse.Namespace) -> int:
             sa = rep.get("structural_audit") or {}
             rn = rep.get("render") or {}
             fr = rn.get("font_report") or {}
+            render_ok = True
+            if not args.no_render:
+                mp_raw = rn.get("measured_pages")
+                mp_ok = isinstance(mp_raw, int) and not isinstance(mp_raw, bool) and mp_raw > 0
+                pp_raw = rn.get("png_paths")
+                pp_ok = not (isinstance(pp_raw, list) and len(pp_raw) == 0)
+                render_ok = (
+                    bool(rn)
+                    and rn.get("ok") is not False
+                    and rn.get("passed") is not False
+                    and rn.get("returncode", 0) == 0
+                    and mp_ok
+                    and pp_ok
+                    and rn.get("cjk_fonts_ok") is not False
+                    and fr.get("cjk_fonts_ok") is not False
+                    and not rn.get("error")
+                )
             docx_ok = (
                 not rep.get("date_anomalies")
-                and rn.get("cjk_fonts_ok") is not False
-                and fr.get("cjk_fonts_ok") is not False
-                and not rn.get("error")
+                and render_ok
                 and (not sa or (sa.get("ok") is not False and sa.get("passed") is not False and sa.get("returncode", 0) == 0))
-                and (not rn or (rn.get("ok") is not False and rn.get("returncode", 0) == 0))
             )
             return 0 if docx_ok else 2
         raise ValueError(f"Unsupported artifact type for visual inspect: {art.suffix} (expected .docx or .xlsx)")

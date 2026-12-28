@@ -601,8 +601,26 @@ def record_val_certifications(
     return reg
 
 
+def _verify_blind_shards_integrity(shard_hashes: dict[str, str] | None, *, kind: str) -> None:
+    """Verify reviewer-facing blind shard files were not altered or deleted after packet export."""
+    if not isinstance(shard_hashes, dict) or not shard_hashes:
+        return
+    for sp_str, exp_sha in sorted(shard_hashes.items()):
+        sp = Path(sp_str)
+        if not sp.is_file():
+            raise ValueError(
+                f"Blind shard '{sp.name}' for {kind} packet was removed after export. Re-export and re-evaluate."
+            )
+        cur_sha = sha256_text(sp.read_text(encoding="utf-8"))
+        if cur_sha != exp_sha:
+            raise ValueError(
+                f"Blind shard '{sp.name}' for {kind} packet was modified AFTER export "
+                f"({exp_sha[:12]} != {cur_sha[:12]}). Re-export and re-evaluate."
+            )
+
+
 def _load_calibration_evidence_for_entry(state_dir: Path, entry: dict[str, Any]) -> dict[str, Any] | None:
-    """Load the originating runs/<run_id>/calibration_summary_<mode>.json stats for a registry entry if present."""
+    """Load and cross-check originating runs/<run_id>/calibration_summary_<mode>.json stats for a registry entry."""
     run_id = str(entry.get("run_id") or "").strip()
     mode = str(entry.get("mode") or "checklist").strip()
     if not run_id:
@@ -614,6 +632,32 @@ def _load_calibration_evidence_for_entry(state_dir: Path, entry: dict[str, Any])
         obj = json.loads(sum_p.read_text(encoding="utf-8"))
         if obj.get("split") != "val":
             return None
+        if str(obj.get("run_id") or "").strip() != run_id:
+            return None
+        if str(obj.get("mode") or "").strip() != mode:
+            return None
+        entry_rv = str(entry.get("rubric_version") or "").strip()
+        if entry_rv:
+            if "rubric_version" in obj:
+                if str(obj.get("rubric_version") or "").strip() != entry_rv:
+                    return None
+            else:
+                # Legacy pre-RedPen summaries without top-level rubric_version: cross-check verdicts.jsonl when present.
+                cand_vp = sum_p.parent / "verdicts.jsonl"
+                if not cand_vp.is_file() and obj.get("verdicts_file"):
+                    cand_vp = Path(str(obj["verdicts_file"]))
+                if cand_vp.is_file():
+                    for ln in cand_vp.read_text(encoding="utf-8", errors="ignore").splitlines():
+                        if not ln.strip():
+                            continue
+                        try:
+                            v0 = json.loads(ln)
+                            v_rv = str(v0.get("rubric_version") or "").strip()
+                            if v_rv and v_rv != entry_rv:
+                                return None
+                            break
+                        except Exception:
+                            break
         pr = (obj.get("calibration_report") or {}).get("per_reviewer") or {}
         rev_id = str(entry.get("reviewer_id") or f"{entry.get('model_alias', '')}_{mode}")
         st = pr.get(rev_id)
@@ -711,8 +755,17 @@ def evaluate_active_certifications(
             reasons.append(f"PERSONA_MISMATCH: certified with '{entry_persona}', requested '{open_persona}'")
             if status == "CERTIFIED":
                 status = "PERSONA_MISMATCH"
-        if entry.get("passed_gate") is not True:
-            reasons.append(f"FAILED_VAL_GATE: recorded passed_gate={entry.get('passed_gate')!r} (must be boolean true)")
+        if entry.get("passed_gate") is not True or (ev is not None and st.get("passed_gate") is not True):
+            reasons.append(
+                f"FAILED_VAL_GATE: registry passed_gate={entry.get('passed_gate')!r}, "
+                f"summary passed_gate={(st.get('passed_gate') if ev is not None else None)!r}"
+            )
+            if status == "CERTIFIED":
+                status = "FAILED_VAL_GATE"
+        if ev is not None and (st.get("gate_failure_reasons") or []):
+            reasons.append(
+                "ORIGINATING_SUMMARY_FAILED: " + "; ".join(str(x) for x in (st.get("gate_failure_reasons") or [])[:3])
+            )
             if status == "CERTIFIED":
                 status = "FAILED_VAL_GATE"
         if not run_id_str or ev is None:
@@ -895,7 +948,8 @@ def export_blind_packets(
     eff_seed = seed if seed else secrets.randbits(64)
     rng = random.Random(eff_seed)
     rng.shuffle(items)
-    id_nonce = f"{rng.randrange(0x10000):04x}"
+    # Cryptographic packet-scoped ID nonce even when --seed is supplied so old seeded verdicts can NEVER replay!
+    id_nonce = secrets.token_hex(2)
 
     _LEAKY_ERRATA_GENRES = {
         "更正勘误", "勘误", "更正", "errata", "official_errata", "correction",
@@ -1013,6 +1067,7 @@ def export_blind_packets(
         extra={"split": split, "mode": mode, "open_persona": persona_tag if mode == "open" else None},
     )
     write_json(priv_dir / "blind_manifest.json", {"rubric_version": rubric["rubric_version"], "split": split, "mode": mode, "cases": manifest})
+    shard_sha256 = {str(p.resolve()): sha256_text(p.read_text(encoding="utf-8")) for p in sorted(blind_dir.rglob("*.json"))}
     write_json(
         priv_dir / "calibration_key.json",
         {
@@ -1022,6 +1077,7 @@ def export_blind_packets(
             "open_persona": persona_tag if mode == "open" else None,
             "rubric_version": rubric["rubric_version"],
             "dataset_sha256": dataset_sha256,
+            "shard_sha256": shard_sha256,
             "blind_to_real": blind_to_real,
             "real_to_blind": real_to_blind,
             "cases": key_cases,
@@ -1139,6 +1195,7 @@ def import_calibration_verdicts(
             f"Rubric version mismatch: calibration packet was exported for rubric '{exported_rv}', "
             f"but active rubric is '{rubric['rubric_version']}'. Re-export calibration packet against the active rubric."
         )
+    _verify_blind_shards_integrity(key_obj.get("shard_sha256"), kind="calibration")
     split = str(key_obj.get("split") or "all")
     mode = str(key_obj.get("mode") or "checklist")
     persona_tag = key_obj.get("open_persona")
@@ -1415,6 +1472,10 @@ def export_audit_packets(
             "open_shards": opn_shard_files,
         },
     )
+    audit_shard_sha256 = {
+        str(p.resolve()): sha256_text(p.read_text(encoding="utf-8"))
+        for p in sorted(list(chk_dir.rglob("*.json")) + list(opn_dir.rglob("*.json")))
+    }
     write_json(
         priv_dir / "audit_meta.json",
         {
@@ -1425,6 +1486,7 @@ def export_audit_packets(
             "bound_sandbox_dir": bound_sandbox_dir or None,
             "drafts_json": drafts_json_path or None,
             "bound_drafts_sha256": bound_drafts_sha256 or None,
+            "shard_sha256": audit_shard_sha256,
             "domain": domain_str,
             "rubric_version": rubric["rubric_version"],
             "open_persona": persona_tag,
@@ -1553,13 +1615,11 @@ def import_audit_verdicts(
             f"Rubric version mismatch on audit-import: packet was exported for '{meta_rv}', "
             f"cannot import against active rubric '{cur_rv}'."
         )
-    # Validate sandbox & drafts digest BEFORE any persistence so rejected imports leave ZERO side effects,
-    # and auto-bind to the packet's recorded bound_sandbox_dir so omitted --sandbox cannot hide a later failure!
+    # Validate blind shards, sandbox binding (FAIL CLOSED even if sandbox_meta.json went missing!) & drafts digest BEFORE persistence!
+    _verify_blind_shards_integrity(meta.get("shard_sha256"), kind="audit")
     eff_sandbox = sandbox_dir
     if eff_sandbox is None and meta.get("bound_sandbox_dir"):
-        cand_sb = Path(str(meta["bound_sandbox_dir"])).expanduser().resolve()
-        if (cand_sb / "sandbox_meta.json").is_file():
-            eff_sandbox = cand_sb
+        eff_sandbox = Path(str(meta["bound_sandbox_dir"])).expanduser().resolve()
     if eff_sandbox is not None:
         from sandbox import verify_sandbox_binding
 
@@ -1574,6 +1634,7 @@ def import_audit_verdicts(
             expected_target=target_repo,
             bound_tree_sha256=str(meta.get("bound_arm_b_tree_sha256") or ""),
             bound_sandbox_dir=str(meta.get("bound_sandbox_dir") or ""),
+            packet_id=str(meta.get("packet_id") or ""),
             packet_created_at_ns=int(meta.get("created_at_ns") or 0),
         )
     if meta.get("bound_drafts_sha256") and meta.get("drafts_json"):
@@ -2078,6 +2139,39 @@ def import_audit_verdicts(
         "watchlist_ingest": wl_ing,
         "open_watchlist_ingest": open_ing,
     }
+    if eff_sandbox is not None:
+        from sandbox import record_sandbox_evaluation
+
+        eval_arm = str(meta.get("arm") or "arm_b")
+        # Only certify sandbox audit when dual-channel floor passed, zero gaming alarms, dataset metrics present, AND zero uncalibrated warnings!
+        has_dataset_guards = bool(source_hashes) and (avg_frec is not None or avg_lrat is not None)
+        sb_passed = bool(
+            dual_channel_complete
+            and floor_gate["passed_floor"]
+            and has_dataset_guards
+            and not gaming_alarm["suspected_gaming"]
+            and not uncalibrated_warnings
+            and not (chk_fails or opn_fails)
+        )
+        record_sandbox_evaluation(
+            eff_sandbox,
+            kind="audit",
+            run_id=run_id,
+            passed=sb_passed,
+            expected_target=target_repo,
+            bound_tree_sha256=str(meta.get("bound_arm_b_tree_sha256") or ""),
+            bound_sandbox_dir=str(meta.get("bound_sandbox_dir") or ""),
+            packet_id=str(meta.get("packet_id") or ""),
+            packet_created_at_ns=int(meta.get("created_at_ns") or 0),
+            details={
+                "arm": eval_arm,
+                "dual_channel_complete": dual_channel_complete,
+                "has_dataset_guards": has_dataset_guards,
+                "uncalibrated_warnings": len(uncalibrated_warnings),
+                "gaming_alarm": gaming_alarm["suspected_gaming"],
+                "parse_failures": len(chk_fails) + len(opn_fails),
+            },
+        )
     write_json(run_dir / "draft_audit_summary.json", summary)
     # Persist append-only freshness history so reusing --run-id across batches A -> B -> A cannot erase A's hashes!
     if evaluated_cids:
@@ -2091,34 +2185,5 @@ def import_audit_verdicts(
             },
         )
     mark_packet_imported(state_dir, packet_dir, packet_type="audit", run_id=run_id, complete=dual_channel_complete)
-    if eff_sandbox is not None:
-        from sandbox import record_sandbox_evaluation
-
-        eval_arm = str(meta.get("arm") or "arm_b")
-        # Only certify sandbox audit when dual-channel floor passed, zero gaming alarms, AND zero uncalibrated reviewer warnings!
-        sb_passed = bool(
-            dual_channel_complete
-            and floor_gate["passed_floor"]
-            and not gaming_alarm["suspected_gaming"]
-            and not uncalibrated_warnings
-            and not (chk_fails or opn_fails)
-        )
-        record_sandbox_evaluation(
-            eff_sandbox,
-            kind="audit",
-            run_id=run_id,
-            passed=sb_passed,
-            expected_target=target_repo,
-            bound_tree_sha256=str(meta.get("bound_arm_b_tree_sha256") or ""),
-            bound_sandbox_dir=str(meta.get("bound_sandbox_dir") or ""),
-            packet_created_at_ns=int(meta.get("created_at_ns") or 0),
-            details={
-                "arm": eval_arm,
-                "dual_channel_complete": dual_channel_complete,
-                "uncalibrated_warnings": len(uncalibrated_warnings),
-                "gaming_alarm": gaming_alarm["suspected_gaming"],
-                "parse_failures": len(chk_fails) + len(opn_fails),
-            },
-        )
     return summary
 

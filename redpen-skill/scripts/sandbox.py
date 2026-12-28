@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+import tempfile
 from typing import Any
 
 from budget import check_budget
@@ -198,59 +199,24 @@ def _export_git_ref_tree(
     *,
     exclude_paths: tuple[str, ...] = _DEFAULT_EXAM_REL_EXCLUDES,
 ) -> tuple[bool, list[str]]:
-    """Export a clean snapshot of git_ref into dst without sharing .git or exam/answer-key subtrees."""
-    dst.mkdir(parents=True, exist_ok=True)
+    """Export a clean snapshot of git_ref into dst via temporary unpack + _copy_skill_tree (100% identical exam isolation)."""
     proc = subprocess.run(
         ["git", "-C", str(repo), "archive", "--format=tar", git_ref],
         capture_output=True,
     )
     if proc.returncode != 0 or not proc.stdout:
         return False, []
-    unpack = subprocess.run(["tar", "-xf", "-", "-C", str(dst)], input=proc.stdout, capture_output=True)
-    if unpack.returncode != 0:
-        return False, []
-    excluded: list[str] = []
-    for skip in _SKIP_DIRS:
-        p = dst / skip
-        if p.exists():
-            shutil.rmtree(p, ignore_errors=True)
-    for ex in exclude_paths:
-        p = dst / ex.strip("/")
-        if p.exists():
-            excluded.append(ex.strip("/"))
-            if p.is_dir():
-                shutil.rmtree(p, ignore_errors=True)
-            else:
-                p.unlink(missing_ok=True)
-    # Strip excluded directories, nested exam paths, and exam-pattern files anywhere in exported tree
-    for p in sorted(list(dst.rglob("*")), key=lambda x: len(x.parts), reverse=True):
-        if not p.exists() and not p.is_symlink():
-            continue
-        rel_p = p.relative_to(dst).as_posix()
-        if p.is_symlink():
-            if not p.exists() or not _is_within(p, dst):
-                p.unlink(missing_ok=True)
-                excluded.append(rel_p)
-                continue
-            t_rel = p.resolve().relative_to(dst).as_posix()
-            if _is_excluded_rel(t_rel, exclude_paths) or _is_exam_filename(p.resolve().name):
-                p.unlink(missing_ok=True)
-                excluded.append(rel_p)
-                continue
-        if _is_excluded_rel(rel_p, exclude_paths):
-            excluded.append(rel_p)
-            if p.is_dir():
-                shutil.rmtree(p, ignore_errors=True)
-            else:
-                p.unlink(missing_ok=True)
-        elif p.is_file() and _is_exam_filename(p.name):
-            excluded.append(rel_p)
-            p.unlink(missing_ok=True)
-    return True, sorted(set(excluded))
+    with tempfile.TemporaryDirectory(prefix="redpen_git_unpack_") as tmp_dir:
+        tmp_root = Path(tmp_dir)
+        unpack = subprocess.run(["tar", "-xf", "-", "-C", str(tmp_root)], input=proc.stdout, capture_output=True)
+        if unpack.returncode != 0:
+            return False, []
+        _, skipped_links, excluded = _copy_skill_tree(tmp_root, dst, exclude_paths=exclude_paths)
+        return True, sorted(set(excluded + skipped_links))
 
 
 def _find_external_symlinks(root: Path) -> list[str]:
-    """Detect any unsafe symlink under root (external, dangling, or resolving into skipped/exam dirs such as .git/)."""
+    """Detect any unsafe symlink under root (external, dangling, or resolving into skipped/exam/marker dirs such as .git/)."""
     root_res = root.resolve()
     bad: list[str] = []
     for p in root.rglob("*"):
@@ -262,8 +228,13 @@ def _find_external_symlinks(root: Path) -> list[str]:
         if not p.exists() or not _is_within(p, root_res):
             bad.append(p.relative_to(root).as_posix())
             continue
-        target_rel = p.resolve().relative_to(root_res).as_posix()
-        if _is_excluded_rel(target_rel, _DEFAULT_EXAM_REL_EXCLUDES) or _is_exam_filename(p.resolve().name):
+        resolved = p.resolve()
+        target_rel = resolved.relative_to(root_res).as_posix()
+        if (
+            _is_excluded_rel(target_rel, _DEFAULT_EXAM_REL_EXCLUDES)
+            or _is_exam_filename(resolved.name)
+            or _path_under_exam_marker_dir(resolved, root_res)
+        ):
             bad.append(p.relative_to(root).as_posix())
     return sorted(bad)
 
@@ -292,10 +263,11 @@ def verify_sandbox_binding(
     expected_target: Path | None = None,
     bound_tree_sha256: str = "",
     bound_sandbox_dir: str = "",
+    packet_id: str = "",
     packet_created_at_ns: int = 0,
     require_export_binding: bool = True,
 ) -> tuple[Path, Path, dict[str, Any], str]:
-    """Validate sandbox target, symlink hygiene, snapshot hash & mtime BEFORE any import writes state."""
+    """Validate sandbox target, symlink hygiene, snapshot hash, replay freshness & mtime BEFORE any import writes state."""
     sb = sandbox_dir.expanduser().resolve()
     meta_path = sb / "sandbox_meta.json"
     if not meta_path.is_file():
@@ -339,6 +311,35 @@ def verify_sandbox_binding(
                 "Sandbox arm_b_candidate has files modified AFTER the evaluation packet was exported. "
                 "Re-draft and re-evaluate the updated candidate before stamping."
             )
+        # Refuse replaying a superseded older packet once a newer packet of the same gate exists on this snapshot!
+        same_kind_evals = [
+            ev
+            for ev in (meta.get("evaluations") or [])
+            if ev.get("kind") == kind and ev.get("arm_b_tree_sha256") == cur_hash
+        ]
+        for idx_ev, ev in enumerate(same_kind_evals):
+            ev_ns = int(ev.get("packet_created_at_ns") or 0)
+            ev_pid = str(ev.get("packet_id") or "")
+            if ev_ns > packet_created_at_ns:
+                raise ValueError(
+                    f"Refusing to replay superseded {kind} packet '{packet_id or '<old>'}' "
+                    f"over newer evaluation packet '{ev_pid or '<newer>'}'. Export a fresh packet to re-evaluate."
+                )
+            if packet_id and ev_pid and ev_pid != packet_id and ev_ns == packet_created_at_ns and ev.get("passed") is not True:
+                raise ValueError(
+                    f"Refusing to replay {kind} packet '{packet_id}' over failed packet '{ev_pid}'. "
+                    "Export a fresh packet to re-evaluate."
+                )
+            if packet_id and ev_pid == packet_id:
+                if ev.get("passed") is not True:
+                    raise ValueError(
+                        f"Refusing to re-import failed {kind} packet '{packet_id}'. Export a fresh packet to re-evaluate."
+                    )
+                if any(str(later.get("packet_id") or "") != packet_id for later in same_kind_evals[idx_ev + 1 :]):
+                    raise ValueError(
+                        f"Refusing to replay superseded {kind} packet '{packet_id}' after a newer evaluation was recorded. "
+                        "Export a fresh packet to re-evaluate."
+                    )
     return sb, meta_path, meta, cur_hash
 
 
@@ -351,23 +352,39 @@ def record_sandbox_evaluation(
     expected_target: Path | None = None,
     bound_tree_sha256: str = "",
     bound_sandbox_dir: str = "",
+    packet_id: str = "",
     packet_created_at_ns: int = 0,
     require_export_binding: bool = True,
     details: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Bind an evaluation outcome to arm_b_candidate's exact snapshot, rejecting target/pre-import mutation drift."""
+    """Bind an evaluation outcome to arm_b_candidate's exact snapshot, rejecting target/pre-import mutation drift & replay."""
     _, meta_path, meta, cur_hash = verify_sandbox_binding(
         sandbox_dir,
         kind=kind,
         expected_target=expected_target,
         bound_tree_sha256=bound_tree_sha256,
         bound_sandbox_dir=bound_sandbox_dir,
+        packet_id=packet_id,
         packet_created_at_ns=packet_created_at_ns,
         require_export_binding=require_export_binding,
     )
+    if passed and packet_id:
+        for ev in meta.get("evaluations") or []:
+            if (
+                ev.get("kind") == kind
+                and ev.get("arm_b_tree_sha256") == cur_hash
+                and str(ev.get("packet_id") or "") == packet_id
+                and ev.get("passed") is not True
+            ):
+                raise ValueError(
+                    f"Refusing to overwrite recorded failure on {kind} packet '{packet_id}' with a replay pass. "
+                    "Export a fresh packet to re-evaluate."
+                )
     rec = {
         "kind": kind,
         "run_id": run_id,
+        "packet_id": packet_id or None,
+        "packet_created_at_ns": int(packet_created_at_ns or 0),
         "passed": bool(passed),
         "arm_b_tree_sha256": cur_hash,
         "bound_at_export": bool(bound_tree_sha256),
@@ -446,7 +463,6 @@ def create_sandbox(
         "baseline_warning": baseline_warning,
         "skipped_external_symlinks": skipped_symlinks,
         "excluded_exam_paths": excluded_exam_paths,
-        "arm_a_tree_sha256": compute_tree_hash(arm_a),
         "evaluations": [],
         "sandbox_dir": str(sb),
         "arm_a_dir": str(arm_a),
@@ -561,13 +577,16 @@ def promote_sandbox(
     cur_hash = compute_tree_hash(arm_b)
     all_evals = list(meta.get("evaluations") or [])
     matching_evals = [e for e in all_evals if e.get("arm_b_tree_sha256") == cur_hash]
-    # Enforce latest-per-gate policy: a superseded earlier pass NEVER overrides a later failure on the same snapshot!
-    latest_by_kind: dict[str, dict[str, Any]] = {}
-    for ev in matching_evals:
+    # Enforce latest-per-gate policy ordered by (packet_created_at_ns, insertion_index) so replaying an older packet NEVER clears a newer failure!
+    latest_by_kind: dict[str, tuple[tuple[int, int], dict[str, Any]]] = {}
+    for idx_ev, ev in enumerate(matching_evals):
         k = str(ev.get("kind") or "unknown")
-        latest_by_kind[k] = ev
-    passing_evals = [ev for ev in latest_by_kind.values() if ev.get("passed") is True]
-    failing_evals = [ev for ev in latest_by_kind.values() if ev.get("passed") is not True]
+        ev_key = (int(ev.get("packet_created_at_ns") or 0), idx_ev)
+        if k not in latest_by_kind or ev_key >= latest_by_kind[k][0]:
+            latest_by_kind[k] = (ev_key, ev)
+    latest_evals = [pair[1] for pair in latest_by_kind.values()]
+    passing_evals = [ev for ev in latest_evals if ev.get("passed") is True]
+    failing_evals = [ev for ev in latest_evals if ev.get("passed") is not True]
 
     if not allow_unverified:
         if not all_evals:
@@ -593,8 +612,10 @@ def promote_sandbox(
             raise ValueError(
                 f"Promotion refused: candidate failed rule character budget ({b_delta.get('candidate_violations')})."
             )
-        # Even without config.json, never silently allow deleting the skill entry SKILL.md!
-        if (arm_a / "SKILL.md").is_file() and not (arm_b / "SKILL.md").is_file():
+        # Even without config.json, never silently allow deleting any skill entry SKILL.md (root or subdirectory)!
+        if ((arm_a / "SKILL.md").is_file() and not (arm_b / "SKILL.md").is_file()) or any(
+            Path(rel).name == "SKILL.md" for rel in d["deleted"]
+        ):
             raise ValueError("Promotion refused: candidate deleted required entry file SKILL.md.")
 
     conflicts: list[str] = []

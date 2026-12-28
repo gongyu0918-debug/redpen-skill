@@ -43,17 +43,24 @@ def _run_linter(linter_script: Path, target_file: Path, *, extra_args: list[str]
         raise RuntimeError(f"Linter crashed (rc={proc.returncode}) on {target_file}: {proc.stderr.strip() or proc.stdout.strip()}")
     raw = proc.stdout.strip()
     if not raw:
-        if proc.returncode != 0:
-            raise RuntimeError(
-                f"Linter exited with rc={proc.returncode} and empty stdout on {target_file}: {proc.stderr.strip()}"
-            )
-        return []
+        raise RuntimeError(
+            f"Linter returned empty stdout (rc={proc.returncode}) on {target_file}; expected valid JSON findings array."
+        )
     data = json.loads(raw)
     if isinstance(data, list):
-        return data
-    if isinstance(data, dict) and isinstance(data.get("findings"), list):
-        return data["findings"]
-    raise RuntimeError(f"Linter returned invalid JSON structure (expected list or dict with 'findings' list): {raw[:200]}")
+        findings = data
+    elif isinstance(data, dict) and isinstance(data.get("findings"), list):
+        findings = data["findings"]
+    else:
+        raise RuntimeError(f"Linter returned invalid JSON structure (expected list or dict with 'findings' list): {raw[:200]}")
+    for idx, f in enumerate(findings):
+        if not isinstance(f, dict) or not isinstance(f.get("severity"), str) or not f["severity"].strip():
+            raise RuntimeError(f"Linter returned malformed finding[{idx}] missing string 'severity': {f!r}")
+    if proc.returncode == 1 and not findings:
+        raise RuntimeError(
+            f"Linter exited with rc=1 but reported zero findings on {target_file}: {proc.stderr.strip()}"
+        )
+    return findings
 
 
 def run_corpus_gate(
