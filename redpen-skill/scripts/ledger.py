@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 from typing import Any
 
-from .common import (
+from common import (
     DEFAULT_GOVERNANCE,
     SEVERITY_RANK,
     VALID_CARRIERS,

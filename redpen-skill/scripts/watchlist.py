@@ -5,8 +5,8 @@ import json
 from pathlib import Path
 from typing import Any
 
-from .common import DEFAULT_GOVERNANCE, utc_now_iso, write_json
-from .ledger import NON_REAL_CARRIERS
+from common import DEFAULT_GOVERNANCE, utc_now_iso, write_json
+from ledger import NON_REAL_CARRIERS
 
 
 def load_watchlist(path: Path) -> dict[str, Any]:

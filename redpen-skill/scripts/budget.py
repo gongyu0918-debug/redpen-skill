@@ -4,7 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from .common import git_show_text, resolve_path
+from common import git_show_text, resolve_path
 
 
 def _collect_rule_files(target_repo: Path, rules_cfg: dict[str, Any]) -> tuple[Path, list[Path], set[Path]]:

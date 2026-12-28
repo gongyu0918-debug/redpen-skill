@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 from typing import Any
 
-from .common import append_jsonl, load_jsonl, utc_now_iso
+from common import append_jsonl, load_jsonl, utc_now_iso
 
 _SPLIT_RE = re.compile(r"(?<=[。！？；.!?\n])\s*")
 

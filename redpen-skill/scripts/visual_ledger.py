@@ -1,4 +1,4 @@
-"""Visual & Multimodal Artifact Inspection Ledger for TrueGauge.
+"""Visual & Multimodal Artifact Inspection Ledger for RedPen.
 
 Provides zero-dependency inspection for DOCX (SHA256, embedded media, LibreOffice PDF/PNG rendering +
 embedded font check) and XLSX (formulas, cached formula errors, page setup), plus visual verdict
@@ -22,7 +22,7 @@ from typing import Any
 from xml.etree import ElementTree as ET
 import zipfile
 
-from .common import VALID_SEVERITIES, VALID_VERDICTS, load_jsonl, wilson_ci_95
+from common import VALID_SEVERITIES, VALID_VERDICTS, load_jsonl, wilson_ci_95
 
 VISUAL_LAYERS = {"engine", "routing_rule", "content", "renderer_artifact"}
 PROVENANCE_FIELDS = ("run_id", "build_commit", "docx_sha256", "prompt_version", "rubric_version")
@@ -434,7 +434,7 @@ def _render_docx_fallback(docx_path: Path, pages_dir: Path, *, dpi: int = 150) -
     pages_dir.mkdir(parents=True, exist_ok=True)
     for stale in list(pages_dir.glob("page_*.png")) + list(pages_dir.glob("*.pdf")):
         stale.unlink(missing_ok=True)
-    with tempfile.TemporaryDirectory(prefix="truegauge_lo_prof_") as prof_dir:
+    with tempfile.TemporaryDirectory(prefix="redpen_lo_prof_") as prof_dir:
         prof_path = Path(prof_dir)
         proc = subprocess.run(
             [

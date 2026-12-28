@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""TrueGauge — Offline double-loop calibration & adversarial evaluation engine for Agent Skills."""
+"""RedPen — Offline double-loop calibration & adversarial evaluation engine for Agent Skills."""
 from __future__ import annotations
 
 import argparse
@@ -12,17 +12,17 @@ _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
-from engine.anchor_diff import extract_human_diff, record_human_edits, summarize_human_edits  # noqa: E402
-from engine.budget import check_budget  # noqa: E402
-from engine.calibrator import (  # noqa: E402
+from anchor_diff import extract_human_diff, record_human_edits, summarize_human_edits  # noqa: E402
+from budget import check_budget  # noqa: E402
+from calibrator import (  # noqa: E402
     export_audit_packets,
     export_blind_packets,
     import_audit_verdicts,
     import_calibration_verdicts,
     load_certified_reviewers,
 )
-from engine.caliper_health import build_caliper_health_report  # noqa: E402
-from engine.common import (  # noqa: E402
+from caliper_health import build_caliper_health_report  # noqa: E402
+from common import (  # noqa: E402
     git_head_short,
     is_calibration_run_dir,
     load_config,
@@ -36,18 +36,18 @@ from engine.common import (  # noqa: E402
     utc_now_iso,
     write_json,
 )
-from engine.corpus_conveyor import (  # noqa: E402
+from corpus_conveyor import (  # noqa: E402
     export_calibration_ground_truth,
     export_gold_vs_gold_pairs,
     ingest_document,
     promote_pool,
     summarize_conveyor,
 )
-from engine.corpus_gate import run_corpus_gate, run_script_audit_bench  # noqa: E402
-from engine.latency_ux import extract_latency_records  # noqa: E402
-from engine.ledger import load_validated_verdicts, score_calibration, summarize_verdicts  # noqa: E402
-from engine.open_diff import compare_checklist_vs_open  # noqa: E402
-from engine.reconstruct import (  # noqa: E402
+from corpus_gate import run_corpus_gate, run_script_audit_bench  # noqa: E402
+from latency_ux import extract_latency_records  # noqa: E402
+from ledger import load_validated_verdicts, score_calibration, summarize_verdicts  # noqa: E402
+from open_diff import compare_checklist_vs_open  # noqa: E402
+from reconstruct import (  # noqa: E402
     export_ab_blind_packet,
     export_draft_packet,
     export_extract_packet,
@@ -62,8 +62,9 @@ from engine.reconstruct import (  # noqa: E402
     summarize_reconstruct_runs,
     summarize_turing_runs,
 )
-from engine.sandbox import clean_sandbox, create_sandbox, diff_sandbox, promote_sandbox  # noqa: E402
-from engine.visual_ledger import (  # noqa: E402
+from sandbox import clean_sandbox, create_sandbox, diff_sandbox, promote_sandbox  # noqa: E402
+from status_wizard import build_status_report, render_status_markdown  # noqa: E402
+from visual_ledger import (  # noqa: E402
     inspect_docx_artifact,
     inspect_xlsx_artifact,
     load_validated_visual_verdicts,
@@ -72,7 +73,7 @@ from engine.visual_ledger import (  # noqa: E402
     score_visual_calibration,
     summarize_visual_verdicts,
 )
-from engine.watchlist import ingest_verdicts, load_watchlist, promote_item, retire_item, save_watchlist  # noqa: E402
+from watchlist import ingest_verdicts, load_watchlist, promote_item, retire_item, save_watchlist  # noqa: E402
 
 
 def _starter_rubric_items(domain: str) -> list[dict[str, Any]]:
@@ -329,50 +330,68 @@ def _require_target(args: argparse.Namespace) -> tuple[Path, Path | None]:
     return target, cfg_p
 
 
-def cmd_init(args: argparse.Namespace) -> int:
-    target, cfg_p = _require_target(args)
-    skill_name = args.skill_name or target.name
+def _create_profile(
+    target: Path,
+    *,
+    cfg_p: Path | None = None,
+    in_repo: bool = False,
+    skill_name: str = "",
+    domain: str = "general_writing",
+    rules_root: str = ".",
+    entry_file: str = "SKILL.md",
+    leaf_glob: str = "references/*.md",
+    exclude_files: list[str] | None = None,
+    core_files: list[str] | None = None,
+    entry_max_chars: int = 6000,
+    leaf_max_chars: int = 5500,
+    total_max_chars: int = 120000,
+    corpus_dir: str = "",
+    open_persona: str = "",
+    force: bool = False,
+) -> tuple[dict[str, Any] | None, Path]:
+    if not target.is_dir():
+        raise FileNotFoundError(f"Target skill directory does not exist: {target}")
+    eff_skill = skill_name or target.name
     if cfg_p is not None:
         fw = cfg_p.parent if cfg_p.name == "config.json" else cfg_p
-    elif getattr(args, "in_repo", False):
-        fw = target / ".truegauge"
+    elif in_repo:
+        fw = target / ".redpen"
     else:
-        fw = sidecar_dir_for_repo(target, skill_name)
+        fw = sidecar_dir_for_repo(target, eff_skill)
 
     cfg_path = fw / "config.json"
-    if cfg_path.exists() and not args.force:
-        print(f"TrueGauge config already exists: {cfg_path} (pass --force to overwrite)", file=sys.stderr)
-        return 1
+    if cfg_path.exists() and not force:
+        return None, cfg_path
 
-    rubric_rel = ".truegauge/rubrics/rubric_v1.0.json"
+    rubric_rel = ".redpen/rubrics/rubric_v1.0.json"
     cfg: dict[str, Any] = {
         "schema_version": "1.0",
-        "skill_name": skill_name,
-        "domain": args.domain,
+        "skill_name": eff_skill,
+        "domain": domain,
         "target_repo": str(target),
         "rules": {
-            "root": args.rules_root,
-            "entry_file": args.entry_file,
-            "leaf_glob": args.leaf_glob,
-            "exclude_files": [x.strip() for x in (args.exclude_file or []) if x.strip()],
-            "core_files": [x.strip() for x in (args.core_file or []) if x.strip()],
+            "root": rules_root,
+            "entry_file": entry_file,
+            "leaf_glob": leaf_glob,
+            "exclude_files": [x.strip() for x in (exclude_files or []) if x.strip()],
+            "core_files": [x.strip() for x in (core_files or []) if x.strip()],
             "budget": {
-                "entry_max_chars": args.entry_max_chars,
-                "leaf_max_chars": args.leaf_max_chars,
-                "total_max_chars": args.total_max_chars,
+                "entry_max_chars": entry_max_chars,
+                "leaf_max_chars": leaf_max_chars,
+                "total_max_chars": total_max_chars,
             },
         },
         "rubric": {
             "active_version": "v1.0",
             "path": rubric_rel,
-            "open_review_persona": args.open_persona,
+            "open_review_persona": open_persona,
         },
         "external_anchors": {
-            "calibration_ground_truth": ".truegauge/calibration/ground_truth.json",
-            "authoritative_corpus_dir": args.corpus_dir or "",
-            "human_edits_ledger": ".truegauge/anchors/human_edits.jsonl",
-            "reconstruct_ledger": ".truegauge/anchors/reconstruct_runs.jsonl",
-            "turing_ledger": ".truegauge/anchors/turing_runs.jsonl",
+            "calibration_ground_truth": ".redpen/calibration/ground_truth.json",
+            "authoritative_corpus_dir": corpus_dir or "",
+            "human_edits_ledger": ".redpen/anchors/human_edits.jsonl",
+            "reconstruct_ledger": ".redpen/anchors/reconstruct_runs.jsonl",
+            "turing_ledger": ".redpen/anchors/turing_runs.jsonl",
         },
         "governance": {
             "calibration_min_recall": 0.80,
@@ -388,24 +407,24 @@ def cmd_init(args: argparse.Namespace) -> int:
     write_json(cfg_path, cfg)
 
     rubric_path = resolve_state_path(target, fw, rubric_rel)
-    if not rubric_path.exists() or args.force:
+    if not rubric_path.exists() or force:
         write_json(
             rubric_path,
             {
                 "rubric_version": "v1.0",
-                "domain": args.domain,
+                "domain": domain,
                 "frozen_at": utc_now_iso()[:10],
-                "description": f"Frozen in-rubric regression checklist for {skill_name}.",
-                "items": _starter_rubric_items(args.domain),
+                "description": f"Frozen in-rubric regression checklist for {eff_skill}.",
+                "items": _starter_rubric_items(domain),
             },
         )
 
     wl_path = fw / "watchlist.json"
-    if not wl_path.exists() or args.force:
+    if not wl_path.exists() or force:
         write_json(wl_path, {"schema_version": "1.0", "items": {}})
 
     cal_path = fw / "calibration" / "ground_truth.json"
-    if not cal_path.exists() or args.force:
+    if not cal_path.exists() or force:
         write_json(cal_path, [])
 
     (fw / "runs").mkdir(parents=True, exist_ok=True)
@@ -414,93 +433,61 @@ def cmd_init(args: argparse.Namespace) -> int:
     (fw / "packets").mkdir(parents=True, exist_ok=True)
 
     gitignore_note = None
-    if fw == (target / ".truegauge"):
+    if fw == (target / ".redpen"):
         gi = target / ".gitignore"
         existing = gi.read_text(encoding="utf-8", errors="ignore") if gi.is_file() else ""
-        if ".truegauge/" not in existing.splitlines() and ".truegauge" not in existing.splitlines():
+        if ".redpen/" not in existing.splitlines() and ".redpen" not in existing.splitlines():
             with gi.open("a", encoding="utf-8") as fh:
                 if existing and not existing.endswith("\n"):
                     fh.write("\n")
-                fh.write(".truegauge/\n")
-            gitignore_note = f"Added '.truegauge/' to {gi} to prevent accidental commit of private corpora."
+                fh.write(".redpen/\n")
+            gitignore_note = f"Added '.redpen/' to {gi} to prevent accidental commit of private corpora."
 
-    _print_json(
-        {
-            "status": "INITIALIZED",
-            "storage_mode": "sidecar" if fw != (target / ".truegauge") else "in_repo",
-            "state_dir": str(fw),
-            "target": str(target),
-            "config": str(cfg_path),
-            "rubric_items": len(_starter_rubric_items(args.domain)),
-            "gitignore_note": gitignore_note,
-        }
+    return {
+        "status": "INITIALIZED",
+        "storage_mode": "sidecar" if fw != (target / ".redpen") else "in_repo",
+        "state_dir": str(fw),
+        "target": str(target),
+        "config": str(cfg_path),
+        "rubric_items": len(_starter_rubric_items(domain)),
+        "gitignore_note": gitignore_note,
+    }, cfg_path
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    target, cfg_p = _require_target(args)
+    res, cfg_path = _create_profile(
+        target,
+        cfg_p=cfg_p,
+        in_repo=bool(getattr(args, "in_repo", False)),
+        skill_name=args.skill_name,
+        domain=args.domain,
+        rules_root=args.rules_root,
+        entry_file=args.entry_file,
+        leaf_glob=args.leaf_glob,
+        exclude_files=args.exclude_file,
+        core_files=args.core_file,
+        entry_max_chars=args.entry_max_chars,
+        leaf_max_chars=args.leaf_max_chars,
+        total_max_chars=args.total_max_chars,
+        corpus_dir=args.corpus_dir,
+        open_persona=args.open_persona,
+        force=bool(args.force),
     )
+    if res is None:
+        print(f"RedPen config already exists: {cfg_path} (pass --force to overwrite)", file=sys.stderr)
+        return 1
+    _print_json(res)
     return 0
 
 
 def cmd_status(args: argparse.Namespace) -> int:
     target, cfg_p = _require_target(args)
-    cfg = load_config(target, config_path=cfg_p)
-    state_dir = Path(cfg["_state_dir"])
-    rubric = load_rubric(target, cfg)
-    wl = load_watchlist(state_dir / "watchlist.json")
-    wl_counts: dict[str, int] = {}
-    for item in (wl.get("items") or {}).values():
-        st = item.get("status", "UNKNOWN")
-        wl_counts[st] = wl_counts.get(st, 0) + 1
-
-    runs_dir = state_dir / "runs"
-    runs = sorted(p.name for p in runs_dir.iterdir() if p.is_dir()) if runs_dir.is_dir() else []
-    cal_rel = (cfg.get("external_anchors") or {}).get("calibration_ground_truth") or ""
-    cal_count = 0
-    cal_splits: dict[str, int] = {}
-    if cal_rel:
-        cp = resolve_state_path(target, state_dir, cal_rel)
-        if cp.is_file():
-            cdata = json.loads(cp.read_text(encoding="utf-8"))
-            cal_count = len(cdata)
-            for c in cdata:
-                sp = str(c.get("split") or "unsplit")
-                cal_splits[sp] = cal_splits.get(sp, 0) + 1
-
-    rec_rel = (cfg.get("external_anchors") or {}).get("reconstruct_ledger") or ".truegauge/anchors/reconstruct_runs.jsonl"
-    rec_sum = summarize_reconstruct_runs(resolve_state_path(target, state_dir, rec_rel))
-    tur_rel = (cfg.get("external_anchors") or {}).get("turing_ledger") or ".truegauge/anchors/turing_runs.jsonl"
-    tur_sum = summarize_turing_runs(resolve_state_path(target, state_dir, tur_rel))
-    cert_reg = load_certified_reviewers(state_dir).get("reviewers") or {}
-    cert_summary = {
-        k: {
-            "passed_gate": v.get("passed_gate"),
-            "coverage": v.get("coverage_rate"),
-            "recall": v.get("defect_recall"),
-            "fpr": v.get("clean_control_fpr"),
-            "clean_p0": v.get("clean_control_p0_cases"),
-        }
-        for k, v in sorted(cert_reg.items())
-    }
-    _print_json(
-        {
-            "skill_name": cfg["skill_name"],
-            "domain": cfg.get("domain"),
-            "storage_mode": cfg.get("_storage_mode"),
-            "state_dir": str(state_dir),
-            "target_repo": str(target),
-            "git_head": git_head_short(target),
-            "rubric_version": rubric.get("rubric_version"),
-            "rubric_items": len(rubric.get("items") or []),
-            "calibration_cases": cal_count,
-            "calibration_splits": cal_splits,
-            "certified_reviewers": cert_summary,
-            "watchlist_counts": wl_counts,
-            "conveyor": summarize_conveyor(state_dir),
-            "reconstruct_runs": rec_sum["total_runs"],
-            "latest_reconstruct": rec_sum["latest"],
-            "turing_runs": tur_sum["total_runs"],
-            "latest_turing": tur_sum["latest"],
-            "recorded_runs": len(runs),
-            "latest_runs": runs[-5:],
-        }
-    )
+    rep = build_status_report(target, config_path=cfg_p, cli_script=Path(__file__).resolve())
+    if getattr(args, "markdown", False):
+        print(render_status_markdown(rep))
+    else:
+        _print_json(rep)
     return 0
 
 
@@ -640,7 +627,7 @@ def cmd_anchor_diff(args: argparse.Namespace) -> int:
     target, cfg_p = _require_target(args)
     cfg = load_config(target, config_path=cfg_p)
     state_dir = Path(cfg["_state_dir"])
-    ledger_rel = (cfg.get("external_anchors") or {}).get("human_edits_ledger") or ".truegauge/anchors/human_edits.jsonl"
+    ledger_rel = (cfg.get("external_anchors") or {}).get("human_edits_ledger") or ".redpen/anchors/human_edits.jsonl"
     ledger_path = resolve_state_path(target, state_dir, ledger_rel)
 
     if args.ad_cmd == "extract":
@@ -673,7 +660,7 @@ def cmd_reconstruct(args: argparse.Namespace) -> int:
     target, cfg_p = _require_target(args)
     cfg = load_config(target, config_path=cfg_p)
     state_dir = Path(cfg["_state_dir"])
-    ledger_rel = (cfg.get("external_anchors") or {}).get("reconstruct_ledger") or ".truegauge/anchors/reconstruct_runs.jsonl"
+    ledger_rel = (cfg.get("external_anchors") or {}).get("reconstruct_ledger") or ".redpen/anchors/reconstruct_runs.jsonl"
     ledger_path = resolve_state_path(target, state_dir, ledger_rel)
 
     if args.rec_cmd == "extract-export":
@@ -782,7 +769,7 @@ def cmd_reconstruct(args: argparse.Namespace) -> int:
 
     if args.rec_cmd == "turing-import":
         run_id = args.run_id or make_run_id("turing-host")
-        tur_rel = (cfg.get("external_anchors") or {}).get("turing_ledger") or ".truegauge/anchors/turing_runs.jsonl"
+        tur_rel = (cfg.get("external_anchors") or {}).get("turing_ledger") or ".redpen/anchors/turing_runs.jsonl"
         tur_ledger = resolve_state_path(target, state_dir, tur_rel)
         sources = parse_verdict_specs(
             args.verdicts,
@@ -1232,13 +1219,13 @@ def cmd_caliper_health(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="TrueGauge — Offline double-loop calibration and adversarial evaluation engine for Agent Skills"
+        description="RedPen — Offline double-loop calibration and adversarial evaluation engine for Agent Skills"
     )
     p.add_argument("--target", required=True, help="Path to target writing skill repository")
-    p.add_argument("--config", default="", help="Optional explicit config.json path (overrides .truegauge/ and sidecar)")
+    p.add_argument("--config", default="", help="Optional explicit config.json path (overrides .redpen/ and sidecar)")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    p_init = sub.add_parser("init", help="Initialize TrueGauge profile (isolated external sidecar by default)")
+    p_init = sub.add_parser("init", help="Initialize RedPen profile (isolated external sidecar by default)")
     p_init.add_argument("--skill-name", default="")
     p_init.add_argument("--domain", default="general_writing")
     p_init.add_argument("--rules-root", default=".")
@@ -1251,12 +1238,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--total-max-chars", type=int, default=120000)
     p_init.add_argument("--corpus-dir", default="")
     p_init.add_argument("--sidecar", action="store_true", help="Store exam state in external sidecar (default)")
-    p_init.add_argument("--in-repo", action="store_true", help="Store state inside <target>/.truegauge/ instead of sidecar")
+    p_init.add_argument("--in-repo", action="store_true", help="Store state inside <target>/.redpen/ instead of sidecar")
     p_init.add_argument("--open-persona", default="")
     p_init.add_argument("--force", action="store_true")
     p_init.set_defaults(func=cmd_init)
 
-    p_st = sub.add_parser("status", help="Show calibration, conveyor, reconstruct & watchlist status")
+    p_st = sub.add_parser("status", help="Inspect current stage, pending packets, blockers & copy-paste next commands")
+    p_st.add_argument("--markdown", action="store_true", help="Render human/agent-readable Markdown checklist")
     p_st.set_defaults(func=cmd_status)
 
     p_ms = sub.add_parser("measure", help="Observational rule char-count telemetry & git diff delta")

@@ -1,4 +1,4 @@
-"""Offline blind calibration & dual-channel audit packet exporter/importer for TrueGauge."""
+"""Offline blind calibration & dual-channel audit packet exporter/importer for RedPen."""
 from __future__ import annotations
 
 import json
@@ -7,13 +7,14 @@ import random
 import re
 from typing import Any
 
-from .common import (
+from common import (
     git_head_short,
     group_verdict_sources,
     is_calibration_run_dir,
     is_retest_run_id,
     load_json_rows_tolerant,
     make_packet_id,
+    mark_packet_imported,
     packet_private_dir,
     resolve_packet_key_file,
     resolve_path,
@@ -21,9 +22,10 @@ from .common import (
     state_dir_for_target,
     utc_now_iso,
     write_json,
+    write_packet_index,
 )
-from .latency_ux import evaluate_batch_latency, evaluate_draft_latency
-from .ledger import NON_REAL_CARRIERS, SEVERITY_RANK, score_calibration, validate_verdict
+from latency_ux import evaluate_batch_latency, evaluate_draft_latency
+from ledger import NON_REAL_CARRIERS, SEVERITY_RANK, score_calibration, validate_verdict
 
 _WEB_CHROME_RE = re.compile(
     r"^(?:Published\s*:|Updated\s*:|Last\s+Updated\s*:|Share\s+this|Print\s+page|Skip\s+to\s+main\s+content|Breadcrumb\s*:|>\s*\S)",
@@ -664,6 +666,15 @@ def export_blind_packets(
         )
 
     write_json(out_dir / "packet_ref.json", {"packet_id": packet_id, "kind": f"calibration_{mode}"})
+    write_packet_index(
+        state_dir,
+        packet_id,
+        packet_type=f"calibration_{mode}",
+        out_dir=out_dir,
+        item_count=len(manifest),
+        shard_count=len(chunks),
+        extra={"split": split, "mode": mode},
+    )
     write_json(priv_dir / "blind_manifest.json", {"rubric_version": rubric["rubric_version"], "split": split, "mode": mode, "cases": manifest})
     write_json(
         priv_dir / "calibration_key.json",
@@ -685,7 +696,7 @@ def export_blind_packets(
     )
 
     if mode == "checklist":
-        prompt_md = f"""# TrueGauge Blind Calibration Packet (Checklist Mode · Host Reviewer)
+        prompt_md = f"""# RedPen Blind Calibration Packet (Checklist Mode · Host Reviewer)
 
 - Mode: `checklist` | Rubric: `{rubric['rubric_version']}` | Cases: `{len(blind_cases)}` | Shards: `{len(chunks)}`
 - **Strict Isolation**: Read ONLY your assigned shard JSON inside `blind/`. Never read `SKILL.md`, rule files, or external corpus files, and NEVER search the web.
@@ -718,7 +729,7 @@ def export_blind_packets(
 ```
 """
     else:
-        prompt_md = f"""# TrueGauge Blind Calibration Packet (Adversarial Open Mode · Host Reviewer)
+        prompt_md = f"""# RedPen Blind Calibration Packet (Adversarial Open Mode · Host Reviewer)
 
 - Mode: `open` (`{persona_tag}`) | Cases: `{len(blind_cases)}` | Shards: `{len(chunks)}`
 - **Strict Isolation**: Read ONLY your assigned shard JSON inside `blind/`. Never read any rubric or skill files, and NEVER search the web.
@@ -907,6 +918,10 @@ def import_calibration_verdicts(
         "calibration_report": score,
     }
     write_json(run_dir / f"calibration_summary_{mode}.json", summary)
+    pr_map = score.get("per_reviewer") or {}
+    min_cov = float((cfg.get("governance") or {}).get("calibration_min_coverage", 0.95))
+    cal_complete = bool(pr_map) and all(float(v.get("coverage_rate") or 0.0) >= min_cov for v in pr_map.values())
+    mark_packet_imported(state_dir, packet_dir, packet_type=f"calibration_{mode}", run_id=run_id, complete=cal_complete)
     return summary
 
 
@@ -975,6 +990,15 @@ def export_audit_packets(
         write_json(opn_dir / "audit_open_packet.json", {"mode": "open", "sharded": True, "total_shards": len(opn_chunks), "shards": [f"shards/shard_{i:02d}.json" for i in range(1, len(opn_chunks) + 1)]})
 
     write_json(out_dir / "packet_ref.json", {"packet_id": packet_id, "kind": "audit"})
+    write_packet_index(
+        state_dir,
+        packet_id,
+        packet_type="audit",
+        out_dir=out_dir,
+        item_count=len(drafts_items),
+        shard_count=len(chk_chunks),
+        extra={"open_persona": persona_tag},
+    )
     write_json(
         priv_dir / "audit_meta.json",
         {
@@ -993,7 +1017,7 @@ def export_audit_packets(
         if len(chk_chunks) > 1
         else "Read the packet JSON (`audit_*_packet.json` or `shards/shard_01.json`)."
     )
-    chk_prompt = f"""# TrueGauge Blind Checklist Audit (In-Rubric Floor · Host Reviewer)
+    chk_prompt = f"""# RedPen Blind Checklist Audit (In-Rubric Floor · Host Reviewer)
 
 - Cases: `{len(chk_cases)}` | Shards: `{len(chk_chunks)}` | Frozen Rubric: `{rubric['rubric_version']}`
 - **Strict Isolation**: Read ONLY your assigned shard inside `blind_checklist/`. Do NOT read `SKILL.md`, rule files, or `blind_open/`, and NEVER search the web.
@@ -1021,7 +1045,7 @@ def export_audit_packets(
 ]
 ```
 """
-    opn_prompt = f"""# TrueGauge Blind Adversarial Audit (Out-of-Rubric Strict Recipient · Host Reviewer)
+    opn_prompt = f"""# RedPen Blind Adversarial Audit (Out-of-Rubric Strict Recipient · Host Reviewer)
 
 - Cases: `{len(opn_cases)}` | Shards: `{len(opn_chunks)}` | Persona: `{persona_tag}`
 - **Strict Isolation**: Read ONLY your assigned shard inside `blind_open/`. Do NOT read `blind_checklist/`, any rubric, or skill files, and NEVER search the web.
@@ -1085,10 +1109,10 @@ def import_audit_verdicts(
     require_certified: bool = False,
 ) -> dict[str, Any]:
     """Import checklist + optional adversarial verdicts (merging shards per judge) and run full governance."""
-    from .ledger import load_validated_verdicts, summarize_verdicts
-    from .open_diff import compare_checklist_vs_open
-    from .reconstruct import _fact_token_recall, evaluate_length_guard
-    from .watchlist import ingest_open_findings, ingest_verdicts, load_watchlist, save_watchlist
+    from ledger import load_validated_verdicts, summarize_verdicts
+    from open_diff import compare_checklist_vs_open
+    from reconstruct import _fact_token_recall, evaluate_length_guard
+    from watchlist import ingest_open_findings, ingest_verdicts, load_watchlist, save_watchlist
 
     if not checklist_sources:
         raise ValueError("Provide at least one checklist verdict file via --checklist-verdicts")
@@ -1482,4 +1506,6 @@ def import_audit_verdicts(
         "open_watchlist_ingest": open_ing,
     }
     write_json(run_dir / "draft_audit_summary.json", summary)
+    mark_packet_imported(state_dir, packet_dir, packet_type="audit", run_id=run_id, complete=audit_coverage_ok)
     return summary
+

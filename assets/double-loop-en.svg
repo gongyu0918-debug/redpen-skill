@@ -27,7 +27,7 @@
 
   <!-- Caliper box -->
   <rect class="box" x="444" y="44" width="305" height="58"/>
-  <text class="title" x="596.5" y="73">TrueGauge: Cold Review, Control, Blind Eval</text>
+  <text class="title" x="596.5" y="73">RedPen: Cold Review, Control, Blind Eval</text>
 
   <!-- Measure edge -->
   <line class="line" x1="749" y1="73" x2="790" y2="73"/>

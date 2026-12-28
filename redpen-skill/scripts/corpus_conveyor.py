@@ -16,8 +16,8 @@ from pathlib import Path
 import re
 from typing import Any
 
-from .calibrator import strip_web_chrome
-from .common import sha256_text, utc_now_iso, write_json
+from calibrator import strip_web_chrome
+from common import sha256_text, utc_now_iso, write_json
 
 POOL_ORDER = ("sealed", "eval", "calibrate", "retired")
 POOL_INDEX = {name: i for i, name in enumerate(POOL_ORDER)}

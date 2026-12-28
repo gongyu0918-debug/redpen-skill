@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from typing import Any
 
-from .ledger import NON_REAL_CARRIERS
+from ledger import NON_REAL_CARRIERS
 
 
 def _real_p01(rec: dict[str, Any]) -> list[dict[str, Any]]:

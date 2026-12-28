@@ -1,4 +1,4 @@
-"""Length-scaled UX latency audit for TrueGauge.
+"""Length-scaled UX latency audit for RedPen.
 
 Evaluates end-to-end drafting wall-clock time relative to output length (giving longer drafts
 and document-building runs proportionally larger time budgets) and flags excessive slowness with

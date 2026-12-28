@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "TrueGaugeFrozenRubric",
+  "title": "RedPenFrozenRubric",
   "type": "object",
   "required": ["rubric_version", "domain", "frozen_at", "items"],
   "properties": {

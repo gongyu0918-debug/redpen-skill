@@ -1,157 +1,180 @@
-# TrueGauge
+# 淬文 · RedPen
 
-**Calibrate the ruler before you grade the skill.**
+**专门用来构建语言写作类 Skill 的 Skill：借外部真实材料帮你找 Bug、修规则、做盲审、快迭代。**
 
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
-[![Python](https://img.shields.io/badge/python-3.10%2B-3776ab.svg)](truegauge/scripts/truegauge.py)
-[![Dependencies](https://img.shields.io/badge/dependencies-zero%20stdlib%20only-2f855a.svg)](truegauge/scripts/truegauge.py)
-[![Format](https://img.shields.io/badge/format-Dedicated%20Agent%20Skill-7c3aed.svg)](truegauge/SKILL.md)
+[![Python](https://img.shields.io/badge/python-3.10%2B-3776ab.svg)](redpen-skill/scripts/redpen.py)
+[![Dependencies](https://img.shields.io/badge/dependencies-零第三方依赖-2f855a.svg)](redpen-skill/scripts/redpen.py)
+[![Format](https://img.shields.io/badge/format-专有%20Agent%20Skill-7c3aed.svg)](redpen-skill/SKILL.md)
 
-English | [简体中文](README.zh-CN.md)
+简体中文 | [English](README.en.md)
 
-TrueGauge is a dedicated, zero-dependency Agent Skill for double-loop calibration and adversarial evaluation of **non-deterministic professional writing and document-generation Agent Skills**. Every review, adversarial test, and candidate draft runs natively on your host agent harness's models via sharded blind packets, isolated sessions, and temporary sandbox workspaces.
+**淬文 · RedPen** 是一个专门用来构建和打磨语言写作类 Skill 的专有 Agent Skill。它借助外部真实行业材料与公开反例，帮你给写作类 Skill **找 Bug、修规则、做盲审对照，在隔离沙箱里实现快速、可验证的版本更新与持续迭代**。所有冷审、对抗挑刺与新旧对照均直接在你的 AI 宿主中完成。
 
-![TrueGauge Double-Loop Architecture](assets/double-loop-en.svg)
+![淬文 RedPen 双环校准架构](assets/double-loop-zh.png)
 
-## Where TrueGauge Fits
+## 适用范围与定位
 
-Most agent evaluation tools focus on coding and tool-use benchmarks where compilers and unit tests give exact pass or fail answers. Professional writing skills live in a different space: there is no single exact string to match, yet real industries hold strict standards for factual integrity, authority boundaries, tone, structure, and domain conventions.
+开源社区现有的 Agent 评测工具大多围绕代码生成与工具调用，这类任务靠编译结果和单元测试就能直接判对错。语言写作类 Skill 面对的是完全不同的难题：同一份材料没有唯一标准答案，但真实业务里存在明确的事实红线、权责边界、论证规范与行文分寸。
 
-- **Designed for**: Non-deterministic text and professional document skills — official correspondence, academic papers, legal and compliance policies, incident postmortems, RFCs, audit reports, financial memos, and technical documentation in any language.
-- **Not designed for**: Replacing unit tests on coding skills, judging purely subjective fiction or poetry, or evaluating audio, video, or long-horizon GUI agents.
+- **适用场景**：各类非确定性专业文本与文档生成类 Skill，包括政务公文、学术论文、合规与法律文书、事故复盘、技术方案、审计整改报告、商业研报与对外公告，不限语言。
+- **不适用场景**：不替代代码类 Skill 的编译与单元测试，不评价纯主观审美的小说或诗歌创作，也不覆盖音视频生成或长程界面操作类 Agent。
 
-## Host-Native Isolation & Scale Architecture
+## 正确启用方式：先校尺子，再让智能体带飞迭代
 
-TrueGauge ships as a standard Agent Skill compatible with Antigravity, Codex, OpenCode, DeepSeek Harness, WorkBuddy, Claude Code, Cursor, and any `SKILL.md`-compatible harness:
+淬文绝不鼓励拿一把没校过的模型裁判去盲改写作规则。安装后按以下三步正式启用：
 
-- **Multi-Model Cross-Family Cold Review**: When your host exposes multiple models — for example, selecting two distinct models inside Antigravity, WorkBuddy, OpenCode, or Claude Code — TrueGauge runs parallel blind reviewers across those models and aggregates cross-family consensus automatically. On single-model hosts, every workflow runs cleanly with one model as well.
-- **Physical Answer-Key & Sharded Blind Isolation**: Every exported packet puts only label-free sharded review files inside `--out-dir/blind/` — splitting `blind_checklist/` from `blind_open/` on dual-channel audits — while all answer keys and `holdout.json` stay locked inside external `~/.config/truegauge/profiles/<skill>/`. Automatic sharding (`--shard-size 5`, zero mid-document truncation) prevents context-window and tool-read truncation cliffs on full 30–50 document workloads, and repeatable `--verdicts` flags merge shards per host judge seamlessly.
-- **Temporary `sandbox` Repository & Clean Writer Separation**: `sandbox create` copies your target skill into an isolated temporary workspace with a frozen `arm_a_baseline/` snapshot and an editable `arm_b_candidate/` copy. Each case is drafted in a fresh session (`draft-export`), candidate edits run in an uncontaminated writer session reading only `--writer-view` aggregate feedback, and `sandbox promote` updates your main repository only after all gates pass.
-- **Zero-Dependency Local Engine**: `truegauge/scripts/truegauge.py` uses Python 3.10+ standard library only and tolerantly parses raw JSON, Markdown code fences, CLI JSON envelopes, or NDJSON streams from any host.
+### 第一步：安装 Skill 到你的宿主
 
-## Why Conventional LLM-as-a-Judge Fails on Writing Skills
+仅需 Python 3.10 及以上版本，零第三方依赖。将仓库内的 `redpen-skill/` 文件夹放入你的 AI 宿主技能目录即可，兼容 Antigravity、Codex、OpenCode、DeepSeek Harness、WorkBuddy、Claude Code、Cursor 等任意支持 `SKILL.md` 的宿主；也可以直接对你的助手说：
 
-TrueGauge grew out of building and auditing two production writing skills — [Chinese Official Writing Skill](https://github.com/gongyu0918-debug/chinese-official-writing-skill) and [Chinese Academic Writing Skill](https://github.com/gongyu0918-debug/chinese-academic-writing-skill). Along the way, four common evaluation assumptions broke in real measurements:
+> 帮我把 https://github.com/gongyu0918-debug/redpen-skill 里的 redpen-skill 安装到技能目录
 
-1. **Absolute AI-ness scores give false confidence.** Drafts that scored high on single-document reviews and passed 100% of strict single-pass checks still scored only **0% to 10% fool rate** in a symmetrically de-artifacted Paired Turing Test against unmodified human originals, while routinely bloating **20% to 32%** longer than real documents.
-2. **Blind reviewers leak via web search and shared context.** Reviewing drafts inside the same chat session that wrote them — or letting a reviewer silently query the web for original public documents — invalidates blind evaluation. TrueGauge isolates blind packets physically outside the skill repository and instructs every host reviewer to run fresh and offline.
-3. **Uncalibrated judges punish real human writing.** Without external calibration, strong models routinely issue blocking errors against unmodified authoritative documents. Changing your writing skill to satisfy an uncalibrated judge degrades the skill instead of improving it.
-4. **Penalty-only optimization triggers Goodhart shrinkage.** If an evaluation only counts rule violations, the skill learns to write timid, stripped-down skeletons that dodge penalties by saying less — a failure mode we call the **rule chilling effect**.
+### 第二步：正式启用前，先对所在写作类目做一轮语料清洗、标注与标尺校准
 
-## The Double-Loop Architecture
+在正式用它迭代你的写作 Skill 之前，必须先把**评审标尺本身校准合格**：
 
-TrueGauge separates skill iteration from judge calibration into two distinct loops so the system never validates itself in a closed circle.
+1. **按所在类目清洗与分级标注真实语料**：例如你正在构建公文写作 Skill，先收集并清洗一批来自真实业务场景的文档，把权威机构公开发文标注为高档真稿，再补充中等档与基层档真稿，剔除半句截断、网页广告和扫描乱码。
+2. **配齐脏稿与反例检验抓错能力**：把存在事实算术矛盾、前后逻辑冲突、明显 AI 腔套话的脏稿，以及真实公开的勘误更正案例作为反例一并送入评审体系。
+3. **反复校准直到正反两面都稳过线**：检验真实权威范文与反例脏稿的盲审结果——**直到权威机构真实发文能稳定通过并且获得低 AI 味判定，而逻辑矛盾或 AI 味重的反例脏稿能被稳定抓出、获得高 AI 味判定且判不通过**，并过完真对真抗偏置体检，这把尺子才算正式验收合格。
 
-### Outer Loop: Calibrate the Ruler Against Reality
+### 第三步：在写作构建仓库里，直接用自然语言让智能体迭代改规则
 
-- **Four-Pool One-Way Conveyor**: Incoming real documents pass automated cleanliness screening — rejecting truncated excerpts, ad spam, OCR garble, and page-footer residue — and move strictly one way across `sealed -> eval -> calibrate -> retired`. Code-level guards forbid exporting `sealed` or `eval` documents into calibration sets, preventing benchmark contamination.
-- **Three-Tier Authority Weighting and Real Errata**: Clean controls are weighted by source authority: `high` at `1.0`, `medium` at `0.6`, and `low` at `0.25`. Defect recall is tested not just with synthetic faults, but also with real published errata, corrigenda, and retraction notices.
-- **Strict Dev/Val Split**: Rubric edits are tuned only on `--split dev`. Reviewer certification runs exclusively on `--split val` and requires `defect_recall >= 0.80`, `weighted_fpr <= 0.10`, and zero blocking false positives on high-tier originals.
-- **Gold-vs-Gold Anti-Bias Audit**: Pairs two unmodified real documents of the same genre and quality tier to confirm Turing judges do not rely on length bias or formatting shortcuts.
-- **Five-Bucket Length Distortion Check**: Tracks false-positive rates and readiness scores across `ultra_short`, `short`, `medium`, `long`, and `extra_long` documents to catch judges that distort extreme lengths.
+标尺校准合格后，打开你正在开发的写作类 Skill 仓库例如公文写作或论文写作构建仓，直接对你的智能体说：
 
-### Inner Loop: Evolve the Skill Without Regression or Bloat
+> 帮我用 redpen-skill 对当前版本进行迭代测试，并把测试结果反馈给规则改动，直到测试通过率达到预期目标。
 
-- **In-Rubric Floor + Out-of-Rubric Adversarial Discovery**: Known domain rules live in a frozen JSON rubric to guard against regressions. Alongside it runs a checklist-free adversarial tester — the **Strict Recipient** — whose objective is directly opposite the writer's: presume an AI wrote the draft and hunt for quote-backed proof of machine smoothness, authority overreach, factual drift, or hollow framing. Known rubric clauses protect the floor; out-of-rubric clues reveal where the skill truly needs to grow.
-- **Real-Document Reconstruction & Paired Turing Test**: Extracts structure-free raw factual notes from real documents, drafts `arm_a` and `arm_b` inside an isolated temporary sandbox, runs AB/BA position-swapped blind comparisons, and measures **Paired Turing fool rate** approaching 50% as the north-star metric.
-- **Goodhart & Chilling-Effect Guard**: Tracks positive utility — factual token retention, readiness-to-act score, and domain-aware length bounds — alongside `CONVERGENCE_TO_MIDDLE_BIAS` detection when short documents get padded while long documents get squeezed.
-- **Two-Strike Watchlist & Fix-Carrier Hierarchy**: Deterministic `P0` defects fast-track straight to scripts. Soft `P1` prose findings and Turing clues enter `watchlist.json` and cannot become prose rules until confirmed across at least two genres or two model families. Fixes follow strict cost order: `L1 deterministic script > L2 domain reference file > L3 core rule`.
-- **Human Edit Diff Weighting**: Diffs delivered drafts against real human final revisions to upweight dimensions humans actually rewrite and prune rubric noise humans ignore.
+智能体会自动在临时隔离沙箱里拉出基线与候选副本，按单篇独立会话抽料重建成稿，调度干净离线盲审模型跑清单与严格收稿员双通道体检、换序 AB 对照与配对图灵验证，把脱敏汇总反馈交给洁净写手会话修改规则；全部指标过线后才回写正式仓库，若出现回退则一键清理。
 
-## Real-World Production Validation
-
-TrueGauge is the active evaluation engine behind two production writing skills, where each skill plugs in its own external domain rubric and tiered real-world corpus profile:
-
-- **[Chinese Official Writing Skill](https://github.com/gongyu0918-debug/chinese-official-writing-skill)**: Pairs a 9-dimension official writing rubric — covering recipient targeting, authority and accountability boundaries against implicit coercion, upward overreach, or blame-shifting, prioritization over work-log lists, arithmetic and timeline consistency, public-vs-internal isolation, tone and commitment restraint, AI-polish removal, visual layout checks, and anti-false-positive grading — with the checklist-free **Strict Recipient** adversarial tester. Calibrated on a 192-document tiered real-world corpus and published official errata.
-- **[Chinese Academic Writing Skill](https://github.com/gongyu0918-debug/chinese-academic-writing-skill)**: Pairs a 7-dimension academic rubric — covering research-question alignment, evidence-tier boundaries and zero fabrication, structured review flow, statistical and table-text consistency, bidirectional citation checks, anti-AI discourse cadence, and anti-false-positive grading — with an academic **Strict Recipient** adversarial tester combining strict **AI-fingerprint scrutiny** and **plagiarism-safe paraphrasing protection**. Calibrated against 81 published core-journal papers and 1,117 real chapter slices across 11 disciplines.
-
-### Verified Outer-Loop Calibration Scorecard
-
-The tables below summarize a completed outer-loop pass on the **192-document four-pool corpus** — 109 high-tier, 58 medium-tier, and 25 low-tier documents — scored on a **31-case held-out validation split** containing real published errata. Model names are anonymized.
-
-### Caliper Health Scorecard
-
-| Caliper | Status | Defect Recall | Errata Recall | Weighted FPR | High-Tier FPR / P0 | Medium FPR | Low FPR | Monotonic |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| Reasoning Model A — checklist | **DEMOTED** | 100.0% | 100.0% | 10.6% | 8.3% / 0 | 0.0% | 66.7% | True |
-| Reasoning Model A — adversarial open | **CERTIFIED** | 100.0% | 100.0% | 5.3% | 0.0% / 0 | 0.0% | 66.7% | True |
-| Open-Weight Model B — checklist | **CERTIFIED** | 100.0% | 100.0% | 2.6% | 0.0% / 0 | 0.0% | 33.3% | True |
-| Open-Weight Model B — adversarial open | **CERTIFIED** | 100.0% | 100.0% | 9.3% | 8.3% / 0 | 0.0% | 50.0% | True |
-| Open-Weight Model C — adversarial open | **DEMOTED** | 100.0% | — | 20.0% | — / 1 | — | — | — |
-
-Two insights stand out immediately from real numbers:
-- **Automatic demotion catches noisy calipers before they corrupt skill rules**: Open-Weight Model C reached 20% false positives including a blocking `P0` against an unmodified flagship document, and Reasoning Model A's checklist mode crossed the 10% weighted FPR ceiling at 10.6%. Both were automatically marked `DEMOTED`.
-- **Tier weighting separates real quality sensitivity from false alarms**: Every calibrated caliper showed monotonic discrimination — near-zero false positives on high-tier and medium-tier originals, while legitimately catching quality lapses in 33% to 67% of low-tier drafts.
-
-### Gold-vs-Gold Real-vs-Real Anti-Bias Check
-
-| Turing Judge | Result | Pairs | Consistent False-AI | High-Conf False-AI | Shorter-Pick Rate | Carrier Shortcuts |
-| --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Reasoning Model A | **PASS** | 6 | 0.0% | 0.0% | 50.0% | 0 |
-| Frontier Judge D | **PASS** | 6 | 0.0% | 0.0% | 50.0% | 0 |
-
-### Five-Bucket Length Distortion Scan
-
-| Caliper | Ultra-Short `<500` | Short `500–999` | Medium `1000–2499` | Long `2500–4999` | Extra-Long `>=5000` | Tail Distortion |
-| --- | --- | --- | --- | --- | --- | --- |
-| Reasoning Model A — adversarial open | 0/6 (0%) · 4.67 | 1/3 (33%) · 3.33 | 1/8 (12%) · 3.88 | 1/6 (17%) · 4.00 | 1/4 (25%) · 3.75 | OK |
-| Open-Weight Model B — checklist | 0/6 (0%) | 1/3 (33%) | 0/8 (0%) | 1/6 (17%) | 0/4 (0%) | OK |
-| Open-Weight Model B — adversarial open | 1/6 (17%) · 4.17 | 1/3 (33%) · 3.67 | 0/8 (0%) · 4.25 | 1/6 (17%) · 4.00 | 1/4 (25%) · 3.50 | **ALARM** |
-
-Even though Open-Weight Model B passed overall weighted FPR in open mode, the five-bucket check caught a tail-distortion alarm where extra-long originals suffered a 25% false-positive rate and a readiness drop from 4.25 down to 3.50.
-
-## Installation & Quickstart
-
-Requires Python 3.10+ with zero third-party packages.
-
-### 1. Install the Skill Into Your Host Harness
-
-Copy the `truegauge/` directory into your agent's skill folder — compatible with Antigravity, Codex, OpenCode, DeepSeek Harness, WorkBuddy, Claude Code, Cursor, and any `SKILL.md`-compatible host — or ask your assistant directly:
-
-> Install the `truegauge` skill from https://github.com/gongyu0918-debug/truegauge into my skills directory.
-
-### 2. Run Calibration & Sandbox Evolution Inside Your Host
-
-Once installed, ask your host agent to run TrueGauge using your preferred models — for example, two different models under your host for cross-family cold review — or invoke the local CLI directly:
+整个流程中随时运行下面这条只读向导命令，可以立即看到当前所处阶段、未回填分片、阻塞项和下一条可直接执行的命令：
 
 ```bash
-# 1. Initialize external sidecar profile (~/.config/truegauge/profiles/<skill>/) with 4-dimension starter rubric
-python3 <SKILL_DIR>/scripts/truegauge.py --target /path/to/your-writing-skill init --domain general_writing
-
-# 2. Export sharded blind calibration packet (only label-free shards in blind/; keys stay locked in sidecar state)
-python3 <SKILL_DIR>/scripts/truegauge.py --target /path/to/your-writing-skill calibrate export \
-  --split val --mode open --open-persona strict_recipient --ground-truth cal_val.json --shard-size 5 --out-dir /tmp/tg_cal
-
-# 3. Have isolated host subagent(s) or clean sessions read ONE shard at a time inside /tmp/tg_cal/blind/shards/ and import:
-python3 <SKILL_DIR>/scripts/truegauge.py --target /path/to/your-writing-skill calibrate import \
-  --packet-dir /tmp/tg_cal \
-  --verdicts model_a@family_a=/tmp/tg_cal/verdicts_a_s1.json \
-  --verdicts model_b@family_b=/tmp/tg_cal/verdicts_b_s1.json
-
-# 4. Generate unified Caliper Health Scorecard
-python3 <SKILL_DIR>/scripts/truegauge.py --target /path/to/your-writing-skill caliper-health --markdown
-
-# 5. Create an isolated temporary sandbox repo to evolve and verify candidate skill edits safely
-python3 <SKILL_DIR>/scripts/truegauge.py --target /path/to/your-writing-skill sandbox create --baseline HEAD --out-dir /tmp/tg_sandbox
+python3 <技能目录>/scripts/redpen.py --target /你的写作Skill目录 status --markdown
 ```
 
-See [truegauge/SKILL.md](truegauge/SKILL.md) and `truegauge/references/` for the complete end-to-end workflow covering `conveyor`, `calibrate`, `audit-export` / `audit-import`, `reconstruct`, `sandbox`, `watchlist`, and `anchor-diff`.
+## 为什么常规模型自审会拖垮写作类 Skill
 
-## Repository Structure
+淬文诞生于两款真实写作类 Skill 的长期迭代与盲审实践中：[中文公文写作 Skill](https://github.com/gongyu0918-debug/chinese-official-writing-skill) 与 [中文论文写作 Skill](https://github.com/gongyu0918-debug/chinese-academic-writing-skill)。在用外部真实材料找 Bug、修规则的过程中，我们踩出了四个极具代表性的坑：
+
+1. **单篇绝对 AI 味打分失灵**。让模型单独给一篇稿件打人味分或质量分，通常非常宽松。实测中，一批单篇严审全部放行的成稿，经对称去除排版和网页外壳后送入配对图灵测试，与真实原稿同场盲辨时的混淆率依然只有 **0% 到 10%**，而且篇幅普遍比真稿膨胀 **20% 到 32%**。
+2. **盲审模型暗中联网或串话泄题**。在同一对话里让模型既写稿又审稿，或者审稿时悄悄联网搜索原文出处，都会让评测结果彻底失真。淬文将盲评包与答案物理隔离在写手仓库之外，并强制盲审在干净离线会话中完成。
+3. **未经校准的裁判会误杀真实好稿**。把一字未改的权威真实发文直接送进未校准的大模型评审，模型经常给出误报甚至阻断级否定。拿一把不准的尺子去改规则，只会越改越偏。
+4. **只算扣分会诱发规则寒蝉效应**。如果迭代只看违规条数下降，Skill 很快会学会少写少错，把扎实论述压缩成干瘪、空洞的防御性骨架。
+
+## 双环架构：先校尺子，再改规则
+
+为了避免 AI 自己给自己打分、陷入左脚踏右脚的循环，淬文把**校准评审标尺**与**迭代写作规则**拆成内外两个独立的环。
+
+### 外环：用外部真实材料与反例脏稿校准尺子
+
+- **四池单向真稿传送带**：新采集的真实公开文档先过自动化洁净初筛，剔除半句截断、广告推广、低清扫描乱码和页码残留，随后按 `sealed -> eval -> calibrate -> retired` 严格单向流转。代码层禁止将封存池与评测池文档导出到校准集，防止考卷污染。
+- **三档来源权威权重与反例召回**：真实对照稿按来源权威度分三档加权，`high` 权重为 1.0，`medium` 为 0.6，`low` 为 0.25。同时引入存在逻辑矛盾、AI 腔过重的脏稿和真实公开勘误公告作为反例，检验真实缺陷召回率。
+- **调参集与验证集永久隔离**：清单条款微调只允许观察 `dev` 调参集，审员认证门禁与对外指标只认 `val` 验证集，要求缺陷召回率不低于 80%、加权真稿误报率不高于 10%、覆盖率不低于 95%，且高权威真稿零阻断级误判。
+- **真对真抗偏置体检**：将同文种、同质量档位的两篇真实原稿配对送入图灵裁判，核查裁判是否存在偏爱短文、高置信误判真人稿为 AI 或利用排版残片走捷径的偏置。
+- **五段篇幅分布失真监测**：将校准结果按超短、短、中、长、超长五个字数区间拆分统计，及时抓出对极短稿或超长稿打分失真的评审模型。
+
+### 内环：表内防回退，表外找方向
+
+- **冻结清单与无清单对抗评审并行**：已经写明的行业规范放进冻结清单，称为**表内**，主要用来守底线、防回退；同时设立不读任何清单的对抗测试器——**严格收稿员**，其目标与写稿 Skill 完全相反，采取有罪推定，默认稿件是 AI 写的，专门在字里行间寻找机器平滑腔、权责错位、空泛套话或逻辑断链的证据。这些尚未写入规则、藏在真实语感与潜空间里的盲区称为**表外**，表外线索才是写作 Skill 跃升的真正方向。
+- **真稿抽料重建与配对图灵测试**：从真实原稿中剥离结构与措辞，只抽取打乱顺序的原始事实素材，让新旧两版 Skill 在临时隔离沙箱中重建成稿，通过换序盲评和配对图灵混淆率直接检验改动是否真正变好。
+- **正向效用与防钻空子报警**：同步跟踪关键事实保留率、实用可拍板评分与分领域合理篇幅区间。当某轮扣分变少却伴随篇幅骤缩、事实漏失、实用分下滑，或出现短稿被强行扩写而长稿被过度压缩的向中庸坍缩现象时，引擎自动触发报警。
+- **两击观察名单与修复载体排序**：客观硬错直接下沉为确定性校验脚本；软性写作问题与图灵线索先进入观察名单，必须跨至少两个不同体裁或获至少两个不同模型家族独立确认后，才允许升级为规则。修复优先级严格遵守：**确定性脚本优先于垂类参考页，垂类参考页优先于核心总纲**。
+- **真人终稿修订轨迹定权**：对比交付初稿与真人终稿的差异，真人高频改动的维度加权，模型爱挑但真人从不改动的条款降权或清理。
+
+## 宿主原生隔离与分片设计
+
+淬文以标准二级 Agent Skill 形式封装，兼容 Antigravity、Codex、OpenCode、DeepSeek Harness、WorkBuddy、Claude Code、Cursor 以及任意支持 `SKILL.md` 的宿主环境：
+
+- **支持多模型跨家族并行冷审**：如果你的宿主提供多个可选模型，例如在 Antigravity 中同时指定 Carbon 与 Neon 担任两路盲审模型，或在 WorkBuddy、OpenCode、Claude Code 中指定不同模型，回填时可直接导入多路判词并自动计算跨家族共识；单模型宿主同样开箱即用。
+- **答案锁在外部状态目录并自动分片盲审**：所有答案与留出考卷严格锁在外部 `~/.config/redpen/profiles/` 目录中，盲审目录仅含去标签分片文件，且清单审与对抗审物理拆分成 `blind_checklist/` 与 `blind_open/` 两个互不可见的文件夹。面对三五十篇长文真实体量时，引擎自动按 `--shard-size` 分片且不做半路截断，避免撑爆宿主读取或输出上限，回填时按模型自动合并全部分片。
+- **临时隔离仓库与洁净写手会话**：执行 `sandbox create` 可在临时目录生成冻结基线 `arm_a_baseline/` 与独立可编辑副本 `arm_b_candidate/`。单篇独立会话起草对照稿件，改写规则时在未接触逐篇盲审原话的洁净写手会话中仅依据 `--writer-view` 脱敏汇总指标修改副本，全部指标过线后再通过 `sandbox promote` 回写正式仓库；若改动回退则一键清理，零污染主仓。
+- **零依赖本地确定性引擎**：核心脚本仅依赖 Python 3.10 及以上标准库，内置宽容 JSON 提取器与截断数组恢复能力，可直接解析任意宿主输出的纯 JSON、Markdown 代码块或流式日志。
+
+## 真实业务场景实证
+
+淬文已作为评测与迭代底座持续服务于两款公开写作 Skill，各领域独立维护外部评审维度清单与分级真稿语料：
+
+- **[中文公文写作 Skill](https://github.com/gongyu0918-debug/chinese-official-writing-skill)**：采用九维公文评审体系搭配无清单**严格收稿员**对抗测试，涵盖接稿人靶向与由头因果、权责站位边界如防隐性要挟、对上越位和推责甩锅、结构主次与去流水账、算术与时间口径一致、公开与内部信息隔离、语气分寸与承诺克制、去黑话和机器腔、版式视觉呈现，以及分级定性与反误杀。外环接入 192 篇分三档标注的真实公开文档与正式勘误公告完成校准。
+- **[中文论文写作 Skill](https://github.com/gongyu0918-debug/chinese-academic-writing-skill)**：采用七维学术评审体系搭配学术版**严格收稿员**对抗测试，涵盖中心问题与论证逻辑、证据层级与零编造、标题层级与去报菜名综述、表文算术与统计口径、单轨引文双向核对、语篇去机器味，以及分级定性与反误杀；对抗层同时叠加 **AI 写作指纹检测**与**查重降重保护**。外环依托 81 篇跨 11 类学科的中文核心期刊全文与 1,117 个真实章节切片完成校准。
+
+### 已跑通的外环卡尺健康表
+
+以下数据来自上述 **192 篇四池真实公开文档**的首轮完整外环体检，其中高权威档 109 篇、中等档 58 篇、基层档 25 篇，验证集为 **31 篇留出真稿与公开勘误真错**，具体模型已作匿名化标注。
+
+### 一、审稿卡尺体检表
+
+| 卡尺 | 认证状态 | 缺陷召回率 | 勘误真错召回率 | 加权误报率 | 高档误报 / 阻断误判 | 中档误报 | 低档误报 | 梯次单调 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 推理模型 A · 清单模式 | **降级停用** | 100.0% | 100.0% | 10.6% | 8.3% / 0 | 0.0% | 66.7% | 通过 |
+| 推理模型 A · 对抗模式 | **认证通过** | 100.0% | 100.0% | 5.3% | 0.0% / 0 | 0.0% | 66.7% | 通过 |
+| 开源模型 B · 清单模式 | **认证通过** | 100.0% | 100.0% | 2.6% | 0.0% / 0 | 0.0% | 33.3% | 通过 |
+| 开源模型 B · 对抗模式 | **认证通过** | 100.0% | 100.0% | 9.3% | 8.3% / 0 | 0.0% | 50.0% | 通过 |
+| 开源模型 C · 对抗模式 | **降级停用** | 100.0% | — | 20.0% | — / 1 | — | — | — |
+
+从真实体检数据可以直接看出两个关键价值：
+- **不合格卡尺自动退场**：开源模型 C 在无清单对抗模式下误报率达到 20%，且把高权威真稿误判为阻断级硬错；推理模型 A 的清单模式加权误报率达到 10.6%，略超 10% 红线。两把尺子均被自动降级，避免误导规则修改。
+- **三档权重区分合理批评与误杀**：通过认证的卡尺在高档与中档真稿上几乎零误报，而在确实存在写作粗糙问题的低档基层真稿上检出率为 33% 至 67%，保持了正确的质量梯次单调性。
+
+### 二、图灵裁判真对真抗偏置体检
+
+| 图灵裁判 | 体检结论 | 配对数 | 一致误判 AI 率 | 高置信误判率 | 偏短选真率 | 载体捷径数 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 推理模型 A | **通过** | 6 | 0.0% | 0.0% | 50.0% | 0 |
+| 前沿裁判 D | **通过** | 6 | 0.0% | 0.0% | 50.0% | 0 |
+
+### 三、五段长度分布与首尾失真检测
+
+| 卡尺 | 超短 500 字内 | 短 500–999 字 | 中 1000–2499 字 | 长 2500–4999 字 | 超长 5000 字以上 | 首尾失真 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 推理模型 A · 对抗模式 | 0/6 · 4.67 分 | 1/3 · 3.33 分 | 1/8 · 3.88 分 | 1/6 · 4.00 分 | 1/4 · 3.75 分 | 正常 |
+| 开源模型 B · 清单模式 | 0/6 | 1/3 | 0/8 | 1/6 | 0/4 | 正常 |
+| 开源模型 B · 对抗模式 | 1/6 · 4.17 分 | 1/3 · 3.67 分 | 0/8 · 4.25 分 | 1/6 · 4.00 分 | 1/4 · 3.50 分 | **触发告警** |
+
+即便开源模型 B 在整体加权误报率上过了线，五段长度扫描仍然抓出了它在超长原稿上的首尾失真：误报率升至 25%，实用评分从中稿的 4.25 跌至 3.50。
+
+## 核心命令参考
+
+安装完成后通常直接由宿主智能体自动编排调用，也可手工逐段执行核心命令：
+
+```bash
+# 1. 初始化外置隔离配置与四维起步清单，答案与考卷默认存放在 ~/.config/redpen/profiles/
+python3 <技能目录>/scripts/redpen.py --target /你的写作Skill目录 init --domain general_writing
+
+# 2. 入库清洗后的权威真稿与反例脏稿，单向推进至 calibrate 池并导出验证集
+python3 <技能目录>/scripts/redpen.py --target /你的写作Skill目录 conveyor ingest --doc-id HIGH_01 --title "..." --file real_high.txt --tier high --genre report --pool sealed
+python3 <技能目录>/scripts/redpen.py --target /你的写作Skill目录 conveyor ingest --doc-id ERR_01 --title "..." --file dirty_or_errata.txt --tier high --genre report --source-kind official_errata --pool sealed --errata-json '{"expected_verdict":"FAIL","expected_rubric_ids":["R1.1"],"error_summary":"存在算术与逻辑矛盾"}'
+python3 <技能目录>/scripts/redpen.py --target /你的写作Skill目录 conveyor promote --doc-ids HIGH_01,ERR_01 --to-pool eval
+python3 <技能目录>/scripts/redpen.py --target /你的写作Skill目录 conveyor promote --doc-ids HIGH_01,ERR_01 --to-pool calibrate
+python3 <技能目录>/scripts/redpen.py --target /你的写作Skill目录 conveyor export-calibration --split val --out cal_val.json
+
+# 3. 导出自动分片盲评校准包，验证权威真稿通过且低 AI 味、反例脏稿被判不通过，并输出卡尺健康表
+python3 <技能目录>/scripts/redpen.py --target /你的写作Skill目录 calibrate export --split val --mode open --open-persona strict_recipient --ground-truth cal_val.json --shard-size 5 --out-dir /tmp/redpen_cal
+python3 <技能目录>/scripts/redpen.py --target /你的写作Skill目录 calibrate import --packet-dir /tmp/redpen_cal --verdicts model_a@fam_a=/tmp/redpen_cal/out_a_s1.json --verdicts model_b@fam_b=/tmp/redpen_cal/out_b_s1.json
+python3 <技能目录>/scripts/redpen.py --target /你的写作Skill目录 caliper-health --markdown
+
+# 4. 尺子校稳后，在临时隔离沙箱执行规则迭代测试与回写
+python3 <技能目录>/scripts/redpen.py --target /你的写作Skill目录 sandbox create --baseline HEAD --out-dir /tmp/redpen_sandbox
+```
+
+完整操作手册见 [redpen-skill/SKILL.md](redpen-skill/SKILL.md) 与 `redpen-skill/references/`。
+
+## 仓库结构
 
 ```text
-truegauge/
+redpen-skill/
 ├── LICENSE                        # Apache License 2.0
-├── README.md                      # English overview & verified scorecard
-├── README.zh-CN.md                # Simplified Chinese overview
-├── assets/                        # Double-loop architecture diagrams
-└── truegauge/                     # Drop-in Agent Skill package
-    ├── SKILL.md                   # Host-native skill specification & workflow
-    ├── references/                # Calibration, adversarial review & governance SOPs
-    ├── schemas/                   # JSON Schemas for config, rubric, verdicts & watchlist
-    └── scripts/                   # 100% offline, zero-dependency Python engine
+├── README.md                      # 简体中文说明与实证卡尺健康表
+├── README.en.md                   # English documentation
+├── assets/                        # 双环校准架构图
+└── redpen-skill/                  # 可直接安装的专有 Agent Skill，严格二级目录
+    ├── SKILL.md                   # 技能总纲、标尺校准与迭代编排流程
+    ├── references/                # 校准规范、对抗审稿、晋升治理与 JSON Schema
+    └── scripts/                   # 零依赖离线 Python 引擎
 ```
 
-## License
+## 开源协议与实践项目
 
-Released under the [Apache License 2.0](LICENSE). Real-world skills built with TrueGauge: [Chinese Official Writing Skill](https://github.com/gongyu0918-debug/chinese-official-writing-skill) and [Chinese Academic Writing Skill](https://github.com/gongyu0918-debug/chinese-academic-writing-skill).
+本项目采用 [Apache License 2.0](LICENSE) 开源协议。基于淬文持续打磨的公开写作技能：
+
+- [中文公文写作 Skill](https://github.com/gongyu0918-debug/chinese-official-writing-skill)
+- [中文论文写作 Skill](https://github.com/gongyu0918-debug/chinese-academic-writing-skill)

@@ -5,9 +5,9 @@ import json
 from pathlib import Path
 from typing import Any
 
-from .calibrator import load_certified_reviewers
-from .common import utc_now_iso, write_json
-from .corpus_conveyor import summarize_conveyor
+from calibrator import load_certified_reviewers
+from common import utc_now_iso, write_json
+from corpus_conveyor import summarize_conveyor
 
 
 def build_caliper_health_report(
@@ -137,7 +137,7 @@ def build_caliper_health_report(
     }
 
     md_lines = [
-        "# TrueGauge Caliper Health Scorecard",
+        "# RedPen Caliper Health Scorecard",
         "",
         f"- Generated at: `{report['generated_at']}`",
         f"- Conveyor corpus total: `{conveyor_sum['total_docs']}` docs (`sealed={conveyor_sum['by_pool']['sealed']}` / `eval={conveyor_sum['by_pool']['eval']}` / `calibrate={conveyor_sum['by_pool']['calibrate']}` / `retired={conveyor_sum['by_pool']['retired']}`)",

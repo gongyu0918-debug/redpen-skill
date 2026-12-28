@@ -9,7 +9,7 @@ import sys
 import tempfile
 from typing import Any
 
-from .calibrator import strip_web_chrome
+from calibrator import strip_web_chrome
 
 
 def _run_linter(linter_script: Path, target_file: Path, *, extra_args: list[str] | None = None) -> list[dict[str, Any]]:
@@ -87,7 +87,7 @@ def run_script_audit_bench(
     missed: list[str] = []
     fp_cases: list[dict[str, Any]] = []
 
-    with tempfile.TemporaryDirectory(prefix="truegauge_audit_bench_") as td:
+    with tempfile.TemporaryDirectory(prefix="redpen_audit_bench_") as td:
         tdir = Path(td)
         for doc in docs:
             cid = str(doc["id"])

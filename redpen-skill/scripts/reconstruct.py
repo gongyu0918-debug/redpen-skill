@@ -8,8 +8,8 @@ import random
 import re
 from typing import Any
 
-from .calibrator import _chunk_list, _is_cjk_heavy, strip_web_chrome
-from .common import (
+from calibrator import _chunk_list, _is_cjk_heavy, strip_web_chrome
+from common import (
     append_jsonl,
     group_verdict_sources,
     infer_family_from_judge_id,
@@ -17,10 +17,12 @@ from .common import (
     load_json_rows_tolerant,
     load_jsonl,
     make_packet_id,
+    mark_packet_imported,
     packet_private_dir,
     resolve_packet_key_file,
     utc_now_iso,
     write_json,
+    write_packet_index,
 )
 
 _FACT_NUM_RE = re.compile(r"\d{1,3}(?:,\d{3})+(?:\.\d+)?%?|\d+(?:\.\d+)?%?")
@@ -520,8 +522,16 @@ def export_extract_packet(
         )
 
     write_json(out_dir / "packet_ref.json", {"packet_id": packet_id, "kind": "extract"})
+    write_packet_index(
+        state_dir,
+        packet_id,
+        packet_type="extract",
+        out_dir=out_dir,
+        item_count=len(source_docs),
+        shard_count=len(chunks),
+    )
     write_json(priv_dir / "extract_meta.json", {"packet_id": packet_id, "docs": meta_map})
-    prompt_md = f"""# TrueGauge Dirty-Brief Extraction Packet (Host Subagent)
+    prompt_md = f"""# RedPen Dirty-Brief Extraction Packet (Host Subagent)
 
 - Source documents: `{len(source_docs)}` | Shards: `{len(chunks)}`
 - Process one shard (`shards/shard_XX.json`) per fresh call so long documents never truncate.
@@ -599,11 +609,13 @@ def import_extracted_briefs(
     }
     write_json(out_path, dataset)
     missing = sorted(set(meta_map) - seen)
+    ext_complete = len(missing) == 0 and len(meta_map) > 0
+    mark_packet_imported(state_dir, packet_dir, packet_type="extract", run_id=f"extract_{len(items)}", complete=ext_complete)
     return {
         "dataset_file": str(out_path),
         "extracted": len(items),
         "expected": len(meta_map),
-        "complete": len(missing) == 0 and len(meta_map) > 0,
+        "complete": ext_complete,
         "missing_case_ids": missing,
     }
 
@@ -628,7 +640,7 @@ def export_draft_packet(*, dataset_path: Path, out_dir: Path) -> dict[str, Any]:
         write_json(cf, entry)
         case_files.append(str(cf))
     write_json(out_dir / "draft_briefs_packet.json", {"doc_count": len(briefs), "cases": [f"cases/{b['case_id']}.json" for b in briefs], "briefs": briefs})
-    prompt_md = f"""# TrueGauge Blind Reconstruction Drafting Packet (Host Writer Subagent)
+    prompt_md = f"""# RedPen Blind Reconstruction Drafting Packet (Host Writer Subagent)
 
 - Total cases: `{len(briefs)}` (`cases/<case_id>.json`)
 - **Recommended Scale Discipline**: Draft **ONE case per fresh writer subagent call** (`cases/REC_01.json`, `cases/REC_02.json`, ...) so long drafts never hit output token caps and different genres never cross-contaminate reference reads.
@@ -824,6 +836,15 @@ def export_turing_blind_packet(
         write_json(blind_dir / "turing_blind_packet.json", {"domain": dom, "sharded": True, "pair_count": len(pairs), "total_shards": len(item_chunks), "shards": [f"shards/shard_{i:02d}.json" for i in range(1, len(item_chunks) + 1)]})
 
     write_json(out_dir / "packet_ref.json", {"packet_id": packet_id, "kind": "turing"})
+    write_packet_index(
+        state_dir,
+        packet_id,
+        packet_type="turing",
+        out_dir=out_dir,
+        item_count=len(pairs),
+        shard_count=len(item_chunks),
+        extra={"arm": arm},
+    )
     write_json(
         priv_dir / "answer_key.json",
         {
@@ -841,7 +862,7 @@ def export_turing_blind_packet(
         if is_ac
         else ""
     )
-    prompt_md = f"""# TrueGauge Paired Turing Blind Evaluation Packet (Host Reviewer)
+    prompt_md = f"""# RedPen Paired Turing Blind Evaluation Packet (Host Reviewer)
 
 - Domain: `{dom}` | Pairs: `{len(pairs)}` (`{len(blind_items)}` AB/BA items across `{len(item_chunks)}` shard(s))
 - **Strict Isolation**: Read ONLY your assigned shard JSON inside `blind/`. Never read skill files or browse the web.
@@ -1001,7 +1022,7 @@ def import_turing_verdicts(
     run_kind: str = "auto",
 ) -> dict[str, Any]:
     """Import blind Turing verdicts (merging shards per judge) + optional shadow judge and harvest clues."""
-    from .watchlist import ingest_turing_clues, load_watchlist, save_watchlist
+    from watchlist import ingest_turing_clues, load_watchlist, save_watchlist
 
     if not verdict_sources:
         raise ValueError("Provide at least one Turing verdict file via --verdicts or --verdicts-json")
@@ -1101,6 +1122,8 @@ def import_turing_verdicts(
         "ledger_record": trec,
     }
     write_json(run_dir / "turing_summary.json", summary)
+    tur_complete = prim_stats["expected_judge_pairs"] > 0 and prim_stats["coverage_rate"] >= 0.95
+    mark_packet_imported(state_dir, packet_dir, packet_type="turing", run_id=run_id, complete=tur_complete)
     return summary
 
 
@@ -1270,8 +1293,16 @@ def export_gold_vs_gold_packet(
         write_json(blind_dir / "gvg_blind_packet.json", {"domain": dom, "sharded": True, "pair_count": len(pairs), "total_shards": len(item_chunks), "shards": [f"shards/shard_{i:02d}.json" for i in range(1, len(item_chunks) + 1)]})
 
     write_json(out_dir / "packet_ref.json", {"packet_id": packet_id, "kind": "gvg"})
+    write_packet_index(
+        state_dir,
+        packet_id,
+        packet_type="gvg",
+        out_dir=out_dir,
+        item_count=len(pairs),
+        shard_count=len(item_chunks),
+    )
     write_json(priv_dir / "gvg_answer_key.json", {"packet_id": packet_id, "domain": dom, "pairs": norm_pairs, "key": answer_key})
-    prompt_md = f"""# TrueGauge Blind Real-vs-Real Turing Anti-Bias Packet (Host Reviewer)
+    prompt_md = f"""# RedPen Blind Real-vs-Real Turing Anti-Bias Packet (Host Reviewer)
 
 - Domain: `{dom}` | Total AB/BA items: `{len(items)}` across `{len(item_chunks)}` shard(s)
 - **Strict Isolation**: Read ONLY your assigned shard JSON inside `blind/`. Never search the web.
@@ -1373,6 +1404,8 @@ def import_gold_vs_gold_verdicts(
         "all_judges_passed": bool(per_judge) and all(v["passed_gold_vs_gold"] for v in per_judge.values()),
     }
     write_json(run_dir / "gold_vs_gold_summary.json", summary)
+    gvg_complete = bool(per_judge) and all(v["evaluated_pairs"] == v["expected_pairs"] and v["expected_pairs"] > 0 for v in per_judge.values())
+    mark_packet_imported(state_dir, packet_dir, packet_type="gvg", run_id=run_id, complete=gvg_complete)
     return summary
 
 
@@ -1449,6 +1482,14 @@ def export_ab_blind_packet(
         write_json(blind_dir / "ab_blind_packet.json", {"sharded": True, "pair_count": len(answer_key) // 2, "total_shards": len(item_chunks), "shards": [f"shards/shard_{i:02d}.json" for i in range(1, len(item_chunks) + 1)]})
 
     write_json(out_dir / "packet_ref.json", {"packet_id": packet_id, "kind": "ab"})
+    write_packet_index(
+        state_dir,
+        packet_id,
+        packet_type="ab",
+        out_dir=out_dir,
+        item_count=len(answer_key) // 2,
+        shard_count=len(item_chunks),
+    )
     write_json(
         priv_dir / "ab_answer_key.json",
         {
@@ -1459,7 +1500,7 @@ def export_ab_blind_packet(
             "key": answer_key,
         },
     )
-    prompt_md = f"""# TrueGauge Blind Pairwise AB/BA Packet (Host Reviewer)
+    prompt_md = f"""# RedPen Blind Pairwise AB/BA Packet (Host Reviewer)
 
 - Pairs: `{len(answer_key) // 2}` (`{len(items)}` AB/BA items across `{len(item_chunks)}` shard(s))
 - **Strict Isolation**: Read ONLY your assigned shard JSON inside `blind/`. Never read skill files or search the web.
@@ -1757,4 +1798,6 @@ def import_ab_verdicts(
         "ledger_record": rec,
     }
     write_json(run_dir / "reconstruct_summary.json", summary)
+    ab_complete = bool(prim["unique_cases"] > 0 and prim["coverage_rate"] >= 0.95)
+    mark_packet_imported(state_dir, packet_dir, packet_type="ab", run_id=run_id, complete=ab_complete)
     return summary

@@ -8,10 +8,10 @@ import shutil
 import subprocess
 from typing import Any
 
-from .budget import check_budget
-from .common import git_head_short, utc_now_iso, write_json
+from budget import check_budget
+from common import git_head_short, utc_now_iso, write_json
 
-_SKIP_DIRS = {".git", ".truegauge", "__pycache__", ".pytest_cache", "node_modules", ".venv", "venv"}
+_SKIP_DIRS = {".git", ".redpen", "__pycache__", ".pytest_cache", "node_modules", ".venv", "venv"}
 
 
 def _is_within(path: Path, root: Path) -> bool:
@@ -79,8 +79,8 @@ def _init_local_git(directory: Path) -> None:
     """Initialize a standalone local git repo inside candidate dir for clean diff/rollback without touching target repo."""
     try:
         subprocess.run(["git", "-C", str(directory), "init", "-q"], check=True, capture_output=True)
-        subprocess.run(["git", "-C", str(directory), "config", "user.email", "truegauge@local"], check=True, capture_output=True)
-        subprocess.run(["git", "-C", str(directory), "config", "user.name", "TrueGauge Sandbox"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(directory), "config", "user.email", "redpen@local"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(directory), "config", "user.name", "RedPen Sandbox"], check=True, capture_output=True)
         subprocess.run(["git", "-C", str(directory), "add", "-A"], check=True, capture_output=True)
         subprocess.run(["git", "-C", str(directory), "commit", "-q", "-m", "baseline"], check=True, capture_output=True)
     except Exception:
@@ -254,7 +254,7 @@ def promote_sandbox(
 
 
 def clean_sandbox(sandbox_dir: Path) -> dict[str, Any]:
-    """Remove a temporary TrueGauge sandbox directory after verifying sandbox_meta.json."""
+    """Remove a temporary RedPen sandbox directory after verifying sandbox_meta.json."""
     sb = sandbox_dir.expanduser().resolve()
     meta_file = sb / "sandbox_meta.json"
     if not meta_file.is_file():

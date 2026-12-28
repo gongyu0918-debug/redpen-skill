@@ -1,4 +1,4 @@
-"""Shared offline utilities for TrueGauge (sidecar isolation, tolerant host-output parsing, shard merging)."""
+"""Shared offline utilities for RedPen (sidecar isolation, tolerant host-output parsing, shard merging)."""
 from __future__ import annotations
 
 from collections import OrderedDict
@@ -50,10 +50,10 @@ _RETEST_TOKEN_RE = re.compile(r"(?:^|[-_])(?:retest|converged|smoke|fix)(?:$|[-_
 
 
 def get_user_state_home() -> Path:
-    env_home = os.environ.get("TRUEGAUGE_HOME", "").strip()
+    env_home = os.environ.get("REDPEN_HOME", "").strip()
     if env_home:
         return Path(env_home).expanduser().resolve()
-    return Path.home() / ".config" / "truegauge"
+    return Path.home() / ".config" / "redpen"
 
 
 def utc_now_iso() -> str:
@@ -208,12 +208,12 @@ def sidecar_dir_for_repo(target_repo: Path, skill_name: str | None = None) -> Pa
 
 
 def state_dir_for_target(target_repo: Path, *, config_path: Path | None = None) -> Path:
-    """Resolve active state dir: explicit --config parent, in-repo .truegauge/, or sidecar profile."""
+    """Resolve active state dir: explicit --config parent, in-repo .redpen/, or sidecar profile."""
     if config_path is not None:
         cp = config_path.expanduser().resolve()
         return cp.parent if cp.name == "config.json" else cp
     target_resolved = target_repo.expanduser().resolve()
-    in_repo = target_resolved / ".truegauge"
+    in_repo = target_resolved / ".redpen"
     if (in_repo / "config.json").is_file():
         return in_repo
     target_str = str(target_resolved)
@@ -226,16 +226,16 @@ def state_dir_for_target(target_repo: Path, *, config_path: Path | None = None) 
                     return cand.parent
             except Exception:
                 continue
-    return target_resolved / ".truegauge"
+    return target_resolved / ".redpen"
 
 
 def resolve_state_path(target_repo: Path, state_dir: Path, raw: str) -> Path:
-    """Resolve paths referenced in config.json: absolute, .truegauge-relative, state-relative, or repo-relative."""
+    """Resolve paths referenced in config.json: absolute, .redpen-relative, state-relative, or repo-relative."""
     p = Path(raw).expanduser()
     if p.is_absolute():
         return p
-    if raw.startswith(".truegauge/"):
-        return (state_dir / raw[len(".truegauge/") :]).resolve()
+    if raw.startswith(".redpen/"):
+        return (state_dir / raw[len(".redpen/") :]).resolve()
     cand_state = (state_dir / raw).resolve()
     if cand_state.exists():
         return cand_state
@@ -256,6 +256,80 @@ def resolve_cli_input_path(target_repo: Path, state_dir: Path, raw: str) -> Path
 def packet_private_dir(state_dir: Path, packet_id: str) -> Path:
     """Private answer-key storage strictly inside external state_dir (never inside blind --out-dir or sandbox)."""
     return state_dir / "packets" / packet_id
+
+
+def write_packet_index(
+    state_dir: Path,
+    packet_id: str,
+    *,
+    packet_type: str,
+    out_dir: Path,
+    item_count: int,
+    shard_count: int,
+    extra: dict[str, Any] | None = None,
+) -> Path:
+    """Record non-secret packet tracking metadata in state_dir/packets/<id>/packet_index.json for status routing."""
+    payload: dict[str, Any] = {
+        "schema_version": "1.0",
+        "packet_id": packet_id,
+        "packet_type": packet_type,
+        "created_at": utc_now_iso(),
+        "out_dir": str(out_dir.expanduser().resolve()),
+        "item_count": int(item_count),
+        "shard_count": int(shard_count),
+    }
+    if extra:
+        payload.update(extra)
+    idx_path = packet_private_dir(state_dir, packet_id) / "packet_index.json"
+    write_json(idx_path, payload)
+    return idx_path
+
+
+def resolve_packet_id(packet_dir: Path) -> str:
+    """Extract packet_id from packet_ref.json inside packet_dir, blind/, or blind_checklist/."""
+    for ref_cand in (
+        packet_dir / "packet_ref.json",
+        packet_dir / "blind" / "packet_ref.json",
+        packet_dir / "blind_checklist" / "packet_ref.json",
+    ):
+        if ref_cand.is_file():
+            try:
+                ref = json.loads(ref_cand.read_text(encoding="utf-8"))
+                pid = str(ref.get("packet_id") or "").strip()
+                if pid:
+                    return pid
+            except Exception:
+                pass
+    return ""
+
+
+def mark_packet_imported(
+    state_dir: Path,
+    packet_dir: Path,
+    *,
+    packet_type: str,
+    run_id: str,
+    complete: bool = True,
+) -> Path | None:
+    """Stamp state_dir/packets/<id>/imported.json so `status` knows whether an exported packet is finished."""
+    pid = resolve_packet_id(packet_dir)
+    if not pid:
+        return None
+    priv_dir = packet_private_dir(state_dir, pid)
+    if not priv_dir.is_dir():
+        return None
+    imp_path = priv_dir / "imported.json"
+    write_json(
+        imp_path,
+        {
+            "packet_id": pid,
+            "packet_type": packet_type,
+            "run_id": run_id,
+            "imported_at": utc_now_iso(),
+            "complete": bool(complete),
+        },
+    )
+    return imp_path
 
 
 def resolve_packet_key_file(state_dir: Path, packet_dir: Path, filename: str) -> Path:
@@ -288,8 +362,8 @@ def load_config(target_repo: Path, *, config_path: Path | None = None) -> dict[s
     cfg_path = state_dir / "config.json"
     if not cfg_path.is_file():
         raise FileNotFoundError(
-            f"TrueGauge config not found in {target_repo}/.truegauge/ or sidecar profiles. "
-            "Run `truegauge.py --target <repo> init` first."
+            f"RedPen config not found in {target_repo}/.redpen/ or sidecar profiles. "
+            "Run `redpen.py --target <repo> init` first."
         )
     cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
     gov = dict(DEFAULT_GOVERNANCE)
@@ -297,7 +371,7 @@ def load_config(target_repo: Path, *, config_path: Path | None = None) -> dict[s
     cfg["governance"] = gov
     cfg["_state_dir"] = str(state_dir)
     cfg["_config_path"] = str(cfg_path)
-    cfg["_storage_mode"] = "in_repo" if state_dir == (target_repo.expanduser().resolve() / ".truegauge") else "sidecar"
+    cfg["_storage_mode"] = "in_repo" if state_dir == (target_repo.expanduser().resolve() / ".redpen") else "sidecar"
     return cfg
 
 
