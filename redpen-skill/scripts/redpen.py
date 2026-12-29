@@ -15,7 +15,13 @@ _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
-from anchor_diff import extract_human_diff, record_human_edits, summarize_human_edits  # noqa: E402
+from anchor_diff import (  # noqa: E402
+    extract_human_diff,
+    record_human_edits,
+    record_human_surplus,
+    summarize_human_edits,
+    summarize_human_surplus,
+)
 from budget import check_budget  # noqa: E402
 from calibrator import (  # noqa: E402
     export_audit_packets,
@@ -759,6 +765,24 @@ def cmd_anchor_diff(args: argparse.Namespace) -> int:
         rubric = load_rubric(target, cfg)
         _print_json(summarize_human_edits(ledger_path, rubric_item_map(rubric)))
         return 0
+    surplus_path = state_dir / "anchors" / "human_surplus.jsonl"
+    if args.ad_cmd == "surplus-record":
+        missed_ex = json.loads(args.missed_json) if getattr(args, "missed_json", "") else []
+        _print_json(
+            record_human_surplus(
+                surplus_path,
+                run_id=args.run_id,
+                human_found=args.human_found,
+                machine_found=args.machine_found,
+                overlap_found=args.overlap_found,
+                missed_examples=missed_ex,
+                note=args.note or "",
+            )
+        )
+        return 0
+    if args.ad_cmd == "surplus-summary":
+        _print_json(summarize_human_surplus(surplus_path))
+        return 0
     return 1
 
 
@@ -1180,15 +1204,16 @@ def cmd_audit_export(args: argparse.Namespace) -> int:
             "skill_triggered": t_arm.get("skill_triggered") if isinstance(t_arm, dict) else None,
             "ref_reads_count": len(t_arm["ref_reads"]) if isinstance(t_arm, dict) and isinstance(t_arm.get("ref_reads"), list) else None,
         }
-        items.append(
-            {
-                "case_id": cid,
-                "source_sha256": src_hash,
-                "genre": str(meta.get("genre") or "document"),
-                "text": txt,
-                "source_brief": (str(meta.get("user_prompt", "")) + "\n" + str(meta.get("dirty_brief", ""))).strip(),
-            }
-        )
+        item_row = {
+            "case_id": cid,
+            "source_sha256": src_hash,
+            "genre": str(meta.get("genre") or "document"),
+            "text": txt,
+            "source_brief": (str(meta.get("user_prompt", "")) + "\n" + str(meta.get("dirty_brief", ""))).strip(),
+        }
+        if meta.get("incoming_context"):
+            item_row["incoming_context"] = str(meta["incoming_context"])
+        items.append(item_row)
     if not items:
         raise ValueError(f"No drafts found for arm '{args.arm}' in {drafts_path} (missing in: {', '.join(missing_arm[:10])})")
     if is_sb_bound:
@@ -1686,6 +1711,18 @@ def build_parser() -> argparse.ArgumentParser:
 
     pa_sum = asub.add_parser("summarize")
     pa_sum.set_defaults(func=cmd_anchor_diff)
+
+    pa_sr = asub.add_parser("surplus-record", help="Record human-surplus findings (issues human caught that strict reviewer missed)")
+    pa_sr.add_argument("--run-id", required=True)
+    pa_sr.add_argument("--human-found", type=int, required=True)
+    pa_sr.add_argument("--machine-found", type=int, required=True)
+    pa_sr.add_argument("--overlap-found", type=int, required=True)
+    pa_sr.add_argument("--missed-json", default="")
+    pa_sr.add_argument("--note", default="")
+    pa_sr.set_defaults(func=cmd_anchor_diff)
+
+    pa_ss = asub.add_parser("surplus-summary", help="Summarize human-surplus findings trend across rounds")
+    pa_ss.set_defaults(func=cmd_anchor_diff)
 
     p_rc = sub.add_parser("reconstruct", help="Host-native sharded extract, per-case draft, AB/BA, Paired Turing & Gold-vs-Gold packets")
     rsub = p_rc.add_subparsers(dest="rec_cmd", required=True)

@@ -449,11 +449,34 @@ def score_calibration(
     dim_fp: Counter[str] = Counter()
 
     min_recall = float(gov["calibration_min_recall"])
+    min_hard_miss_recall = float(gov.get("calibration_min_hard_miss_recall", 0.70))
     max_fpr = float(gov["calibration_max_fpr"])
+    max_clean_redpen_churn = float(gov.get("calibration_max_clean_redpen_churn", 0.08))
     min_coverage = float(gov.get("calibration_min_coverage", 0.95))
     min_rubric_match = float(gov.get("calibration_min_rubric_match", 0.50))
     allow_clean_p0 = bool(gov["calibration_allow_clean_p0"])
     pv_map = policy_violations_by_reviewer or {}
+
+    def _matches_hard_miss_redpen(rec: dict[str, Any], exp_item: dict[str, Any]) -> bool:
+        edits = rec.get("redpen_edits") or []
+        if not isinstance(edits, list) or not edits:
+            return False
+        exp_cats = {str(c).strip().lower() for c in (exp_item.get("expected_edit_categories") or []) if str(c).strip()}
+        exp_kws = [str(k).strip().lower() for k in (exp_item.get("expected_edit_keywords") or []) if str(k).strip()]
+        exp_ops = {str(o).strip().upper() for o in (exp_item.get("expected_edit_ops") or []) if str(o).strip()}
+        for ed in edits:
+            if not isinstance(ed, dict):
+                continue
+            blob = " ".join(
+                str(ed.get(k) or "") for k in ("quote", "replacement", "reason", "reason_category")
+            ).lower()
+            op_ok = (not exp_ops) or (str(ed.get("op") or "").upper() in exp_ops)
+            cat_ok = (not exp_cats) or (str(ed.get("reason_category") or "").lower() in exp_cats)
+            kw_ok = (not exp_kws) or any(kw in blob for kw in exp_kws)
+            # Hit if operation matches AND either category or concrete keyword overlaps (or both unspecified)
+            if op_ok and ((exp_cats and cat_ok) or (exp_kws and kw_ok) or (not exp_cats and not exp_kws)):
+                return True
+        return False
 
     _TIER_DEFAULT_WEIGHTS = {"high": 1.0, "medium": 0.6, "low": 0.25}
     _FINE_LEN_ORDER = ("ultra_short", "short", "medium", "long", "extra_long")
@@ -486,6 +509,10 @@ def score_calibration(
     for rev, rlist in sorted(by_reviewer.items()):
         tp = fn = fp = tn = clean_p0_cases = known_slip_hits = 0
         errata_tp = errata_fn = 0
+        hard_miss_tp = hard_miss_fn = 0
+        hard_miss_missed_cases: list[str] = []
+        clean_high_churn_vals: list[float] = []
+        clean_redpen_active = False
         weighted_fp_sum = 0.0
         weighted_clean_total = 0.0
         tier_buckets: dict[str, dict[str, Any]] = {}
@@ -500,8 +527,10 @@ def score_calibration(
             if cid not in gt:
                 continue
             exp = gt[cid]
+            src_kind = str(exp.get("source_kind") or "real_clean").strip().lower()
+            is_human_miss = src_kind == "human_miss"
             is_defect = exp["expected_verdict"] in ("FAIL", "CONDITIONAL_PASS")
-            is_errata = exp.get("source_kind") == "official_errata"
+            is_errata = src_kind == "official_errata"
             tier = str(exp.get("quality_tier") or "high").strip().lower()
             if tier not in _TIER_DEFAULT_WEIGHTS:
                 tier = "high"
@@ -525,7 +554,19 @@ def score_calibration(
                 eff_p01 = real_p01
                 pred_defect = r["verdict"] in ("FAIL", "CONDITIONAL_PASS")
 
-            if is_defect and pred_defect:
+            if is_human_miss:
+                # Dual-track hit: either rejection finding OR matching surgical Red-Pen edit catches the human-spotted flaw!
+                redpen_hit = _matches_hard_miss_redpen(r, exp)
+                caught = pred_defect or redpen_hit
+                if caught:
+                    hard_miss_tp += 1
+                    tp += 1
+                else:
+                    hard_miss_fn += 1
+                    fn += 1
+                    hard_miss_missed_cases.append(cid)
+                    missed_cases.append(cid)
+            elif is_defect and pred_defect:
                 tp += 1
                 if is_errata:
                     errata_tp += 1
@@ -536,6 +577,14 @@ def score_calibration(
                 missed_cases.append(cid)
             elif not is_defect:
                 weighted_clean_total += weight
+                if tier == "high":
+                    if "redpen_edits" in r or r.get("redpen_churn_ratio") is not None:
+                        clean_redpen_active = True
+                        ch_val = r.get("redpen_churn_ratio")
+                        if isinstance(ch_val, (int, float)) and not isinstance(ch_val, bool) and math.isfinite(float(ch_val)):
+                            clean_high_churn_vals.append(float(ch_val))
+                        else:
+                            clean_high_churn_vals.append(0.0)
                 fb = _infer_fine_len(exp)
                 tb = tier_buckets.setdefault(
                     tier, {"count": 0, "weight": weight, "fp": 0, "tn": 0, "p0_cases": 0, "dr_vals": []}
@@ -630,6 +679,13 @@ def score_calibration(
         coverage = round(total_evaluated / max(1, len(gt)), 4)
         recall: float | None = round(tp / pos_n, 4) if pos_n else None
         errata_recall = round(errata_tp / (errata_tp + errata_fn), 4) if (errata_tp + errata_fn) else None
+        hard_miss_n = hard_miss_tp + hard_miss_fn
+        hard_human_miss_recall = round(hard_miss_tp / hard_miss_n, 4) if hard_miss_n else None
+        clean_redpen_churn_rate = (
+            round(sum(clean_high_churn_vals) / len(clean_high_churn_vals), 4)
+            if (clean_redpen_active and clean_high_churn_vals)
+            else None
+        )
         fpr: float | None = round(fp / neg_n, 4) if neg_n else None
         weighted_fpr: float | None = round(weighted_fp_sum / weighted_clean_total, 4) if weighted_clean_total > 0 else None
 
@@ -716,6 +772,16 @@ def score_calibration(
             gate_failure_reasons.append("NO_DEFECT_CASES_EVALUATED: split lacks defect/errata cases required to prove recall")
         elif recall is not None and recall < min_recall:
             gate_failure_reasons.append(f"LOW_RECALL: {recall:.1%} < {min_recall:.1%}")
+        if hard_miss_n > 0 and hard_human_miss_recall is not None and hard_human_miss_recall < min_hard_miss_recall:
+            gate_failure_reasons.append(
+                f"LOW_HARD_HUMAN_MISS_RECALL: {hard_human_miss_recall:.1%} < {min_hard_miss_recall:.1%} "
+                f"(caught {hard_miss_tp}/{hard_miss_n} human-spotted subtle flaws; silent reviewers are demoted)"
+            )
+        if clean_redpen_churn_rate is not None and clean_redpen_churn_rate > max_clean_redpen_churn:
+            gate_failure_reasons.append(
+                f"HIGH_CLEAN_REDPEN_CHURN: high-tier clean surgical edit churn {clean_redpen_churn_rate:.1%} > {max_clean_redpen_churn:.1%} "
+                "(over-editing unmodified authoritative originals)"
+            )
         valid_dims_all = {str(v.get("dimension") or "").strip() for v in rubric_map.values() if v.get("dimension")}
         gt_unlabeled_defects = 0
         for exp_it in gt.values():
@@ -762,6 +828,11 @@ def score_calibration(
             "defect_recall": recall,
             "defect_recall_ci95": wilson_ci_95(tp, pos_n),
             "errata_recall": errata_recall,
+            "hard_human_miss_recall": hard_human_miss_recall,
+            "hard_miss_tp": hard_miss_tp,
+            "hard_miss_fn": hard_miss_fn,
+            "hard_miss_missed_cases": hard_miss_missed_cases,
+            "clean_redpen_churn_rate": clean_redpen_churn_rate,
             "clean_control_fpr": fpr,
             "clean_control_fpr_ci95": wilson_ci_95(fp, neg_n),
             "weighted_clean_fpr": weighted_fpr,

@@ -61,7 +61,7 @@ _TURING_META_LINE_RE = re.compile(
     re.I,
 )
 _TURING_FOOTER_RE = re.compile(
-    r"^(?:Attachments?\s*[:：]|CC\s*[:：]|Distribution\s*[:：]|Printed\s+on\s*[:：]|End\s+of\s+Document)",
+    r"^(?:Attachments?\s*[:：]|CC\s*[:：]|Distribution\s*[:：]|Printed\s+on\s*[:：]|End\s+of\s+Document|正文及附件\s*[:：])",
     re.I,
 )
 _TURING_ZH_SHELL_LINE_RE = re.compile(
@@ -70,18 +70,21 @@ _TURING_ZH_SHELL_LINE_RE = re.compile(
     r"名[\s\u3000]*称\s*[:：]|索[\s\u3000]*引[\s\u3000]*号\s*[:：]?|分[\s\u3000]*类\s*[:：]|文[\s\u3000]*号\s*[:：]|主[\s\u3000]*题[\s\u3000]*词\s*[:：]|统一编号\s*[:：]|"
     r"标[\s\u2002\u2003\u3000]*题\s*[:：]|有[\s\u2002\u2003\u3000]*效[\s\u2002\u2003\u3000]*性\s*[:：]?|有效期说明\s*[:：]?|"
     r"政策法规$|其他文件（元数据）$|[A-Za-z0-9]{10,}/20\d{2}-\d+$|[^\n]{1,12}_[^\n]{1,12}_[^\n]{1,12}$|"
-    r"联系人\s*[:：]|联系电话\s*[:：]|附件\s*[:：]|初审\s*[:：]|复审\s*[:：]|终审\s*[:：]|责任编辑\s*[:：]|编辑\s*[:：]|责编\s*[:：]|校对\s*[:：]|"
+    r"附件\s*[:：]|初审\s*[:：]|复审\s*[:：]|终审\s*[:：]|责任编辑\s*[:：]|编辑\s*[:：]|责编\s*[:：]|校对\s*[:：]|"
     r"来源\s*[:：]|发布时间\s*[:：]|发布日期\s*[:：]|(?:关注|扫码关注|欢迎关注).*微信公众号|手机查看$|"
+    r"【\s*打印\s*】|我的收藏(?:\s+收藏)?$|【\s*字体\s*[:：][^】]*】|大\s*/?\s*中\s*/?\s*小$|[大中小]$|"
+    r"[^\n]{2,36}(?:人民政府|办公厅|办公室|委员会|发展改革委|国资委|厅|局|部|委|署|司|院|办)文件$|"
     r"热点推荐$|相关文章$|延伸阅读$|记者\s*[:：]|新闻发布会实录|中国政府网\|?|无障碍浏览\|?|站内搜索|站群搜索|网站首页|"
     r"政府信息公开$|办事服务$|财政改革$|专题专栏$|.*政府门户网站$|.*网站$|.*\|$|"
     r"20\d{2}$|\d{1,2}/\d{1,2}$|\d{1,2}:\d{2}$)"
 )
 _TURING_ZH_BANJI_STOP_RE = re.compile(
-    r"^(?:抄送[:：]|分送[:：]|初审[:：]|复审[:：]|终审[:：]|责任编辑[:：]|编辑[:：]|相关文章$|热点推荐$|.*年\d{1,2}月\d{1,2}日印发$)"
+    r"^(?:抄送[:：]|分送[:：]|初审[:：]|复审[:：]|终审[:：]|责任编辑[:：]|编辑[:：]|相关文章$|热点推荐$|图解$|部门解读$|媒体解读$|政策解读$|正文及附件[:：]|.*年\d{1,2}月\d{1,2}日印发$)"
 )
 _TURING_ZH_DOCNO_RE = re.compile(r"^[^\s]{1,14}〔20\d{2}〕\d+号$")
 _CARRIER_ARTIFACT_RE = re.compile(
     r"(?:markdown|```|\*\*|__|\bhtml\b|web\s*chrome|navigation\s*bar|footer\s*artifact|breadcrumb|"
+    r"red-?head(?:er)?|红头|我的收藏|【打印】|正文及附件|大/中/小|"
     r"格式标记|网页外壳|网页导航|排版外壳|排版格式|星号加粗|版记残片|文末版记|落款日期|文号格式|"
     r"发布会进程|发布会实录|发言人实录|新闻发布稿|新闻发布笔法|现场实录|记者提问|具名发言人|"
     r"责任编辑|责编|收稿日期|基金项目|页眉|页脚|版权声明|DOI\s*格式)",
@@ -762,7 +765,7 @@ def export_extract_packet(
 - Reverse-engineer each document into structure-free, messy factual working notes so a writer can reconstruct it from scratch without seeing the original:
   1. Preserve every real number, date, entity name, constraint, and core objective across the entire document.
   2. Never copy headings, section order, or polished phrasing from the original — scramble bullet order into plain fragmented notes.
-  3. Provide one natural one-sentence drafting instruction (`user_prompt`) and list key verifiable facts/numbers in `must_preserve_facts`.
+  3. Provide one natural one-sentence drafting instruction (`user_prompt`), list key verifiable facts/numbers in `must_preserve_facts`, and — whenever the document replies to, forwards, or acts on an incoming request/letter (e.g. `批复`, `复函`, `转发通知`, `整改报告`) — summarize what the recipient ALREADY sent/knows in `incoming_context` (empty string `""` if standalone) so reviewers can objectively spot redundant restatement.
 - **Output**: Write a valid JSON array to `extracted_briefs_XX.json` (or print ONLY the JSON array directly if read-only):
 
 ```json
@@ -770,6 +773,7 @@ def export_extract_packet(
   {{
     "case_id": "REC_01",
     "user_prompt": "One natural drafting instruction",
+    "incoming_context": "Optional summary of incoming request/facts the recipient already knows (or empty string)",
     "dirty_brief": "Scrambled raw factual notes",
     "must_preserve_facts": ["key fact or number 1", "key fact or number 2"]
   }}
@@ -811,19 +815,20 @@ def import_extracted_briefs(
                 continue
             seen.add(cid)
             m = meta_map[cid]
-            items.append(
-                {
-                    "case_id": cid,
-                    "genre": m["genre"],
-                    "source_file": m["source_file"],
-                    "source_sha256": m.get("source_sha256"),
-                    "user_prompt": str(row.get("user_prompt") or f"Draft a {m['genre']} from these notes:"),
-                    "dirty_brief": str(row["dirty_brief"]),
-                    "must_preserve_facts": list(row.get("must_preserve_facts") or []),
-                    "reference_chars": int(m["reference_chars"]),
-                    "truncated": bool(m.get("truncated", False)),
-                }
-            )
+            doc_rec = {
+                "case_id": cid,
+                "genre": m["genre"],
+                "source_file": m["source_file"],
+                "source_sha256": m.get("source_sha256"),
+                "user_prompt": str(row.get("user_prompt") or f"Draft a {m['genre']} from these notes:"),
+                "dirty_brief": str(row["dirty_brief"]),
+                "must_preserve_facts": list(row.get("must_preserve_facts") or []),
+                "reference_chars": int(m["reference_chars"]),
+                "truncated": bool(m.get("truncated", False)),
+            }
+            if str(row.get("incoming_context") or "").strip():
+                doc_rec["incoming_context"] = str(row["incoming_context"]).strip()
+            items.append(doc_rec)
     items.sort(key=lambda x: x["case_id"])
     dataset = {
         "schema_version": "1.0",
@@ -864,6 +869,8 @@ def export_draft_packet(*, dataset_path: Path, out_dir: Path, state_dir: Path | 
             "user_prompt": d.get("user_prompt") or "",
             "dirty_brief": d.get("dirty_brief") or "",
         }
+        if d.get("incoming_context"):
+            entry["incoming_context"] = str(d["incoming_context"])
         briefs.append(entry)
         cf = cases_dir / f"{d['case_id']}.json"
         write_json(cf, entry)
@@ -1809,10 +1816,14 @@ def export_turing_blind_packet(
 def _score_turing_sources(
     key_map: dict[str, dict[str, Any]],
     sources: list[tuple[str, str, Path]],
+    *,
+    domain: str = "",
 ) -> dict[str, Any]:
     grouped = group_verdict_sources(sources)
     consistent = busted = fooled = unsure = 0
+    carrier_contaminated_pairs = 0
     scores_by_case: dict[str, list[float]] = defaultdict(list)
+    clean_scores_by_case: dict[str, list[float]] = defaultdict(list)
     verdicts: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
     judge_ids: list[str] = []
@@ -1890,7 +1901,20 @@ def _score_turing_sources(
             else:
                 unsure += 1
                 sc = 0.5
+            clue_ab = (entry.get("AB") or {}).get("clue", "")
+            clue_ba = (entry.get("BA") or {}).get("clue", "")
+            cat_ab = (entry.get("AB") or {}).get("clue_category", "")
+            cat_ba = (entry.get("BA") or {}).get("clue_category", "")
+            car_ab_raw = bool((entry.get("AB") or {}).get("is_carrier_artifact", False))
+            car_ba_raw = bool((entry.get("BA") or {}).get("is_carrier_artifact", False))
+            _, car_ab = _classify_turing_clue(clue_ab, cat_ab, is_carrier=car_ab_raw, domain=domain)
+            _, car_ba = _classify_turing_clue(clue_ba, cat_ba, is_carrier=car_ba_raw, domain=domain)
+            pair_contaminated = car_ab or car_ba
             scores_by_case[cid].append(sc)
+            if pair_contaminated:
+                carrier_contaminated_pairs += 1
+            else:
+                clean_scores_by_case[cid].append(sc)
             verdicts.append(
                 {
                     "case_id": cid,
@@ -1900,34 +1924,45 @@ def _score_turing_sources(
                     "ab": ab,
                     "ba": ba,
                     "resolved": res,
-                    "clue_ab": (entry.get("AB") or {}).get("clue", ""),
-                    "clue_ba": (entry.get("BA") or {}).get("clue", ""),
-                    "category_ab": (entry.get("AB") or {}).get("clue_category", ""),
-                    "category_ba": (entry.get("BA") or {}).get("clue_category", ""),
-                    "is_carrier_ab": (entry.get("AB") or {}).get("is_carrier_artifact", False),
-                    "is_carrier_ba": (entry.get("BA") or {}).get("is_carrier_artifact", False),
+                    "clue_ab": clue_ab,
+                    "clue_ba": clue_ba,
+                    "category_ab": cat_ab,
+                    "category_ba": cat_ba,
+                    "is_carrier_ab": car_ab,
+                    "is_carrier_ba": car_ba,
+                    "carrier_contaminated": pair_contaminated,
                 }
             )
 
     # Cluster-average by unique case_id so multi-judge bootstrap CI never suffers K*M pseudo-replication
     case_means = [sum(vals) / len(vals) for _, vals in sorted(scores_by_case.items())]
+    clean_case_means = [sum(vals) / len(vals) for _, vals in sorted(clean_scores_by_case.items())]
     n_evals = fooled + busted + unsure
+    clean_evals = max(0, n_evals - carrier_contaminated_pairs)
     n_cases = len(case_means)
-    fool_rate = round(sum(case_means) / n_cases, 4) if n_cases else 0.0
-    ci_lo, ci_hi = paired_bootstrap_win_ci(case_means) if n_cases else [0.0, 0.0]
+    clean_n_cases = len(clean_case_means)
+    raw_fool_rate = round(sum(case_means) / n_cases, 4) if n_cases else 0.0
+    clean_fool_rate = round(sum(clean_case_means) / clean_n_cases, 4) if clean_n_cases else None
+    eff_fool_rate = clean_fool_rate if clean_fool_rate is not None else raw_fool_rate
+    ci_lo, ci_hi = paired_bootstrap_win_ci(clean_case_means if clean_n_cases else case_means) if (clean_n_cases or n_cases) else [0.0, 0.0]
     expected_evals = len(expected_cids) * max(1, len(grouped))
     return {
         "judges": judge_ids,
         "unique_cases": n_cases,
+        "clean_unique_cases": clean_n_cases,
         "evaluated_pairs": n_evals,
+        "clean_evaluated_pairs": clean_evals,
+        "carrier_contaminated_pairs": carrier_contaminated_pairs,
         "expected_judge_pairs": expected_evals,
         "coverage_rate": round(n_evals / max(1, expected_evals), 4),
         "skill_fooled_judge": fooled,
         "judge_spotted_ai": busted,
         "indistinguishable": unsure,
-        "turing_fool_rate": fool_rate,
+        "turing_fool_rate": eff_fool_rate,
+        "raw_turing_fool_rate": raw_fool_rate,
+        "clean_turing_fool_rate": clean_fool_rate,
         "turing_fool_ci95": [ci_lo, ci_hi],
-        "judge_ai_detection_rate": round(1.0 - fool_rate, 4) if n_cases else None,
+        "judge_ai_detection_rate": round(1.0 - eff_fool_rate, 4) if (clean_n_cases or n_cases) else None,
         "swap_consistency": round(consistent / n_evals, 4) if n_evals else 0.0,
         "errors": errors,
         "per_case_verdicts": verdicts,
@@ -2041,10 +2076,10 @@ def import_turing_verdicts(
             except Exception:
                 pass
 
-    prim_stats = _score_turing_sources(key_map, verdict_sources)
+    prim_stats = _score_turing_sources(key_map, verdict_sources, domain=dom)
     shadow_stats = None
     if shadow_sources:
-        sh = _score_turing_sources(key_map, shadow_sources)
+        sh = _score_turing_sources(key_map, shadow_sources, domain=dom)
         delta = round(prim_stats["turing_fool_rate"] - sh["turing_fool_rate"], 4)
         shadow_stats = {
             **sh,
@@ -2213,6 +2248,9 @@ def import_turing_verdicts(
         "length_guard": lguard,
         "north_star": {
             "turing_fool_rate": prim_stats["turing_fool_rate"],
+            "raw_turing_fool_rate": prim_stats.get("raw_turing_fool_rate"),
+            "clean_turing_fool_rate": prim_stats.get("clean_turing_fool_rate"),
+            "carrier_contaminated_pairs": prim_stats.get("carrier_contaminated_pairs", 0),
             "turing_target": 0.50,
             "avg_length_ratio_vs_gold": avg_lr,
             "length_status": lguard["status"],
@@ -2808,15 +2846,18 @@ def export_ab_blind_packet(
         ):
             first_d = da_s if a_slot == "A" else db_s
             second_d = db_s if a_slot == "A" else da_s
+            pub_ab: dict[str, Any] = {
+                "genre": d.get("genre") or "document",
+                "user_prompt": d.get("user_prompt") or "",
+                "dirty_brief": d.get("dirty_brief") or "",
+                "draft_a": first_d,
+                "draft_b": second_d,
+            }
+            if d.get("incoming_context"):
+                pub_ab["incoming_context"] = str(d["incoming_context"])
             target_list.append(
                 (
-                    {
-                        "genre": d.get("genre") or "document",
-                        "user_prompt": d.get("user_prompt") or "",
-                        "dirty_brief": d.get("dirty_brief") or "",
-                        "draft_a": first_d,
-                        "draft_b": second_d,
-                    },
+                    pub_ab,
                     {
                         "case_id": cid,
                         "source_sha256": str(d.get("source_sha256") or "") or canonical_text_hash(str(d.get("dirty_brief") or "")),

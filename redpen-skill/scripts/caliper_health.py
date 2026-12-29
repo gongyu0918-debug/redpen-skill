@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from anchor_diff import summarize_human_surplus
 from calibrator import evaluate_active_certifications
 from common import run_timestamp_key, utc_now_iso, write_json
 from corpus_conveyor import summarize_conveyor
@@ -86,6 +87,8 @@ def build_caliper_health_report(
                     "defect_recall": st.get("defect_recall"),
                     "defect_localization_recall": st.get("defect_localization_recall"),
                     "errata_recall": st.get("errata_recall"),
+                    "hard_human_miss_recall": st.get("hard_human_miss_recall"),
+                    "clean_redpen_churn_rate": st.get("clean_redpen_churn_rate"),
                     "weighted_clean_fpr": st.get("weighted_clean_fpr", st.get("clean_control_fpr")),
                     "raw_clean_fpr": st.get("clean_control_fpr"),
                     "high_tier_fpr": st.get("high_tier_fpr"),
@@ -169,6 +172,8 @@ def build_caliper_health_report(
                 "defect_recall": reg.get("defect_recall"),
                 "defect_localization_recall": reg.get("defect_localization_recall"),
                 "errata_recall": reg.get("errata_recall") if reg.get("errata_recall") is not None else (c or {}).get("errata_recall"),
+                "hard_human_miss_recall": reg.get("hard_human_miss_recall") if reg.get("hard_human_miss_recall") is not None else (c or {}).get("hard_human_miss_recall"),
+                "clean_redpen_churn_rate": reg.get("clean_redpen_churn_rate") if reg.get("clean_redpen_churn_rate") is not None else (c or {}).get("clean_redpen_churn_rate"),
                 "weighted_clean_fpr": reg.get("weighted_clean_fpr"),
                 "high_tier_fpr": reg.get("high_tier_fpr") if reg.get("high_tier_fpr") is not None else (c or {}).get("high_tier_fpr"),
                 "high_tier_p0": reg.get("high_tier_p0_cases"),
@@ -211,6 +216,7 @@ def build_caliper_health_report(
             )
 
     gvg_rows = list(latest_gvg.values())
+    human_surplus_sum = summarize_human_surplus(state_dir / "anchors" / "human_surplus.jsonl")
     report = {
         "generated_at": utc_now_iso(),
         "active_rubric_version": rubric_version or None,
@@ -218,6 +224,7 @@ def build_caliper_health_report(
         "calipers": rows,
         "historical_unregistered_calipers": historical_rows,
         "turing_gold_vs_gold": gvg_rows,
+        "human_surplus": human_surplus_sum,
         "certified_count": sum(1 for r in rows if r["status"] == "CERTIFIED"),
         "demoted_count": sum(1 for r in rows if r["status"] != "CERTIFIED"),
     }
@@ -230,10 +237,10 @@ def build_caliper_health_report(
         f"- Conveyor corpus total: `{conveyor_sum['total_docs']}` docs (`sealed={conveyor_sum['by_pool']['sealed']}` / `eval={conveyor_sum['by_pool']['eval']}` / `calibrate={conveyor_sum['by_pool']['calibrate']}` / `retired={conveyor_sum['by_pool']['retired']}`)",
         f"- Quality tier breakdown: `high(1.0)={conveyor_sum['by_quality_tier']['high']}` / `medium(0.6)={conveyor_sum['by_quality_tier']['medium']}` / `low(0.25)={conveyor_sum['by_quality_tier']['low']}`",
         "",
-        "## 1. Review Calipers (Weighted FPR, Defect Recall & Active Eligibility)",
+        "## 1. Review Calipers (Weighted FPR, Easy/Hard-Miss Recall, RedPen Churn & Eligibility)",
         "",
-        "| Caliper | Status | Rubric | Coverage | Defect Recall | Errata Recall | Weighted FPR | High-Tier FPR / P0 | Monotonic | Run ID |",
-        "|---|---|---|---:|---:|---:|---:|---:|---|---|",
+        "| Caliper | Status | Rubric | Coverage | Defect Recall | Errata Recall | Hard-Miss Recall | Clean RedPen Churn | Weighted FPR | High-Tier FPR / P0 | Run ID |",
+        "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---|",
     ]
     for r in rows:
         h_fpr = r.get("high_tier_fpr")
@@ -241,9 +248,9 @@ def build_caliper_health_report(
         fmt_pct = lambda v: f"{v*100:.1f}%" if isinstance(v, (int, float)) else "—"
         md_lines.append(
             f"| `{r['caliper']}` | **{r['status']}** | `{r.get('rubric_version') or '—'}` | {fmt_pct(r.get('coverage_rate'))} "
-            f"| {fmt_pct(r['defect_recall'])} | {fmt_pct(r['errata_recall'])} "
-            f"| {fmt_pct(r['weighted_clean_fpr'])} | {fmt_pct(h_fpr)} / {h_p0 if h_p0 is not None else '—'} "
-            f"| {r['tier_monotonicity_ok'] if r['tier_monotonicity_ok'] is not None else '—'} | `{r['run_id']}` |"
+            f"| {fmt_pct(r['defect_recall'])} | {fmt_pct(r['errata_recall'])} | {fmt_pct(r.get('hard_human_miss_recall'))} "
+            f"| {fmt_pct(r.get('clean_redpen_churn_rate'))} | {fmt_pct(r['weighted_clean_fpr'])} "
+            f"| {fmt_pct(h_fpr)} / {h_p0 if h_p0 is not None else '—'} | `{r['run_id']}` |"
         )
     if historical_rows:
         md_lines += [
@@ -300,6 +307,15 @@ def build_caliper_health_report(
                 f"| `{r['caliper']}` | {_fmt_lb('ultra_short')} | {_fmt_lb('short')} | {_fmt_lb('medium')} "
                 f"| {_fmt_lb('long')} | {_fmt_lb('extra_long')} | {alarm_s} |"
             )
+
+    if human_surplus_sum.get("total_rounds", 0) > 0:
+        hs_lat = human_surplus_sum["latest"]
+        md_lines += [
+            "",
+            "## 4. Human Surplus Findings Trend (Issues Human Caught That Strict Reviewer Missed; Target -> 0)",
+            "",
+            f"- Recorded rounds: `{human_surplus_sum['total_rounds']}` | Trend: **`{human_surplus_sum['trend']}`** | Avg surplus: `{human_surplus_sum['avg_human_surplus']}` | Latest (`{hs_lat['run_id']}`): human=`{hs_lat['human_found']}`, machine overlap=`{hs_lat['overlap_found']}`, **surplus=`{hs_lat['human_surplus_findings']}`** (capture=`{hs_lat['machine_capture_of_human_rate']*100:.1f}%`)",
+        ]
 
     md_text = "\n".join(md_lines) + "\n"
     report["markdown"] = md_text

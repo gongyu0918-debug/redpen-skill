@@ -40,13 +40,15 @@ from ledger import NON_REAL_CARRIERS, SEVERITY_RANK, score_calibration, validate
 
 _WEB_CHROME_RE = re.compile(
     r"^(?:Published\s*:|Updated\s*:|Last\s+Updated\s*:|Share\s+this|Print\s+page|Skip\s+to\s+main\s+content|Breadcrumb\s*:|>\s*\S|"
-    r"发布时间\s*[:：]|发布日期\s*[:：]|文章来源\s*[:：]|来源\s*[:：]|打印本页|关闭窗口|分享到|字体\s*[:：]|大\s*中\s*小$|"
+    r"发布时间\s*[:：]|发布日期\s*[:：]|印发日期\s*[:：]|文章来源\s*[:：]|来源\s*[:：]|打印本页|【\s*打印\s*】|关闭窗口|分享到|"
+    r"我的收藏(?:\s+收藏)?$|字体\s*[:：]|【\s*字体\s*[:：][^】]*】|大\s*/?\s*中\s*/?\s*小$|[大中小]$|"
     r"无障碍浏览|网站首页|您当前(?:所在)?位置|位置\s*[:：]\s*首页)",
     re.I,
 )
 _FOOTER_STOP_RE = re.compile(
     r"^(?:Related\s+Articles$|All\s+Rights\s+Reserved|Privacy\s+Policy|Terms\s+of\s+Service|"
     r"相关文章\s*[:：]?$|热点推荐\s*[:：]?$|延伸阅读\s*[:：]?$|相关政策与解读|版权所有|"
+    r"正文及附件\s*[:：]|图解$|部门解读$|媒体解读$|政策解读$|"
     r"[京津沪渝冀晋辽吉黑苏浙皖闽赣鲁豫鄂湘粤桂琼川贵云藏陕甘青宁新]ICP备\d+号)",
     re.I,
 )
@@ -91,10 +93,13 @@ _TOKEN_SYNONYMS: dict[str, str] = {
 
 STRICT_RECIPIENT_PERSONA_EN = (
     "You are the strict real-world recipient of this document (adopting the decision-maker role implied by the addressee and genre). "
-    "Evaluate this draft with NO checklist and an adversarial mindset: assume an AI may have written it, and hunt for concrete evidence of "
-    "AI-sounding smoothness, hollow filler, evasive hedging, authority overreach, factual or numeric inconsistencies, or unactionable boilerplate. "
-    "However, stay evidence-bound: if the draft is crisp, authentic, accurate, and genuinely ready to act on without material flaws, pass it honestly as PASS. "
-    "Otherwise reject it with at most 3 decisive, quote-backed rejection reasons."
+    "Evaluate this draft with NO checklist using TWO distinct tracks: "
+    "(1) Rejection Gate (`verdict` + `findings`): presume an AI may have written it, and reject ONLY for concrete, quote-backed blocking flaws "
+    "(authority overreach, factual/numeric conflicts, unactionable omissions, or severe machine filler); if free of rejection-blocking defects, pass honestly as PASS. "
+    "(2) Minimal Red-Pen Surgery (`redpen_edits`): EVEN WHEN `verdict` IS `PASS`, check as a busy executive with a red pen before signing — "
+    "if the draft wastes space restating facts already in `incoming_context`, adds redundant pronouns/headings, downgrades or muddies roles, or slips in hollow template phrasing, "
+    "list minimal surgical `DELETE` / `REPLACE` / `INSERT` operations targeting ONLY those concrete spans. "
+    "STRICT ANTI-PARAPHRASE RULE: never perform cosmetic synonym swaps or stylistic tinkering; on crisp, authentic human originals, return `\"redpen_edits\": []`."
 )
 
 STRICT_ACADEMIC_PERSONA_EN = (
@@ -113,8 +118,12 @@ STRICT_EDITOR_PERSONA_EN = (
 
 STRICT_RECIPIENT_PERSONA_ZH = (
     "你是本稿的真实收文接收方负责人，即严格收稿员。"
-    "请完全脱离规则清单，采取有罪推定的对抗视角把关：先假设这篇稿件是 AI 写的，千方百计从行文里找齐机器腔、空话套话、甩锅逼宫、越权表态、数据糊弄或无法落地的具体证据。"
-    "但一切判断必须讲实据：如果稿件干脆利落、权责清楚、措辞得体、经得起推敲且无必须退改的实质硬伤，请诚实放行 PASS；否则最多列出 3 条最致命的退稿理由并附原文摘录。"
+    "请完全脱离规则清单，采用「退稿底线 + 克制红笔手术」双轨把关："
+    "第一轨（退稿底线 verdict + findings）：采取有罪推定视角，若存在甩锅逼宫、越权表态、数据或口径冲突、关键办事要件缺失等必须退回重改的实质硬伤，请退稿并最多列 3 条原文证据；若无须打回重写，请诚实判 PASS。"
+    "第二轨（克制红笔手术 redpen_edits）：即便稿件可放行 PASS，也请站在处长/签发领导视角问一句“签发前我会拿红笔当场划掉或改掉哪几处？”——"
+    "重点捕捉不够退稿但明显不如真稿干脆的中层毛病：例如对照 `incoming_context`（收文方已知的来文/请示前提）复述来文赘述、多余称谓（如平白多加“你区”）、"
+    "机械降级或写偏主体动作（如把“出席并讲话”降成“出席”）、强塞套话帽子/小标题或明显机器腔。"
+    "【防手痒铁律】严禁同义换词或风格微调；若真稿本身干脆利落、无需动刀，必须诚实返回空数组 `\"redpen_edits\": []`！"
 )
 
 STRICT_ACADEMIC_PERSONA_ZH = (
@@ -293,6 +302,83 @@ def resolve_open_persona(cfg: dict[str, Any], persona_key: str = "", *, use_zh: 
     return "strict_recipient", (STRICT_RECIPIENT_PERSONA_ZH if use_zh else STRICT_RECIPIENT_PERSONA_EN)
 
 
+_REDPEN_VALID_OPS = {"DELETE", "REPLACE", "INSERT"}
+_REDPEN_VALID_CATS = {
+    "redundancy_restating_incoming",
+    "authority_tone_slip",
+    "missing_actionable_detail",
+    "ai_template_filler",
+    "scope_or_logic_gap",
+    "other_substantive_edit",
+}
+
+
+def _sanitize_redpen_edits(raw_edits: Any, *, doc_chars: int = 0) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Sanitize optional minimal red-pen surgical edits and compute deterministic delete/churn ratios."""
+    if not isinstance(raw_edits, list):
+        return [], {
+            "redpen_edit_count": 0,
+            "redpen_delete_chars": 0,
+            "redpen_edit_chars": 0,
+            "substantive_delete_ratio": 0.0,
+            "redpen_churn_ratio": 0.0,
+        }
+    cleaned: list[dict[str, Any]] = []
+    del_chars = 0
+    edit_chars = 0
+    for item in raw_edits[:12]:
+        if not isinstance(item, dict):
+            continue
+        op_raw = str(item.get("op") or "").upper().strip()
+        if op_raw not in _REDPEN_VALID_OPS:
+            continue
+        q_raw = str(item.get("quote") or "").strip()
+        rep_raw = str(item.get("replacement") or "").strip()
+        rsn_ok, rsn = is_substantive_text(item.get("reason"), min_chars=3, min_cjk=2)
+        if not rsn_ok:
+            continue
+        if op_raw == "DELETE":
+            q_ok, q_s = is_substantive_text(q_raw, min_chars=2, min_cjk=1)
+            if not q_ok:
+                continue
+            rep_s = ""
+            del_chars += len(q_s)
+            edit_chars += len(q_s)
+        elif op_raw == "REPLACE":
+            q_ok, q_s = is_substantive_text(q_raw, min_chars=2, min_cjk=1)
+            r_ok, rep_s = is_substantive_text(rep_raw, min_chars=1, min_cjk=1)
+            if not q_ok or not r_ok or q_s == rep_s:
+                continue
+            if len(q_s) > len(rep_s):
+                del_chars += len(q_s) - len(rep_s)
+            edit_chars += max(len(q_s), len(rep_s))
+        else:  # INSERT
+            r_ok, rep_s = is_substantive_text(rep_raw, min_chars=2, min_cjk=1)
+            if not r_ok:
+                continue
+            q_s = q_raw
+            edit_chars += len(rep_s)
+        cat_raw = re.sub(r"[^a-z0-9_]+", "_", str(item.get("reason_category") or "").lower()).strip("_")
+        cat = cat_raw if cat_raw in _REDPEN_VALID_CATS else "other_substantive_edit"
+        cleaned.append(
+            {
+                "op": op_raw,
+                "quote": q_s[:400],
+                "replacement": rep_s[:400],
+                "reason_category": cat,
+                "reason": rsn[:240],
+            }
+        )
+    denom = max(1, int(doc_chars)) if doc_chars and doc_chars > 0 else 0
+    return cleaned, {
+        "redpen_edit_count": len(cleaned),
+        "redpen_delete_chars": del_chars,
+        "redpen_edit_chars": edit_chars,
+        "substantive_delete_ratio": round(min(1.0, del_chars / denom), 4) if denom else 0.0,
+        "redpen_churn_ratio": round(min(1.0, edit_chars / denom), 4) if denom else 0.0,
+    }
+
+
 def _sanitize_verdict(
     raw_obj: dict[str, Any],
     *,
@@ -306,6 +392,7 @@ def _sanitize_verdict(
     reviewer_family: str,
     rmap: dict[str, dict[str, Any]],
     strict_calibration: bool = False,
+    doc_chars: int = 0,
 ) -> tuple[dict[str, Any] | None, list[str], str | None]:
     """Validate & normalize host output; strictly reject missing/malformed verdicts rather than defaulting to PASS."""
     raw_v_val = raw_obj.get("verdict")
@@ -347,6 +434,10 @@ def _sanitize_verdict(
         ai_raw = raw_obj["ai_taste_score"]
         if isinstance(ai_raw, (int, float)) and not isinstance(ai_raw, bool) and math.isfinite(float(ai_raw)):
             out["ai_taste_score"] = float(ai_raw)
+    if review_mode == "open" and "redpen_edits" in raw_obj:
+        rp_edits, rp_metrics = _sanitize_redpen_edits(raw_obj.get("redpen_edits"), doc_chars=doc_chars)
+        out["redpen_edits"] = rp_edits
+        out.update(rp_metrics)
 
     policy_violations: list[str] = []
     cleaned_findings: list[dict[str, Any]] = []
@@ -603,6 +694,9 @@ def record_val_certifications(
             "tn": stats.get("tn"),
             "defect_recall": stats.get("defect_recall"),
             "defect_localization_recall": stats.get("defect_localization_recall"),
+            "errata_recall": stats.get("errata_recall"),
+            "hard_human_miss_recall": stats.get("hard_human_miss_recall"),
+            "clean_redpen_churn_rate": stats.get("clean_redpen_churn_rate"),
             "rubric_id_recall": stats.get("rubric_id_recall"),
             "clean_control_fpr": stats.get("weighted_clean_fpr", stats.get("clean_control_fpr")),
             "high_tier_fpr": stats.get("high_tier_fpr"),
@@ -1046,6 +1140,19 @@ def evaluate_active_certifications(
                 if status == "CERTIFIED":
                     status = "FAILED_VAL_GATE"
 
+        min_hm_rec = float(gov.get("calibration_min_hard_miss_recall", 0.70))
+        max_rp_churn = float(gov.get("calibration_max_clean_redpen_churn", 0.08))
+        hm_rec = st.get("hard_human_miss_recall", entry.get("hard_human_miss_recall"))
+        rp_churn = st.get("clean_redpen_churn_rate", entry.get("clean_redpen_churn_rate"))
+        if hm_rec is not None and (not _is_finite_number(hm_rec) or float(hm_rec) < min_hm_rec):
+            reasons.append(f"LOW_HARD_HUMAN_MISS_RECALL: {hm_rec} < {min_hm_rec}")
+            if status == "CERTIFIED":
+                status = "FAILED_VAL_GATE"
+        if rp_churn is not None and (not _is_finite_number(rp_churn) or float(rp_churn) > max_rp_churn):
+            reasons.append(f"HIGH_CLEAN_REDPEN_CHURN: {rp_churn} > {max_rp_churn}")
+            if status == "CERTIFIED":
+                status = "FAILED_VAL_GATE"
+
         eligible = len(reasons) == 0
         out[key] = {
             "key": key,
@@ -1064,6 +1171,8 @@ def evaluate_active_certifications(
             "defect_recall": rec,
             "defect_localization_recall": loc_rec,
             "errata_recall": st.get("errata_recall"),
+            "hard_human_miss_recall": hm_rec,
+            "clean_redpen_churn_rate": rp_churn,
             "weighted_clean_fpr": wfpr,
             "high_tier_fpr": high_fpr,
             "high_tier_p0_cases": hp0,
@@ -1218,6 +1327,8 @@ def export_blind_packets(
             "source_brief": item.get("source_brief", ""),
             "text": txt,
         }
+        if item.get("incoming_context"):
+            case_entry["incoming_context"] = str(item["incoming_context"])
         if mode == "open":
             case_entry["recipient_role_hint"] = infer_recipient_role(
                 txt, pub_genre, item.get("source_brief", ""), domain=domain_str
@@ -1339,7 +1450,9 @@ def export_blind_packets(
 - Mode: `open` (`{persona_tag}`) | Cases: `{len(blind_cases)}` | Shards: `{len(chunks)}`
 - **Strict Isolation**: Read ONLY your assigned shard JSON inside `blind/`. Never read any rubric or skill files, and NEVER search the web.
 - {shard_hint}
-- Adopt `open_persona` and each case's `recipient_role_hint`: presume drafts may be AI-written and hunt for concrete, quote-backed evidence of machine smoothness, factual drift, authority overreach, or hollow filler. If clean, authentic, and ready to act on without blocking flaws, pass honestly as `"PASS"` with `"findings": []`.
+- Adopt `open_persona` and each case's `recipient_role_hint` (and `incoming_context` if provided — facts the recipient ALREADY knows from their incoming request).
+  1. **Track 1 (Rejection Gate)**: Presume drafts may be AI-written and reject ONLY for concrete, quote-backed blocking flaws. If free of blocking defects, pass honestly as `"PASS"` with `"findings": []`.
+  2. **Track 2 (Minimal Red-Pen Surgery `redpen_edits`)**: Even if `"verdict": "PASS"`, if a busy director would cross out redundant restatement of `incoming_context`, superfluous pronouns/filler, role downgrades, or missing operational details before signing, list minimal `DELETE` / `REPLACE` / `INSERT` operations. **Anti-paraphrase rule**: NEVER swap synonyms on clean originals — return `"redpen_edits": []` when crisp and authentic.
 - Grade `decision_readiness_1_5` honestly (`1` = hard reject, `2` = must rework, `3` = conditional revision, `4` = ready to use, `5` = benchmark human quality).
 - **Output**: Write the valid JSON array to your assigned output file (or print ONLY the valid JSON array directly if read-only), one object per `case_id` in your shard:
 
@@ -1359,6 +1472,15 @@ def export_blind_packets(
         "evidence_quote": "exact quote from text",
         "reason": "concrete rejection reason",
         "recommended_carrier": "L2_domain_leaf"
+      }}
+    ],
+    "redpen_edits": [
+      {{
+        "op": "DELETE | REPLACE | INSERT",
+        "quote": "exact span to delete or replace",
+        "replacement": "concise replacement (empty string for DELETE)",
+        "reason_category": "redundancy_restating_incoming | authority_tone_slip | missing_actionable_detail | ai_template_filler | scope_or_logic_gap | other_substantive_edit",
+        "reason": "why a real director crosses out or amends this before signing"
       }}
     ]
   }}
@@ -1564,6 +1686,7 @@ def import_calibration_verdicts(
                     reviewer_family=judge_family,
                     rmap=rmap,
                     strict_calibration=True,
+                    doc_chars=int(cmeta.get("chars") or 0),
                 )
                 pol_viol_count += len(pvs)
                 if fatal_err or verdict is None:
@@ -1780,23 +1903,25 @@ def export_audit_packets(
         src_hash = str(it.get("source_sha256") or pm.get("source_sha256") or "").strip()
         if src_hash:
             source_hashes[real_cid] = src_hash
-        chk_cases.append(
-            {"case_id": blind_id, "genre": it["genre"], "source_brief": it.get("source_brief", ""), "text": it["text"]}
-        )
+        chk_row = {"case_id": blind_id, "genre": it["genre"], "source_brief": it.get("source_brief", ""), "text": it["text"]}
+        if it.get("incoming_context"):
+            chk_row["incoming_context"] = str(it["incoming_context"])
+        chk_cases.append(chk_row)
     for idx, it in enumerate(ordered_opn, 1):
         real_cid = str(it["case_id"])
         blind_id = f"OPN_{opn_nonce}_{idx:03d}"
         blind_to_real_open[blind_id] = real_cid
         real_to_blind_open[real_cid] = blind_id
-        opn_cases.append(
-            {
-                "case_id": blind_id,
-                "genre": it["genre"],
-                "recipient_role_hint": infer_recipient_role(it["text"], it["genre"], it.get("source_brief", ""), domain=domain_str),
-                "source_brief": it.get("source_brief", ""),
-                "text": it["text"],
-            }
-        )
+        opn_row: dict[str, Any] = {
+            "case_id": blind_id,
+            "genre": it["genre"],
+            "recipient_role_hint": infer_recipient_role(it["text"], it["genre"], it.get("source_brief", ""), domain=domain_str),
+            "source_brief": it.get("source_brief", ""),
+            "text": it["text"],
+        }
+        if it.get("incoming_context"):
+            opn_row["incoming_context"] = str(it["incoming_context"])
+        opn_cases.append(opn_row)
     blind_to_real = dict(blind_to_real_checklist)
     real_to_blind = dict(real_to_blind_checklist)
 
@@ -1875,7 +2000,9 @@ def export_audit_packets(
 - Cases: `{len(opn_cases)}` | Shards: `{len(opn_chunks)}` | Persona: `{persona_tag}`
 - **Strict Isolation**: Read ONLY your assigned shard inside `blind_open/`. Do NOT read `blind_checklist/`, any rubric, or skill files, and NEVER search the web.
 - {shard_note}
-- Operate strictly WITHOUT a checklist using `open_persona` and each case's `recipient_role_hint`: presume each draft may be AI-written and hunt for concrete, quote-backed evidence of machine polish, authority drift, hollow padding, or factual flaws. Pass honestly as `"PASS"` if ready to act on.
+- Operate strictly WITHOUT a checklist using `open_persona`, each case's `recipient_role_hint`, and `incoming_context` (what the recipient already knows from their incoming request, if present):
+  1. **Track 1 (Rejection Gate)**: Reject ONLY for concrete, quote-backed blocking flaws; pass honestly as `"PASS"` if ready to act on.
+  2. **Track 2 (Minimal Red-Pen Surgery `redpen_edits`)**: Even on `"PASS"` drafts, list minimal surgical `DELETE` / `REPLACE` / `INSERT` strokes you would make before signing (e.g. deleting redundant restatement of `incoming_context`, superfluous pronouns/filler, or fixing role/tone slips). **Never** do cosmetic synonym swaps — return `"redpen_edits": []` if crisp and clean.
 - **Output**: Write the valid JSON array to your assigned file (or print ONLY the valid JSON array directly if read-only):
 
 ```json
@@ -1894,6 +2021,15 @@ def export_audit_packets(
         "evidence_quote": "exact verbatim quote",
         "reason": "concrete rejection reason",
         "recommended_carrier": "L2_domain_leaf"
+      }}
+    ],
+    "redpen_edits": [
+      {{
+        "op": "DELETE | REPLACE | INSERT",
+        "quote": "exact verbatim span",
+        "replacement": "concise fix (empty string for DELETE)",
+        "reason_category": "redundancy_restating_incoming | authority_tone_slip | missing_actionable_detail | ai_template_filler | scope_or_logic_gap | other_substantive_edit",
+        "reason": "concrete reason for red-pen edit"
       }}
     ]
   }}
@@ -2169,6 +2305,7 @@ def import_audit_verdicts(
                         reviewer_family=fam,
                         rmap=rmap,
                         strict_calibration=False,
+                        doc_chars=len(str(item_map[cid].get("text") or "")),
                     )
                     if fatal_err or v is None:
                         fails.append({"judge_id": jid, "case_id": cid, "mode": mode, "errors": [fatal_err or "malformed verdict"]})
@@ -2400,15 +2537,39 @@ def import_audit_verdicts(
     )
 
     roles_assigned: dict[str, Any] = {}
+    redpen_cat_counts: dict[str, int] = {}
+    redpen_del_ratios: list[float] = []
+    redpen_churn_ratios: list[float] = []
+    open_redpen_cases_set: set[str] = set()
+    open_redpen_edits_total = 0
     for v in opn_verdicts:
         if v.get("recipient_role"):
             roles_assigned.setdefault(v["case_id"], v["recipient_role"])
+        r_eds = v.get("redpen_edits") or []
+        if isinstance(r_eds, list) and r_eds:
+            open_redpen_cases_set.add(str(v["case_id"]))
+            open_redpen_edits_total += len(r_eds)
+            for ed in r_eds:
+                if isinstance(ed, dict):
+                    ck = str(ed.get("reason_category") or "other_substantive_edit")
+                    redpen_cat_counts[ck] = redpen_cat_counts.get(ck, 0) + 1
+        if "substantive_delete_ratio" in v:
+            redpen_del_ratios.append(float(v.get("substantive_delete_ratio") or 0.0))
+        if "redpen_churn_ratio" in v:
+            redpen_churn_ratios.append(float(v.get("redpen_churn_ratio") or 0.0))
+    avg_redpen_del_ratio = round(sum(redpen_del_ratios) / len(redpen_del_ratios), 4) if redpen_del_ratios else None
+    avg_redpen_churn_ratio = round(sum(redpen_churn_ratios) / len(redpen_churn_ratios), 4) if redpen_churn_ratios else None
     strict_recipient_summary = (
         {
             "persona": persona_tag,
             "open_models": opn_ids,
             "open_flagged_cases": open_flagged_cases,
             "open_p01_findings": open_p01_findings,
+            "open_redpen_cases": len(open_redpen_cases_set),
+            "open_redpen_edits": open_redpen_edits_total,
+            "avg_substantive_delete_ratio": avg_redpen_del_ratio,
+            "avg_redpen_churn_ratio": avg_redpen_churn_ratio,
+            "redpen_category_counts": dict(sorted(redpen_cat_counts.items(), key=lambda kv: (-kv[1], kv[0]))),
             "roles_assigned": roles_assigned,
         }
         if opn_verdicts

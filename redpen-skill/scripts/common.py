@@ -30,7 +30,9 @@ VALID_CARRIERS = {
 }
 DEFAULT_GOVERNANCE: dict[str, Any] = {
     "calibration_min_recall": 0.80,
+    "calibration_min_hard_miss_recall": 0.70,
     "calibration_max_fpr": 0.10,
+    "calibration_max_clean_redpen_churn": 0.08,
     "calibration_min_coverage": 0.95,
     "calibration_min_rubric_match": 0.50,
     "calibration_allow_clean_p0": False,

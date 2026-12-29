@@ -31,7 +31,8 @@ sealed (release holdout) -> eval (skill evaluation) -> calibrate (caliper tuning
 - Certify host models exclusively on `--split val`, requiring:
   - `coverage_rate >= 0.95` (missing/malformed verdicts are rejected rather than defaulted to `PASS`)
   - `pos_n >= 1` (real errata / defect controls present) and `neg_n >= 1`
-  - `defect_recall >= 0.80`
+  - `defect_recall >= 0.80` (plus `hard_human_miss_recall >= 0.70` whenever labeled `source_kind: "human_miss"` subtle-flaw cases exist, preventing silent reviewers from gaming certification via easy errata alone)
+  - `clean_redpen_churn_rate <= 0.08` on unmodified high-tier originals whenever dual-track `redpen_edits` are active (preventing itchy-finger paraphrase noise)
   - `defect_localization_recall >= 0.50` in checklist mode (proving the reviewer caught the expected defect dimension/clause rather than guessing PASS/FAIL)
   - `weighted_clean_fpr <= 0.10`
   - `high_tier_p0 == 0`

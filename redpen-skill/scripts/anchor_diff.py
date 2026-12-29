@@ -111,3 +111,54 @@ def summarize_human_edits(ledger_path: Path, rubric_map: dict[str, dict[str, Any
         "ignored_checklist_flags": dict(ignored_by_rubric.most_common()),
         "weight_signals": weight_signals,
     }
+
+
+def record_human_surplus(
+    ledger_path: Path,
+    *,
+    run_id: str,
+    human_found: int,
+    machine_found: int,
+    overlap_found: int,
+    missed_examples: list[dict[str, Any]] | None = None,
+    note: str = "",
+) -> dict[str, Any]:
+    """Track human-surplus findings per round (issues spotted by human that strict_recipient missed; target -> 0)."""
+    surplus = max(0, int(human_found) - int(overlap_found))
+    capture_rate = round(int(overlap_found) / int(human_found), 4) if int(human_found) > 0 else 1.0
+    rec = {
+        "recorded_at": utc_now_iso(),
+        "run_id": run_id,
+        "human_found": int(human_found),
+        "machine_found": int(machine_found),
+        "overlap_found": int(overlap_found),
+        "human_surplus_findings": surplus,
+        "machine_capture_of_human_rate": capture_rate,
+        "missed_examples": list(missed_examples or [])[:12],
+        "note": note,
+    }
+    append_jsonl(ledger_path, rec)
+    return rec
+
+
+def summarize_human_surplus(ledger_path: Path) -> dict[str, Any]:
+    """Summarize trend of human_surplus_findings across rounds (shrinking surplus = sharper reviewer)."""
+    if not ledger_path.is_file():
+        return {"total_rounds": 0, "latest": None, "trend": "UNMEASURED", "history": []}
+    rows = load_jsonl(ledger_path)
+    if not rows:
+        return {"total_rounds": 0, "latest": None, "trend": "UNMEASURED", "history": []}
+    surpluses = [int(r.get("human_surplus_findings") or 0) for r in rows]
+    trend = "STABLE"
+    if len(surpluses) >= 2:
+        if surpluses[-1] < surpluses[0]:
+            trend = "IMPROVING"
+        elif surpluses[-1] > surpluses[0]:
+            trend = "REGRESSING"
+    return {
+        "total_rounds": len(rows),
+        "latest": rows[-1],
+        "avg_human_surplus": round(sum(surpluses) / len(surpluses), 2),
+        "trend": trend,
+        "history": rows[-8:],
+    }

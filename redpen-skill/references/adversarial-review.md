@@ -13,12 +13,15 @@ RedPen splits evaluation into two complementary channels that operate under stri
 ## 2. In-Rubric Floor vs. Out-of-Rubric Discovery
 
 - **In-Rubric Checklist Review (`checklist`)**: Audits drafts against a frozen JSON rubric. Enforces severity caps (style and practice rules can never trigger `P0`) and snaps findings to canonical failure-mode IDs. Its job is regression protection.
-- **Out-of-Rubric Adversarial Review (`open`)**: Uses a short, checklist-free adversarial persona — such as `strict_recipient` ("Strict Recipient"), `strict_academic` (anonymous strict peer reviewer with anti-plagiarism protection and strict AI-fingerprint scrutiny), or `strict_editor`. Its objective opposes the writer's: presume the draft was AI-written and find concrete, quote-backed evidence of machine smoothness, authority drift, hollow padding, or factual flaws. If none exist, pass honestly.
+- **Out-of-Rubric Adversarial Review (`open`)**: Uses a short, checklist-free dual-track persona (`strict_recipient` / `strict_academic` / `strict_editor`) with optional `incoming_context` (what the recipient already sent or knows):
+  - **Track 1 (Rejection Gate)**: Presume the draft may be AI-written and reject ONLY for concrete, quote-backed blocking flaws; pass honestly if ready to act on.
+  - **Track 2 (Minimal Red-Pen Surgery `redpen_edits`)**: Even when `verdict` is `PASS`, list minimal `DELETE` / `REPLACE` / `INSERT` strokes a real director would make before signing (e.g., deleting redundant restatement of `incoming_context`, superfluous pronouns, or role/order slips). Strict anti-paraphrase ban: return `[]` on crisp authoritative originals (enforced by `clean_redpen_churn_rate <= 8%`).
 
 ## 3. North-Star Metrics & Anti-Gaming Guards
 
 Single-draft pass rates are treated as a **floor gate only**. Real progress is tracked on fresh batches (`>= 12` unseen cases, `--run-kind progress`) using:
-- **Paired Turing Fool Rate**: Symmetrically de-artifacted Real-vs-AI AB/BA discrimination (target approaches `50%`).
+- **Paired Turing Fool Rate (`clean_turing_fool_rate`)**: Symmetrically de-artifacted Real-vs-AI AB/BA discrimination excluding carrier-contaminated pairs from the clean denominator (target approaches `50%`, with `raw_turing_fool_rate` and `carrier_contaminated_pairs` reported transparently).
+- **Red-Pen Delete Ratio (`avg_substantive_delete_ratio`) & Human Surplus (`human_surplus_findings`)**: Tracks how much redundant text the strict recipient crosses out and how many real issues humans still spot beyond the machine reviewer (target -> `0`).
 - **Fact Token Retention** (`fact_token_recall`) and **Positive Readiness** (`decision_readiness_1_5`).
 - **Domain-Aware Length Guard**: Detects both timid shrinkage (`< 0.70x`) and expansion bloat (e.g., `> 1.18x` for concise official/legal prose, while allowing `0.85–1.50x` for thorough academic unfolding) plus `CONVERGENCE_TO_MIDDLE_BIAS` (short drafts padded longer while long drafts shrink).
 - **Goodhart Alarm (`gaming_alarm`)**: Fires automatically if penalty counts drop while draft length collapses, fact retention drops, readiness drops, or skill reference files stop being read.
