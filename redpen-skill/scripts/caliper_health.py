@@ -274,15 +274,21 @@ def detect_outer_loop_triggers(
     is_pure_retest = latest_turing is not None and latest_turing.get("pair_count", 0) > 0 and fresh_t == 0
     if sealed_docs < min_sealed or is_pure_retest:
         sev_c = "blocking" if (sealed_docs == 0 and is_pure_retest) else "warning"
+        if sealed_docs < min_sealed:
+            msg_c = (
+                f"Conveyor sealed pool has only {sealed_docs} doc(s) (recommended >= {min_sealed})"
+                + (" and latest Turing run evaluated 0 fresh pairs (pure retest)." if is_pure_retest else ".")
+                + " Ingest fresh unseen external documents into `sealed` and rotate into `eval`."
+            )
+        else:
+            msg_c = (
+                f"Latest Turing run evaluated 0 fresh pairs (pure retest); conveyor `sealed` pool already holds {sealed_docs} unseen doc(s) ready to promote into `eval` or `calibrate`."
+            )
         triggers.append(
             {
                 "code": "CORPUS_EXHAUSTION",
                 "severity": sev_c,
-                "message": (
-                    f"Conveyor sealed pool has only {sealed_docs} doc(s) (recommended >= {min_sealed})"
-                    + (" and latest Turing run evaluated 0 fresh pairs (pure retest)." if is_pure_retest else ".")
-                    + " Ingest fresh unseen external documents into `sealed` and rotate into `eval`."
-                ),
+                "message": msg_c,
                 "evidence": {"sealed_docs": sealed_docs, "latest_turing_fresh_pairs": fresh_t},
             }
         )
