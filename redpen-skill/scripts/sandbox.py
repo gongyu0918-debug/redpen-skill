@@ -691,6 +691,18 @@ def promote_sandbox(
             )
         if not passing_evals:
             raise ValueError("Promotion refused: zero passing verification gates on current snapshot.")
+        req_gates_raw = ((cfg or {}).get("governance") or {}).get("sandbox_required_gates")
+        if isinstance(req_gates_raw, list) and req_gates_raw:
+            required_gates = [str(g).strip() for g in req_gates_raw if str(g).strip()]
+        else:
+            required_gates = ["audit", "ab", "turing"]
+        missing_gates = [g for g in required_gates if g not in latest_by_kind]
+        if missing_gates:
+            raise ValueError(
+                f"Promotion refused: missing required verification gate(s) on current snapshot: {', '.join(missing_gates)} "
+                f"(required: {', '.join(required_gates)}; recorded: {', '.join(sorted(latest_by_kind)) or 'none'}). "
+                "Complete all required gates with --sandbox before promoting (or configure governance.sandbox_required_gates)."
+            )
         # Defense-in-depth: even if sandbox_meta.json already contains a later pass, ensure its ACTUALLY EVALUATED population covered EVERY previously failed population of the same gate!
         for k, (_, latest_ev) in latest_by_kind.items():
             if latest_ev.get("passed") is True:

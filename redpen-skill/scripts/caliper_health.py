@@ -5,10 +5,314 @@ import json
 from pathlib import Path
 from typing import Any
 
-from anchor_diff import summarize_human_surplus
+from anchor_diff import summarize_human_edits, summarize_human_surplus
 from calibrator import evaluate_active_certifications
-from common import run_timestamp_key, utc_now_iso, write_json
+from common import DEFAULT_GOVERNANCE, is_calibration_run_dir, load_jsonl, run_timestamp_key, utc_now_iso, write_json
 from corpus_conveyor import summarize_conveyor
+from ledger import NON_REAL_CARRIERS
+from watchlist import load_watchlist
+
+
+def _compute_open_prose_and_signoff(audit_dir: Path, audit_obj: dict[str, Any]) -> tuple[float | None, float | None]:
+    """Compute (open_prose_pass_rate, clean_signoff_rate), stripping legacy OPEN_UX_LATENCY from historical runs."""
+    fg = audit_obj.get("floor_gate") or {}
+    sr = audit_obj.get("strict_recipient_summary") or {}
+    prose_pass = fg.get("open_prose_pass_rate") if isinstance(fg.get("open_prose_pass_rate"), (int, float)) else None
+    clean_signoff = (
+        fg.get("clean_signoff_rate")
+        if isinstance(fg.get("clean_signoff_rate"), (int, float))
+        else (sr.get("clean_signoff_rate") if isinstance(sr.get("clean_signoff_rate"), (int, float)) else None)
+    )
+    if prose_pass is not None and clean_signoff is not None:
+        return float(prose_pass), float(clean_signoff)
+    opn_p = audit_dir / "open_verdicts.jsonl"
+    if opn_p.is_file():
+        try:
+            rows = load_jsonl(opn_p)
+            if rows:
+                passed = 0
+                all_cids: set[str] = set()
+                dirty_cids: set[str] = set()
+                for r in rows:
+                    cid = str(r.get("case_id") or "")
+                    if cid:
+                        all_cids.add(cid)
+                    prose_p01 = [
+                        f
+                        for f in (r.get("findings") or [])
+                        if f.get("recommended_carrier") not in NON_REAL_CARRIERS
+                        and f.get("severity") in ("P0", "P1")
+                        and f.get("rubric_id") != "OPEN_UX_LATENCY"
+                        and f.get("failure_mode_id") != "excessive_draft_latency"
+                    ]
+                    if not prose_p01:
+                        passed += 1
+                    elif cid:
+                        dirty_cids.add(cid)
+                    if (r.get("redpen_edits") or []) and cid:
+                        dirty_cids.add(cid)
+                if prose_pass is None:
+                    prose_pass = round(passed / len(rows), 4)
+                if clean_signoff is None and all_cids:
+                    clean_signoff = round(len(all_cids - dirty_cids) / len(all_cids), 4)
+                return prose_pass, clean_signoff
+        except Exception:
+            pass
+    if prose_pass is None and isinstance(fg.get("open_pass_rate"), (int, float)):
+        prose_pass = float(fg["open_pass_rate"])
+    return prose_pass, clean_signoff
+
+
+def detect_outer_loop_triggers(
+    state_dir: Path,
+    *,
+    active_certs: dict[str, dict[str, Any]] | None = None,
+    conveyor_sum: dict[str, Any] | None = None,
+    governance: dict[str, Any] | None = None,
+    rubric_map: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Detect cross-loop health signals that require re-engaging Outer-Loop calibration/evolution."""
+    from reconstruct import summarize_turing_runs
+
+    gov = dict(DEFAULT_GOVERNANCE)
+    if governance:
+        gov.update(governance)
+    scissor_pass_thr = float(gov.get("outer_loop_scissor_pass_rate", 0.90))
+    scissor_turing_max = float(gov.get("outer_loop_scissor_turing_max", 0.25))
+    wl_ready_thr = int(gov.get("outer_loop_watchlist_ready_threshold", 3))
+    min_sealed = int(gov.get("outer_loop_min_sealed_docs", 6))
+
+    conv = conveyor_sum if conveyor_sum is not None else summarize_conveyor(state_dir)
+    certs = active_certs if active_certs is not None else {}
+
+    # 1. Latest non-calibration audit run
+    latest_audit: dict[str, Any] | None = None
+    runs_dir = state_dir / "runs"
+    if runs_dir.is_dir():
+        audit_files = [
+            p
+            for p in runs_dir.glob("*/draft_audit_summary.json")
+            if not is_calibration_run_dir(p.parent)
+        ]
+        audit_files.sort(key=lambda p: (run_timestamp_key(p.parent), p.stat().st_mtime))
+        if audit_files:
+            ap = audit_files[-1]
+            try:
+                ao = json.loads(ap.read_text(encoding="utf-8"))
+                sr = ao.get("strict_recipient_summary") or {}
+                fg = ao.get("floor_gate") or {}
+                ls = ao.get("ledger_summary") or {}
+                prose_pass, clean_signoff = _compute_open_prose_and_signoff(ap.parent, ao)
+                latest_audit = {
+                    "run_id": str(ao.get("run_id") or ap.parent.name),
+                    "recorded_at": str(ao.get("recorded_at") or run_timestamp_key(ap.parent)),
+                    "draft_count": int(ao.get("draft_count") or 0),
+                    "checklist_non_pass_rate": ls.get("non_pass_rate"),
+                    "open_prose_pass_rate": prose_pass,
+                    "clean_signoff_rate": clean_signoff,
+                    "open_redpen_cases": int(sr.get("open_redpen_cases") or 0),
+                    "open_redpen_edits": int(sr.get("open_redpen_edits") or 0),
+                }
+            except Exception:
+                latest_audit = None
+
+    # 2. Latest Turing run
+    latest_turing: dict[str, Any] | None = None
+    tur_sum = summarize_turing_runs(state_dir / "anchors" / "turing_runs.jsonl")
+    if isinstance(tur_sum.get("latest"), dict):
+        lt = tur_sum["latest"]
+        latest_turing = {
+            "run_id": str(lt.get("run_id") or ""),
+            "recorded_at": str(lt.get("recorded_at") or ""),
+            "turing_fool_rate": lt.get("turing_fool_rate"),
+            "pair_count": int(lt.get("pair_count") or 0),
+            "fresh_pair_count": lt.get("fresh_pair_count"),
+        }
+    elif runs_dir.is_dir():
+        t_files = sorted(runs_dir.glob("*/turing_summary.json"), key=lambda p: (run_timestamp_key(p.parent), p.stat().st_mtime))
+        if t_files:
+            tp = t_files[-1]
+            try:
+                to = json.loads(tp.read_text(encoding="utf-8"))
+                pr = to.get("primary") or {}
+                latest_turing = {
+                    "run_id": str(to.get("run_id") or tp.parent.name),
+                    "recorded_at": str(to.get("recorded_at") or run_timestamp_key(tp.parent)),
+                    "turing_fool_rate": pr.get("turing_fool_rate"),
+                    "pair_count": int(to.get("pair_count") or 0),
+                    "fresh_pair_count": to.get("fresh_pair_count"),
+                }
+            except Exception:
+                latest_turing = None
+
+    # 3. Latest eligible open certification timestamp & hard_human_miss status
+    eligible_open_certs = [v for v in certs.values() if v.get("mode") == "open" and v.get("eligible")]
+    latest_open_cal_at = max(
+        (str(v.get("certified_at") or "") for v in eligible_open_certs),
+        default="",
+    )
+
+    # 4. Conveyor calibrate human_miss count & sealed pool count
+    cal_human_miss = 0
+    conv_idx = state_dir / "conveyor" / "index.json"
+    if conv_idx.is_file():
+        try:
+            docs_map = json.loads(conv_idx.read_text(encoding="utf-8")).get("docs") or {}
+            cal_human_miss = sum(
+                1 for d in docs_map.values() if d.get("pool") == "calibrate" and d.get("source_kind") == "human_miss"
+            )
+        except Exception:
+            pass
+    sealed_docs = int((conv.get("by_pool") or {}).get("sealed", 0))
+
+    # 5. Watchlist out-of-rubric READY backlog
+    wl = load_watchlist(state_dir / "watchlist.json")
+    out_of_rubric_ready: list[str] = []
+    for fid, item in sorted((wl.get("items") or {}).items()):
+        if item.get("status") != "READY_TO_PROMOTE":
+            continue
+        if fid == "open_excessive_draft_latency":
+            continue
+        src = str(item.get("source") or "")
+        if src in ("turing_clue", "open_review", "redpen_surgery") or fid.startswith(("turing_", "open_", "redpen_")):
+            out_of_rubric_ready.append(fid)
+
+    # 6. Human surplus & human edit weight signals
+    hs_sum = summarize_human_surplus(state_dir / "anchors" / "human_surplus.jsonl")
+    he_sum = summarize_human_edits(state_dir / "anchors" / "human_edits.jsonl", rubric_map or {})
+    weight_signals = [
+        ws for ws in (he_sum.get("weight_signals") or []) if ws.get("signal") in ("UPWEIGHT", "DOWNWEIGHT_OR_PRUNE")
+    ]
+
+    triggers: list[dict[str, Any]] = []
+
+    # Trigger A: Caliber Blindness Scissor (single-draft prose >=90% PASS while Paired Turing <25%)
+    if (
+        latest_audit is not None
+        and latest_turing is not None
+        and latest_audit.get("open_prose_pass_rate") is not None
+        and latest_turing.get("turing_fool_rate") is not None
+    ):
+        apass = float(latest_audit["open_prose_pass_rate"])
+        tfool = float(latest_turing["turing_fool_rate"])
+        latest_inner_at = max(str(latest_audit.get("recorded_at") or ""), str(latest_turing.get("recorded_at") or ""))
+        recalibrated_after = bool(latest_open_cal_at and latest_inner_at and latest_open_cal_at > latest_inner_at)
+        if apass >= scissor_pass_thr and tfool < scissor_turing_max and not recalibrated_after:
+            rp_note = (
+                f" (meanwhile RedPen surgery still flagged {latest_audit['open_redpen_edits']} edits across {latest_audit['open_redpen_cases']} cases)"
+                if latest_audit.get("open_redpen_edits", 0) > 0
+                else ""
+            )
+            triggers.append(
+                {
+                    "code": "CALIBER_BLINDNESS_SCISSOR",
+                    "severity": "blocking",
+                    "message": (
+                        f"Single-draft open prose pass rate is {apass:.1%} (>={scissor_pass_thr:.0%}) "
+                        f"while Paired Turing fool rate is only {tfool:.1%} (<{scissor_turing_max:.0%}){rp_note}. "
+                        "Current calipers are saturated on easy defects; ingest `human_miss` subtle-flaw controls from Turing-busted/red-penned drafts and recalibrate on --split val."
+                    ),
+                    "evidence": {
+                        "audit_run_id": latest_audit["run_id"],
+                        "open_prose_pass_rate": apass,
+                        "turing_run_id": latest_turing["run_id"],
+                        "turing_fool_rate": tfool,
+                    },
+                }
+            )
+
+    # Trigger B: Calibrate pool contains human_miss controls, yet active open certs never tested against them
+    if cal_human_miss >= 1 and eligible_open_certs and all(v.get("hard_human_miss_recall") is None for v in eligible_open_certs):
+        triggers.append(
+            {
+                "code": "UNCALIBRATED_HUMAN_MISS_POOL",
+                "severity": "blocking",
+                "message": (
+                    f"Calibrate pool holds {cal_human_miss} `human_miss` subtle-flaw control(s), "
+                    "but active open reviewers were certified without `hard_human_miss_recall`. Re-export val split and re-certify open reviewers."
+                ),
+                "evidence": {"calibrate_human_miss_count": cal_human_miss},
+            }
+        )
+
+    # Trigger C: Unresolved human surplus newer than latest open calibration
+    hs_lat = hs_sum.get("latest")
+    if isinstance(hs_lat, dict) and int(hs_lat.get("human_surplus_findings") or 0) > 0:
+        hs_at = str(hs_lat.get("recorded_at") or "")
+        if not latest_open_cal_at or (hs_at and hs_at > latest_open_cal_at):
+            triggers.append(
+                {
+                    "code": "UNRESOLVED_HUMAN_SURPLUS",
+                    "severity": "blocking",
+                    "message": (
+                        f"Humans spotted {hs_lat['human_surplus_findings']} defect(s) missed by strict_recipient in `{hs_lat.get('run_id')}`. "
+                        "Convert missed defects into `human_miss` calibration controls and recalibrate on --split val."
+                    ),
+                    "evidence": {
+                        "run_id": hs_lat.get("run_id"),
+                        "human_surplus_findings": hs_lat.get("human_surplus_findings"),
+                    },
+                }
+            )
+
+    # Trigger D: Out-of-rubric watchlist READY_TO_PROMOTE backlog
+    if len(out_of_rubric_ready) >= wl_ready_thr:
+        triggers.append(
+            {
+                "code": "OUT_OF_RUBRIC_WATCHLIST_BACKLOG",
+                "severity": "blocking",
+                "message": (
+                    f"{len(out_of_rubric_ready)} out-of-rubric failure mode(s) reached READY_TO_PROMOTE "
+                    f"({', '.join(out_of_rubric_ready[:4])}). Promote/retire backlog, graduate stable patterns into rubric/human_miss controls, and recalibrate."
+                ),
+                "evidence": {"ready_ids": out_of_rubric_ready},
+            }
+        )
+
+    # Trigger E: Corpus exhaustion (sealed running dry or Turing running pure retests)
+    fresh_t = latest_turing.get("fresh_pair_count") if latest_turing else None
+    is_pure_retest = latest_turing is not None and latest_turing.get("pair_count", 0) > 0 and fresh_t == 0
+    if sealed_docs < min_sealed or is_pure_retest:
+        sev_c = "blocking" if (sealed_docs == 0 and is_pure_retest) else "warning"
+        triggers.append(
+            {
+                "code": "CORPUS_EXHAUSTION",
+                "severity": sev_c,
+                "message": (
+                    f"Conveyor sealed pool has only {sealed_docs} doc(s) (recommended >= {min_sealed})"
+                    + (" and latest Turing run evaluated 0 fresh pairs (pure retest)." if is_pure_retest else ".")
+                    + " Ingest fresh unseen external documents into `sealed` and rotate into `eval`."
+                ),
+                "evidence": {"sealed_docs": sealed_docs, "latest_turing_fresh_pairs": fresh_t},
+            }
+        )
+
+    # Trigger F: Human-edit diff weight signals
+    if weight_signals:
+        triggers.append(
+            {
+                "code": "HUMAN_EDIT_WEIGHT_SIGNALS",
+                "severity": "advisory",
+                "message": (
+                    f"Human edit ledger flagged {len(weight_signals)} rubric weight adjustment signal(s): "
+                    + ", ".join(f"{w['rubric_id']}={w['signal']}" for w in weight_signals[:5])
+                ),
+                "evidence": {"weight_signals": weight_signals[:8]},
+            }
+        )
+
+    blocking = [t for t in triggers if t["severity"] == "blocking"]
+    return {
+        "needs_outer_recalibration": len(blocking) > 0,
+        "blocking_count": len(blocking),
+        "triggers": triggers,
+        "latest_audit": latest_audit,
+        "latest_turing": latest_turing,
+        "calibrate_human_miss_count": cal_human_miss,
+        "sealed_docs": sealed_docs,
+        "out_of_rubric_ready_ids": out_of_rubric_ready,
+        "human_edit_weight_signals": weight_signals,
+    }
 
 
 def build_caliper_health_report(
@@ -16,7 +320,9 @@ def build_caliper_health_report(
     *,
     rubric_version: str = "",
     open_persona: str = "",
+    open_persona_hashes: set[str] | None = None,
     governance: dict[str, Any] | None = None,
+    rubric_map: dict[str, dict[str, Any]] | None = None,
     calibration_files: list[Path] | None = None,
     gold_vs_gold_files: list[Path] | None = None,
     out_dir: Path | None = None,
@@ -28,6 +334,7 @@ def build_caliper_health_report(
         state_dir,
         rubric_version=rubric_version,
         open_persona=open_persona,
+        open_persona_hashes=open_persona_hashes,
         governance=governance,
     )
 
@@ -217,6 +524,13 @@ def build_caliper_health_report(
 
     gvg_rows = list(latest_gvg.values())
     human_surplus_sum = summarize_human_surplus(state_dir / "anchors" / "human_surplus.jsonl")
+    outer_triggers = detect_outer_loop_triggers(
+        state_dir,
+        active_certs=active_certs,
+        conveyor_sum=conveyor_sum,
+        governance=governance,
+        rubric_map=rubric_map,
+    )
     report = {
         "generated_at": utc_now_iso(),
         "active_rubric_version": rubric_version or None,
@@ -225,6 +539,7 @@ def build_caliper_health_report(
         "historical_unregistered_calipers": historical_rows,
         "turing_gold_vs_gold": gvg_rows,
         "human_surplus": human_surplus_sum,
+        "outer_loop_triggers": outer_triggers,
         "certified_count": sum(1 for r in rows if r["status"] == "CERTIFIED"),
         "demoted_count": sum(1 for r in rows if r["status"] != "CERTIFIED"),
     }
@@ -316,6 +631,28 @@ def build_caliper_health_report(
             "",
             f"- Recorded rounds: `{human_surplus_sum['total_rounds']}` | Trend: **`{human_surplus_sum['trend']}`** | Avg surplus: `{human_surplus_sum['avg_human_surplus']}` | Latest (`{hs_lat['run_id']}`): human=`{hs_lat['human_found']}`, machine overlap=`{hs_lat['overlap_found']}`, **surplus=`{hs_lat['human_surplus_findings']}`** (capture=`{hs_lat['machine_capture_of_human_rate']*100:.1f}%`)",
         ]
+
+    outer_sec_num = 5 if human_surplus_sum.get("total_rounds", 0) > 0 else 4
+    md_lines += [
+        "",
+        f"## {outer_sec_num}. Outer-Loop Health & Recalibration Triggers",
+        "",
+        f"- Recalibration required: **`{'YES' if outer_triggers['needs_outer_recalibration'] else 'NO'}`** (blocking={outer_triggers['blocking_count']}, `calibrate` human_miss={outer_triggers['calibrate_human_miss_count']}, `sealed`={outer_triggers['sealed_docs']}, out-of-rubric READY={len(outer_triggers['out_of_rubric_ready_ids'])})",
+    ]
+    if outer_triggers.get("latest_audit") or outer_triggers.get("latest_turing"):
+        la = outer_triggers.get("latest_audit") or {}
+        lt = outer_triggers.get("latest_turing") or {}
+        fmt_p = lambda v: f"{v*100:.1f}%" if isinstance(v, (int, float)) else "—"
+        md_lines.append(
+            f"- Latest Inner-Loop Telemetry: open prose pass=`{fmt_p(la.get('open_prose_pass_rate'))}`, "
+            f"clean signoff=`{fmt_p(la.get('clean_signoff_rate'))}`, redpen edits=`{la.get('open_redpen_edits', '—')}`, "
+            f"Paired Turing fool=`{fmt_p(lt.get('turing_fool_rate'))}`"
+        )
+    if outer_triggers["triggers"]:
+        for trg in outer_triggers["triggers"]:
+            md_lines.append(f"- **[{trg['severity'].upper()}] `{trg['code']}`**: {trg['message']}")
+    else:
+        md_lines.append("- No outer-loop drift or saturation alarms detected.")
 
     md_text = "\n".join(md_lines) + "\n"
     report["markdown"] = md_text

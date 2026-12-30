@@ -29,6 +29,44 @@
     "raw_decision_readiness_1_5": {"type": "integer", "minimum": 1, "maximum": 5},
     "verdict": {"type": "string", "enum": ["PASS", "CONDITIONAL_PASS", "FAIL"]},
     "summary": {"type": "string"},
+    "latency_gate": {"type": "object"},
+    "redpen_edit_count": {"type": "integer", "minimum": 0},
+    "redpen_delete_chars": {"type": "integer", "minimum": 0},
+    "redpen_edit_chars": {"type": "integer", "minimum": 0},
+    "substantive_delete_ratio": {"type": "number", "minimum": 0, "maximum": 1},
+    "redpen_churn_ratio": {"type": "number", "minimum": 0, "maximum": 1},
+    "suspect_total": {"type": "integer", "minimum": 0},
+    "suspect_proven_rejectable": {"type": "integer", "minimum": 0},
+    "suspect_dismissed_real_convention": {"type": "integer", "minimum": 0},
+    "suspect_hypotheses": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["quote", "suspect_reason", "blocks_argument_or_action", "consistent_with_real_docs", "reverse_proof", "proven_rejectable"],
+        "properties": {
+          "quote": {"type": "string", "minLength": 1},
+          "suspect_reason": {"type": "string", "minLength": 1},
+          "blocks_argument_or_action": {"type": "boolean"},
+          "consistent_with_real_docs": {"type": "boolean"},
+          "reverse_proof": {"type": "string", "minLength": 1},
+          "proven_rejectable": {"type": "boolean"}
+        }
+      }
+    },
+    "redpen_edits": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["op", "quote", "replacement", "reason_category", "reason"],
+        "properties": {
+          "op": {"type": "string", "enum": ["DELETE", "REPLACE", "INSERT"]},
+          "quote": {"type": "string"},
+          "replacement": {"type": "string"},
+          "reason_category": {"type": "string"},
+          "reason": {"type": "string", "minLength": 1}
+        }
+      }
+    },
     "findings": {
       "type": "array",
       "items": {

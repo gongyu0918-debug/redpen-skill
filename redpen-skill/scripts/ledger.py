@@ -473,8 +473,14 @@ def score_calibration(
             op_ok = (not exp_ops) or (str(ed.get("op") or "").upper() in exp_ops)
             cat_ok = (not exp_cats) or (str(ed.get("reason_category") or "").lower() in exp_cats)
             kw_ok = (not exp_kws) or any(kw in blob for kw in exp_kws)
-            # Hit if operation matches AND either category or concrete keyword overlaps (or both unspecified)
-            if op_ok and ((exp_cats and cat_ok) or (exp_kws and kw_ok) or (not exp_cats and not exp_kws)):
+            # When concrete keywords are specified, require keyword overlap so unrelated edits of the same category cannot fake a hit.
+            if exp_kws:
+                if op_ok and kw_ok:
+                    return True
+            elif exp_cats:
+                if op_ok and cat_ok:
+                    return True
+            elif op_ok:
                 return True
         return False
 
@@ -521,10 +527,23 @@ def score_calibration(
         missed_cases: list[str] = []
         fp_cases: list[dict[str, Any]] = []
         known_slip_cases: list[dict[str, Any]] = []
+        is_checklist_rev = any(r.get("review_mode") == "checklist" for r in rlist) or (
+            not any(r.get("review_mode") == "open" for r in rlist) and rev.endswith("_checklist")
+        )
+        open_only_hm_ids = {
+            cid
+            for cid, e in gt.items()
+            if str(e.get("source_kind") or "").strip().lower() == "human_miss"
+            and e.get("expected_verdict") == "PASS"
+            and not (e.get("expected_rubric_ids") or [])
+        }
+        expected_cases_for_rev = len(gt) - (len(open_only_hm_ids) if is_checklist_rev else 0)
 
         for r in rlist:
             cid = r["case_id"]
             if cid not in gt:
+                continue
+            if is_checklist_rev and cid in open_only_hm_ids:
                 continue
             exp = gt[cid]
             src_kind = str(exp.get("source_kind") or "real_clean").strip().lower()
@@ -676,7 +695,7 @@ def score_calibration(
         pos_n = tp + fn
         neg_n = fp + tn
         total_evaluated = pos_n + neg_n
-        coverage = round(total_evaluated / max(1, len(gt)), 4)
+        coverage = round(total_evaluated / max(1, expected_cases_for_rev), 4)
         recall: float | None = round(tp / pos_n, 4) if pos_n else None
         errata_recall = round(errata_tp / (errata_tp + errata_fn), 4) if (errata_tp + errata_fn) else None
         hard_miss_n = hard_miss_tp + hard_miss_fn
@@ -760,18 +779,22 @@ def score_calibration(
         high_ok = True if high_fpr is None else (high_fpr <= max_fpr)
         p0_ok = allow_clean_p0 or ((high_p0 == 0) if has_tiered else (clean_p0_cases == 0))
         pol_viols = int(pv_map.get(rev, 0))
-        is_checklist_rev = any(r.get("review_mode") == "checklist" for r in rlist) or (
-            not any(r.get("review_mode") == "open" for r in rlist) and rev.endswith("_checklist")
-        )
         rubric_id_rec = round(rubric_hits / rubric_total, 4) if rubric_total else 1.0
         defect_loc_rec = round(dim_or_id_hits / rubric_total, 4) if rubric_total else None
+        require_hard_hm = bool(gov.get("calibration_require_hard_human_miss", False))
+        block_len_dist = bool(gov.get("calibration_block_length_distortion", True))
+        req_tier_mono = bool(gov.get("calibration_require_tier_monotonicity", True))
         gate_failure_reasons: list[str] = []
         if coverage < min_coverage:
-            gate_failure_reasons.append(f"LOW_COVERAGE: {coverage:.1%} < {min_coverage:.1%} ({total_evaluated}/{len(gt)})")
+            gate_failure_reasons.append(f"LOW_COVERAGE: {coverage:.1%} < {min_coverage:.1%} ({total_evaluated}/{expected_cases_for_rev})")
         if pos_n == 0:
             gate_failure_reasons.append("NO_DEFECT_CASES_EVALUATED: split lacks defect/errata cases required to prove recall")
         elif recall is not None and recall < min_recall:
             gate_failure_reasons.append(f"LOW_RECALL: {recall:.1%} < {min_recall:.1%}")
+        if (not is_checklist_rev) and require_hard_hm and hard_miss_n == 0:
+            gate_failure_reasons.append(
+                "MISSING_HARD_HUMAN_MISS_CASES: open certification requires labeled source_kind='human_miss' subtle-flaw controls"
+            )
         if hard_miss_n > 0 and hard_human_miss_recall is not None and hard_human_miss_recall < min_hard_miss_recall:
             gate_failure_reasons.append(
                 f"LOW_HARD_HUMAN_MISS_RECALL: {hard_human_miss_recall:.1%} < {min_hard_miss_recall:.1%} "
@@ -781,6 +804,14 @@ def score_calibration(
             gate_failure_reasons.append(
                 f"HIGH_CLEAN_REDPEN_CHURN: high-tier clean surgical edit churn {clean_redpen_churn_rate:.1%} > {max_clean_redpen_churn:.1%} "
                 "(over-editing unmodified authoritative originals)"
+            )
+        if block_len_dist and length_distortion_reasons:
+            gate_failure_reasons.append(
+                "LENGTH_TAIL_DISTORTION: " + "; ".join(length_distortion_reasons[:2])
+            )
+        if req_tier_mono and tier_mono is False:
+            gate_failure_reasons.append(
+                "TIER_MONOTONICITY_INVERTED: high-tier FPR exceeded low-tier FPR or readiness was inverted"
             )
         valid_dims_all = {str(v.get("dimension") or "").strip() for v in rubric_map.values() if v.get("dimension")}
         gt_unlabeled_defects = 0
@@ -819,7 +850,7 @@ def score_calibration(
         passed_gate = len(gate_failure_reasons) == 0
         per_reviewer[rev] = {
             "evaluated_cases": total_evaluated,
-            "expected_cases": len(gt),
+            "expected_cases": expected_cases_for_rev,
             "coverage_rate": coverage,
             "tp": tp,
             "fn": fn,

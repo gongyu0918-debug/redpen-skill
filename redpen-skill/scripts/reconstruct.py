@@ -2148,22 +2148,32 @@ def import_turing_verdicts(
                 untriggered_turing_cases.append(cid)
 
     tur_complete = prim_stats["expected_judge_pairs"] > 0 and prim_stats["coverage_rate"] >= 0.95
+    min_fool = float((governance or {}).get("min_turing_fool_rate", 0.25))
+    req_gvg = bool((governance or {}).get("require_gvg_for_sandbox", True))
+    turing_gate_failures: list[str] = []
+    if not tur_complete:
+        turing_gate_failures.append(f"LOW_COVERAGE: {prim_stats['coverage_rate']:.1%} < 95.0%")
+    if bool(key_obj.get("truncated")):
+        turing_gate_failures.append("TRUNCATED_INPUTS: truncated Turing packet cannot certify quality")
+    if prim_stats["turing_fool_rate"] < min_fool:
+        turing_gate_failures.append(f"LOW_TURING_FOOL_RATE: {prim_stats['turing_fool_rate']:.1%} < {min_fool:.1%}")
+    if prim_stats["swap_consistency"] < 0.70:
+        turing_gate_failures.append(f"LOW_SWAP_CONSISTENCY: {prim_stats['swap_consistency']:.1%} < 70.0%")
+    if avg_fr is not None and avg_fr < 0.85:
+        turing_gate_failures.append(f"LOW_FACT_RETENTION: {avg_fr:.1%} < 85.0%")
+    if lguard["status"] not in ("OK", "UNKNOWN"):
+        turing_gate_failures.append(f"LENGTH_GUARD_FAILED: {lguard['status']}")
+    if req_gvg and not gvg_qualified:
+        turing_gate_failures.append(f"GVG_UNQUALIFIED_JUDGES: {gvg_unqualified}")
+    if untriggered_turing_cases:
+        turing_gate_failures.append(f"SKILL_NOT_TRIGGERED: {untriggered_turing_cases[:5]}")
+    if bool(shadow_stats and shadow_stats.get("overfit_warning")):
+        turing_gate_failures.append("SHADOW_OVERFIT_WARNING")
+    turing_ok = len(turing_gate_failures) == 0
+
     if eff_sandbox is not None:
         from sandbox import record_sandbox_evaluation
 
-        min_fool = float((governance or {}).get("min_turing_fool_rate", 0.25))
-        req_gvg = bool((governance or {}).get("require_gvg_for_sandbox", True))
-        turing_ok = (
-            tur_complete
-            and not bool(key_obj.get("truncated"))
-            and prim_stats["turing_fool_rate"] >= min_fool
-            and prim_stats["swap_consistency"] >= 0.70
-            and (avg_fr is None or avg_fr >= 0.85)
-            and lguard["status"] in ("OK", "UNKNOWN")
-            and (gvg_qualified or not req_gvg)
-            and not untriggered_turing_cases
-            and not bool(shadow_stats and shadow_stats.get("overfit_warning"))
-        )
         # Separate exported population (locked on failure) vs actually evaluated population (required to supersede prior failures)!
         exported_cids = sorted(key_obj.get("expected_case_ids") or sorted(seen_cids))
         exported_hashes = sorted({case_hashes[c] for c in exported_cids if case_hashes.get(c)})
@@ -2196,6 +2206,7 @@ def import_turing_verdicts(
                 "gvg_qualified": gvg_qualified,
                 "gvg_unqualified_judges": gvg_unqualified,
                 "untriggered_cases": untriggered_turing_cases,
+                "gate_failure_reasons": turing_gate_failures,
             },
         )
 
@@ -2236,6 +2247,8 @@ def import_turing_verdicts(
         "arm": evaluated_arm,
         "run_kind": eff_kind,
         "counts_as_progress": counts_progress,
+        "passed": turing_ok,
+        "gate_failure_reasons": turing_gate_failures,
         "fresh_pair_count": len(fresh_cids),
         "retest_pair_count": len(retest_cids),
         "unverified_freshness_count": len(unverified_fresh_cids),

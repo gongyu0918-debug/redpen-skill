@@ -36,8 +36,15 @@ sealed (release holdout) -> eval (skill evaluation) -> calibrate (caliper tuning
   - `defect_localization_recall >= 0.50` in checklist mode (proving the reviewer caught the expected defect dimension/clause rather than guessing PASS/FAIL)
   - `weighted_clean_fpr <= 0.10`
   - `high_tier_p0 == 0`
+  - `length_distortion_alarm == false` (no 5-bucket tail FPR spike or readiness collapse) and `tier_monotonicity_ok != false`
+  - active `open_persona_sha256` matches the current dual-track persona (legacy single-track personas are automatically upgraded with Track-2 `redpen_edits` and invalidated as `STALE_OPEN_PERSONA` until re-certified)
   - zero rubric-ID, schema, or severity-cap policy violations
-- Active certifications are bound to the active `rubric_version` and re-verified from evidence across `caliper-health`, `status`, and `audit-import --require-certified`.
+- Active certifications are bound to BOTH active `rubric_version` and `open_persona_sha256`, and re-verified from evidence across `caliper-health`, `status`, and `audit-import --require-certified`.
+- **Automatic Outer-Loop Re-Engagement (`NEEDS_OUTER_RECALIBRATION`)**: Calibration is NOT one-shot. `status --markdown` and `caliper-health --markdown` automatically switch the workflow back to the Outer Loop whenever:
+  1. **Caliber Blindness Scissor**: single-draft open prose pass rate reaches `>= 90%` while Paired Turing fool rate remains `< 25%` (proving calipers are saturated on easy defects);
+  2. **Uncalibrated `human_miss` Pool / Unresolved Human Surplus**: new `human_miss` controls or `human_surplus_findings > 0` exist without a subsequent `val` open re-certification;
+  3. **Out-of-Rubric Watchlist Backlog**: `>= 3` `turing_*` / `redpen_*` / `open_*` modes hit `READY_TO_PROMOTE`;
+  4. **Corpus Exhaustion**: `sealed` pool runs dry and inner-loop runs drop to 0 fresh pairs.
 - If a rubric clause triggers repeated false positives on high-tier real documents, tighten or delete the rubric clause first — never weaken the skill to appease a broken rubric.
 
 ## 3. Gold-vs-Gold Anti-Bias Audit & Length Distortion Check

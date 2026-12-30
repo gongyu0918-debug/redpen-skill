@@ -282,24 +282,157 @@ def infer_recipient_role(text: str, genre: str, source_brief: str = "", domain: 
     return f"Senior decision-maker receiving this {g or 'document'}"
 
 
-def resolve_open_persona(cfg: dict[str, Any], persona_key: str = "", *, use_zh: bool = False) -> tuple[str, str]:
-    """Resolve open-review persona name & prompt text ('strict_recipient' | 'strict_academic' | 'strict_editor')."""
-    key = (persona_key or "").strip().lower()
-    if key in ("strict_academic", "academic", "academic_reviewer", "peer_reviewer"):
-        return "strict_academic", (STRICT_ACADEMIC_PERSONA_ZH if use_zh else STRICT_ACADEMIC_PERSONA_EN)
-    if key in ("strict_editor", "editor", "chief", "director"):
-        return "strict_editor", (STRICT_EDITOR_PERSONA_ZH if use_zh else STRICT_EDITOR_PERSONA_EN)
-    if key in ("strict_recipient", "recipient", "impatient", "adversarial"):
-        return "strict_recipient", (STRICT_RECIPIENT_PERSONA_ZH if use_zh else STRICT_RECIPIENT_PERSONA_EN)
+_REDPEN_TRACK2_ADDENDUM_EN = (
+    " [Track 2 · Minimal Red-Pen Surgery (`redpen_edits`)]: EVEN WHEN `verdict` IS `PASS`, check as a busy executive with a red pen before signing — "
+    "if the draft wastes space restating facts already in `incoming_context`, adds redundant pronouns/headings, downgrades or muddies roles, or slips in hollow template phrasing, "
+    "list minimal surgical `DELETE` / `REPLACE` / `INSERT` operations in `redpen_edits`. "
+    "STRICT ANTI-PARAPHRASE RULE: never perform cosmetic synonym swaps; on crisp, authentic human originals, return `\"redpen_edits\": []`."
+)
 
-    cfg_persona = str((cfg.get("rubric") or {}).get("open_review_persona") or "").strip()
-    dom = str(cfg.get("domain") or "").strip().lower()
-    if cfg_persona:
-        tag = "strict_academic" if "academic" in dom else "strict_recipient"
-        return tag, cfg_persona
-    if "academic" in dom:
-        return "strict_academic", (STRICT_ACADEMIC_PERSONA_ZH if use_zh else STRICT_ACADEMIC_PERSONA_EN)
-    return "strict_recipient", (STRICT_RECIPIENT_PERSONA_ZH if use_zh else STRICT_RECIPIENT_PERSONA_EN)
+_REDPEN_TRACK2_ADDENDUM_ZH = (
+    " 【第二轨 · 克制红笔手术（redpen_edits）】：即便稿件可放行 PASS，也请站在处长/签发领导视角问一句“签发前我会拿红笔当场划掉或改掉哪几处？”——"
+    "重点捕捉不够退稿但明显不如真稿干脆的中层毛病：例如对照 `incoming_context`（收文方已知的来文/请示前提）复述来文赘述、多余称谓、机械降级或写偏主体动作、强塞套话帽子/小标题或明显机器腔，"
+    "在 `redpen_edits` 中列出极简 `DELETE` / `REPLACE` / `INSERT` 修改。"
+    "【防手痒铁律】严禁同义换词或风格微调；若真稿本身干脆利落、无需动刀，必须诚实返回空数组 `\"redpen_edits\": []`！"
+)
+
+_ESCALATED_GUILT_REVERSE_PROOF_EN = (
+    " [SATURATION ESCALATION · Enhanced Guilt-Presumption & Reverse-Proof Protocol]: Standard single-draft checks have approached 100% pass saturation. "
+    "Do NOT rubber-stamp polished prose! Before passing ANY draft, you MUST execute three strict adversarial steps in `suspect_hypotheses`: "
+    "(1) Suspect Generation (Hunt Concrete High-AI / Fidelity Flaws): strongly presume the draft is AI-generated; list 1–3 concrete quote-backed suspect signals across three high-yield lenses: "
+    "(a) Source Fidelity & Scope Boundary (when `source_brief`/`incoming_context` is given: did the draft invent procedural outcomes, commitments, or distribution scopes NOT in the brief, restate known incoming facts, or dilute/alter fixed institutional or technical terms from the brief?); "
+    "(b) Genre Fit & Textbook AI Over-Engineering (forcing uniform abstract noun-phrase subheadings onto a short flowing document, burying a standalone overarching/effective-date clause inside a sub-item, converting an unnumbered closing instruction into a parallel numbered item, or writing mechanical recap prose instead of direct complete lists); "
+    "(c) Argument/Action Gaps & Tone Slips (unsupported conclusions, vague or shifting actors, redundant prefixes/titles, hollow template booster tails). "
+    "(2) Rigorous Reverse-Proof (`reverse_proof`): for EACH suspect, test BOTH (a) `blocks_argument_or_action` (does this genuinely alter authority/fidelity/actionability or betray unmistakable non-human AI writing?) "
+    "and (b) `consistent_with_real_docs` (would a benchmark authoritative human original in this EXACT genre legitimately write this way?). "
+    "ANTI-RATIONALIZATION RULE: NEVER excuse unprompted source extrapolation, altered fixed terms, or textbook AI restructuring with 'maybe some office/author writes it like this' — only true genre/statutory conventions (standard formulas, attachment references, public-release redactions, or harmless web-capture chrome) count as `consistent_with_real_docs: true`! "
+    "(3) Verdict Promotion: ONLY if `blocks_argument_or_action: true` AND `consistent_with_real_docs: false`, mark `proven_rejectable: true` and promote it into `findings` as a formal high-AI / substantive rejection (`CONDITIONAL_PASS` or `FAIL`). "
+    "If genuine real-doc convention applies (`consistent_with_real_docs: true`), honestly dismiss (`proven_rejectable: false`) and PASS clean originals with `redpen_edits: []`!"
+)
+
+_ESCALATED_GUILT_REVERSE_PROOF_ZH = (
+    " 【饱和升级模式 · 增强有罪推定 + 反向证伪把关】：常规单篇检测已趋近 100% 通过率（预设初筛进入饱和失效区），严禁因为文字表面工整就顺手放行！"
+    "对每篇稿件必须先完成三步严苛反向论证并写入 `suspect_hypotheses`："
+    "① 强制列疑（聚焦三类高发 AI/隐蔽硬伤罗盘）：先默认本稿大概率是 AI 代写，逐篇对照 `source_brief`（来料速记/要求）与 `incoming_context`（收文方已知前提）重点排查并列 1–3 个带原文引述的疑点："
+    "(a) 来料边界与术语忠实度：是否凭空增补了来料未载的程序定论、后续承诺或分发/抄送范围，是否啰嗦复述收文方已知的来文内容，或为了避词而篡改稀释来料中的固定法定/专业/制度术语；"
+    "(b) 体裁体式与教科书式 AI 过度规整：是否违背该文种短/长篇自然结构，把本应直叙的短文机械硬拆成清一色的抽象名词短语小标题、把统领全文的生效/兜底条款塞进分条尾巴或强行编入并列序号，或把应直接列明的完整清单改写成凑数式汇报/提纲；"
+    "(c) 论证落地与权责语感：是否存在结论缺依据、主语/责任主体疏离模糊、冗余重复称谓/前缀、叠音语病或空洞对称套话尾句；"
+    "② 严苛反向论证（reverse_proof）：逐条做两项检验——(a) `blocks_argument_or_action`：该疑点是否确实改变权责/来料忠实度、阻碍结论成立或执行落地，或构成确凿的高 AI 非真稿特征？(b) `consistent_with_real_docs`：同级别、同文种的权威标杆真实原稿是否本来就应如此书写？"
+    "【反和稀泥铁律】绝不允许用“也许个别单位/作者偶尔也这么写”替凭空增补未载程序、篡改固定术语或教科书式过度重构开脱；只有真正属于该文种的法定/成熟真实惯例（如标准行业套语、正文外公开版脱敏省略、无伤大雅的网页采集残符等）才判 `consistent_with_real_docs: true`！"
+    "③ 成立即打回：凡同时满足 `blocks_argument_or_action: true` 且 `consistent_with_real_docs: false`，必须设 `proven_rejectable: true` 并升格写入 `findings` 作为高 AI 味或实质缺陷打回（`CONDITIONAL_PASS` 或 `FAIL`）；"
+    "若确属真实权威原稿惯例（`consistent_with_real_docs: true`），则诚实设 `proven_rejectable: false` 排除疑点、保护真稿零误杀；不够退稿但明显不如真稿干脆的，则下沉写入 `redpen_edits`。"
+)
+
+
+def open_persona_sha256(persona_txt: str) -> str:
+    """Stable 16-hex SHA-256 fingerprint of an open-review persona prompt."""
+    norm = re.sub(r"\s+", " ", (persona_txt or "").strip())
+    return sha256_text(norm)[:16]
+
+
+def resolve_open_persona(
+    cfg: dict[str, Any],
+    persona_key: str = "",
+    *,
+    use_zh: bool = False,
+    strictness: str = "standard",
+) -> tuple[str, str]:
+    """Resolve open-review persona name & dual-track prompt text ('standard' or 'escalated' guilt-presumption)."""
+    key = (persona_key or "").strip().lower()
+    st_mode = (strictness or "standard").strip().lower()
+    if st_mode not in ("standard", "escalated"):
+        st_mode = "standard"
+
+    tag = ""
+    base_txt = ""
+    if key in ("strict_academic", "academic", "academic_reviewer", "peer_reviewer"):
+        tag, base_txt = "strict_academic", (STRICT_ACADEMIC_PERSONA_ZH if use_zh else STRICT_ACADEMIC_PERSONA_EN)
+    elif key in ("strict_editor", "editor", "chief", "director"):
+        tag, base_txt = "strict_editor", (STRICT_EDITOR_PERSONA_ZH if use_zh else STRICT_EDITOR_PERSONA_EN)
+    elif key in ("strict_recipient", "recipient", "impatient", "adversarial"):
+        tag, base_txt = "strict_recipient", (STRICT_RECIPIENT_PERSONA_ZH if use_zh else STRICT_RECIPIENT_PERSONA_EN)
+    else:
+        cfg_persona = str((cfg.get("rubric") or {}).get("open_review_persona") or "").strip()
+        dom = str(cfg.get("domain") or "").strip().lower()
+        if cfg_persona:
+            tag = "strict_academic" if "academic" in dom else "strict_recipient"
+            has_track2 = ("redpen_edits" in cfg_persona) or ("红笔" in cfg_persona)
+            if not has_track2:
+                addendum = _REDPEN_TRACK2_ADDENDUM_ZH if _is_cjk_heavy(cfg_persona) else _REDPEN_TRACK2_ADDENDUM_EN
+                cfg_persona = cfg_persona + addendum
+            base_txt = cfg_persona
+        elif "academic" in dom:
+            tag, base_txt = "strict_academic", (STRICT_ACADEMIC_PERSONA_ZH if use_zh else STRICT_ACADEMIC_PERSONA_EN)
+        else:
+            tag, base_txt = "strict_recipient", (STRICT_RECIPIENT_PERSONA_ZH if use_zh else STRICT_RECIPIENT_PERSONA_EN)
+
+    if st_mode == "escalated":
+        is_zh_txt = _is_cjk_heavy(base_txt) or use_zh
+        esc_add = _ESCALATED_GUILT_REVERSE_PROOF_ZH if is_zh_txt else _ESCALATED_GUILT_REVERSE_PROOF_EN
+        if "suspect_hypotheses" not in base_txt:
+            base_txt = base_txt + esc_add
+    return tag, base_txt
+
+
+def accepted_open_persona_hashes(
+    cfg: dict[str, Any],
+    persona_key: str = "",
+    *,
+    strictness: str = "standard",
+) -> set[str]:
+    """Return valid active open_persona_sha256 fingerprints for this profile & strictness ('standard' | 'escalated' | 'auto')."""
+    st_mode = (strictness or "standard").strip().lower()
+    modes = ("standard", "escalated") if st_mode == "auto" else (st_mode,)
+    hashes: set[str] = set()
+    for m in modes:
+        _, p_en = resolve_open_persona(cfg, persona_key, use_zh=False, strictness=m)
+        _, p_zh = resolve_open_persona(cfg, persona_key, use_zh=True, strictness=m)
+        hashes.add(open_persona_sha256(p_en))
+        hashes.add(open_persona_sha256(p_zh))
+    return hashes
+
+
+def detect_saturation_escalation(
+    state_dir: Path,
+    *,
+    governance: dict[str, Any] | None = None,
+) -> tuple[bool, str]:
+    """Check whether standard single-draft auditing has saturated (>=90% prose pass without meeting Turing/signoff targets)."""
+    from caliper_health import detect_outer_loop_triggers
+
+    gov = dict(DEFAULT_GOVERNANCE)
+    if governance:
+        gov.update(governance)
+    sat_pass_thr = float(gov.get("outer_loop_scissor_pass_rate", 0.90))
+    min_stop_turing = float(gov.get("stop_signal_min_turing_fool_rate", 0.35))
+    max_stop_rp = float(gov.get("stop_signal_max_redpen_rate", 0.20))
+
+    info = detect_outer_loop_triggers(state_dir, governance=gov)
+    la = info.get("latest_audit")
+    lt = info.get("latest_turing")
+    if not isinstance(la, dict):
+        return False, "no_prior_audit_runs"
+    prose_pass = la.get("open_prose_pass_rate")
+    if not isinstance(prose_pass, (int, float)) or float(prose_pass) < sat_pass_thr:
+        return False, f"standard_not_saturated (open_prose_pass_rate={prose_pass})"
+
+    reasons: list[str] = []
+    if isinstance(lt, dict) and lt.get("turing_fool_rate") is not None and float(lt["turing_fool_rate"]) < min_stop_turing:
+        reasons.append(
+            f"latest audit prose pass={float(prose_pass):.1%} (>={sat_pass_thr:.0%}) while Paired Turing fool={float(lt['turing_fool_rate']):.1%} (<{min_stop_turing:.0%})"
+        )
+    cs = la.get("clean_signoff_rate")
+    if isinstance(cs, (int, float)) and (1.0 - float(cs)) > max_stop_rp:
+        reasons.append(
+            f"latest audit prose pass={float(prose_pass):.1%} yet clean_signoff_rate is only {float(cs):.1%} (redpen surgery still active)"
+        )
+    if not reasons and lt is None and float(prose_pass) >= 0.95:
+        reasons.append(
+            f"latest audit prose pass hit {float(prose_pass):.1%} (>=95%) with no Paired Turing convergence yet"
+        )
+    if reasons:
+        return True, "; ".join(reasons)
+    return False, "converged_without_escalation"
 
 
 _REDPEN_VALID_OPS = {"DELETE", "REPLACE", "INSERT"}
@@ -379,6 +512,47 @@ def _sanitize_redpen_edits(raw_edits: Any, *, doc_chars: int = 0) -> tuple[list[
     }
 
 
+def _sanitize_suspect_hypotheses(raw_hyps: Any) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Sanitize escalated guilt-presumption suspect hypotheses & enforce real-doc reverse-proof dismissal guard."""
+    if not isinstance(raw_hyps, list):
+        return [], {"suspect_total": 0, "suspect_proven_rejectable": 0, "suspect_dismissed_real_convention": 0}
+    cleaned: list[dict[str, Any]] = []
+    proven_n = 0
+    dismissed_n = 0
+    for item in raw_hyps[:6]:
+        if not isinstance(item, dict):
+            continue
+        q_ok, q_s = is_substantive_text(item.get("quote"), min_chars=2, min_cjk=1)
+        sr_ok, sr_s = is_substantive_text(item.get("suspect_reason"), min_chars=3, min_cjk=2)
+        rp_ok, rp_s = is_substantive_text(item.get("reverse_proof"), min_chars=3, min_cjk=2)
+        if not (q_ok and sr_ok and rp_ok):
+            continue
+        blocks = parse_bool_strict(item.get("blocks_argument_or_action", False))
+        real_ok = parse_bool_strict(item.get("consistent_with_real_docs", False))
+        raw_proven = parse_bool_strict(item.get("proven_rejectable", False))
+        # Hard anti-FP guard: if reverse-proof finds authentic real docs legitimately write this way, it CANNOT be proven rejectable!
+        proven = bool(raw_proven and blocks and (not real_ok))
+        if proven:
+            proven_n += 1
+        elif real_ok or (not proven):
+            dismissed_n += 1
+        cleaned.append(
+            {
+                "quote": q_s[:400],
+                "suspect_reason": sr_s[:240],
+                "blocks_argument_or_action": blocks,
+                "consistent_with_real_docs": real_ok,
+                "reverse_proof": rp_s[:360],
+                "proven_rejectable": proven,
+            }
+        )
+    return cleaned, {
+        "suspect_total": len(cleaned),
+        "suspect_proven_rejectable": proven_n,
+        "suspect_dismissed_real_convention": dismissed_n,
+    }
+
+
 def _sanitize_verdict(
     raw_obj: dict[str, Any],
     *,
@@ -438,6 +612,12 @@ def _sanitize_verdict(
         rp_edits, rp_metrics = _sanitize_redpen_edits(raw_obj.get("redpen_edits"), doc_chars=doc_chars)
         out["redpen_edits"] = rp_edits
         out.update(rp_metrics)
+    proven_hypotheses: list[dict[str, Any]] = []
+    if review_mode == "open" and "suspect_hypotheses" in raw_obj:
+        hyps, hyp_metrics = _sanitize_suspect_hypotheses(raw_obj.get("suspect_hypotheses"))
+        out["suspect_hypotheses"] = hyps
+        out.update(hyp_metrics)
+        proven_hypotheses = [h for h in hyps if h.get("proven_rejectable") is True]
 
     policy_violations: list[str] = []
     cleaned_findings: list[dict[str, Any]] = []
@@ -510,6 +690,24 @@ def _sanitize_verdict(
         )
 
     out["findings"] = cleaned_findings
+    # Escalated reverse-proof promotion: if a suspect passed BOTH blocks_argument_or_action=true AND consistent_with_real_docs=false
+    # (proven_rejectable=true) yet the judge forgot to promote it into findings, auto-promote it cleanly into a P1 finding!
+    if review_mode == "open" and proven_hypotheses and not [f for f in cleaned_findings if f["recommended_carrier"] not in NON_REAL_CARRIERS and f["severity"] in ("P0", "P1")]:
+        for ph in proven_hypotheses[:3]:
+            cleaned_findings.append(
+                {
+                    "rubric_id": "OPEN_NEW",
+                    "failure_mode_id": "reverse_proven_ai_or_logic_flaw",
+                    "severity": "P1",
+                    "evidence_quote": ph["quote"],
+                    "reason": f"{ph['suspect_reason']} [Reverse-proof: {ph['reverse_proof']}]"[:360],
+                    "basis": "escalated_reverse_proof",
+                    "recommended_carrier": "L2_domain_leaf",
+                }
+            )
+        out["findings"] = cleaned_findings
+        if raw_v == "PASS":
+            raw_v = "CONDITIONAL_PASS"
     real_fs = [f for f in cleaned_findings if f["recommended_carrier"] not in NON_REAL_CARRIERS]
     has_p0 = any(f["severity"] == "P0" for f in real_fs)
     has_p1 = any(f["severity"] == "P1" for f in real_fs)
@@ -590,25 +788,9 @@ def _apply_strict_recipient_gates(
                 out.pop("decision_readiness_1_5", None)
     findings = list(out.get("findings") or [])
 
-    if latency_info and latency_info.get("status") != "OK":
-        sev = latency_info.get("severity")
-        if sev in ("P0", "P1", "P2"):
-            already = any(
-                f.get("failure_mode_id") == "excessive_draft_latency" or f.get("rubric_id") == "OPEN_UX_LATENCY"
-                for f in findings
-            )
-            if not already:
-                findings.append(
-                    {
-                        "rubric_id": "OPEN_UX_LATENCY",
-                        "failure_mode_id": "excessive_draft_latency",
-                        "severity": sev,
-                        "evidence_quote": f"chars={latency_info['chars']}, wall_sec={latency_info['wall_sec']}s (ceiling {latency_info['fail_sec']}s)",
-                        "reason": latency_info["feedback"],
-                        "basis": f"UX_LATENCY_{latency_info['length_tier'].upper()}_{latency_info['status']}",
-                        "recommended_carrier": "L1_engine_or_script",
-                    }
-                )
+    # Keep engineering UX latency strictly separated from prose findings so slow wall-clock runs never mask a 100%-passing prose judge or pollute prose watchlists!
+    if latency_info is not None:
+        out["latency_gate"] = dict(latency_info)
 
     out["findings"] = findings
     real_fs = [f for f in findings if f.get("recommended_carrier") not in NON_REAL_CARRIERS]
@@ -621,12 +803,11 @@ def _apply_strict_recipient_gates(
     if clamp_readiness and isinstance(dr, int):
         v = out.get("verdict")
         clamped = dr
+        # Only clamp downward on blocking/conditional rejections; NEVER inflate PASS drafts upward to >=4 (preserves honest 2-3 readiness & HOLLOW_ZERO_DEFECT alarms!)
         if v == "FAIL":
             clamped = min(dr, 2)
         elif v == "CONDITIONAL_PASS":
-            clamped = 3
-        elif v == "PASS":
-            clamped = max(dr, 4)
+            clamped = min(dr, 3)
         if clamped != dr:
             out["raw_decision_readiness_1_5"] = dr
             out["decision_readiness_1_5"] = clamped
@@ -652,6 +833,7 @@ def record_val_certifications(
     cal_report: dict[str, Any],
     reviewer_families: dict[str, str] | None = None,
     open_persona: str | None = None,
+    open_persona_sha256_val: str | None = None,
     dataset_sha256: str = "",
     packet_id: str = "",
     packet_created_at_ns: int = 0,
@@ -679,6 +861,7 @@ def record_val_certifications(
             "mode": mode,
             "rubric_version": rubric_version,
             "open_persona": open_persona if mode == "open" else None,
+            "open_persona_sha256": open_persona_sha256_val if mode == "open" else None,
             "dataset_sha256": dataset_sha256 or None,
             "run_id": run_id,
             "packet_id": packet_id or None,
@@ -701,6 +884,8 @@ def record_val_certifications(
             "clean_control_fpr": stats.get("weighted_clean_fpr", stats.get("clean_control_fpr")),
             "high_tier_fpr": stats.get("high_tier_fpr"),
             "clean_control_p0_cases": stats.get("high_tier_p0_cases", stats.get("clean_control_p0_cases")),
+            "length_distortion_alarm": bool(stats.get("length_distortion_alarm", False)),
+            "tier_monotonicity_ok": stats.get("tier_monotonicity_ok"),
             "policy_violation_count": stats.get("policy_violation_count", 0),
             "gate_failure_reasons": stats.get("gate_failure_reasons") or [],
         }
@@ -893,6 +1078,7 @@ def evaluate_active_certifications(
     rubric_version: str = "",
     governance: dict[str, Any] | None = None,
     open_persona: str | None = None,
+    open_persona_hashes: set[str] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Single authoritative eligibility evaluator used by audit-import, caliper-health, and status.
 
@@ -1046,6 +1232,24 @@ def evaluate_active_certifications(
             reasons.append(f"PERSONA_MISMATCH: certified with '{entry_persona}', requested '{open_persona}'")
             if status == "CERTIFIED":
                 status = "PERSONA_MISMATCH"
+        if open_persona_hashes and mode == "open":
+            entry_psha = str(
+                entry.get("open_persona_sha256")
+                or ((ev or {}).get("summary") or {}).get("open_persona_sha256")
+                or ""
+            ).strip()
+            if not entry_psha:
+                reasons.append(
+                    "STALE_OPEN_PERSONA: certified before dual-track redpen_edits persona binding; re-certify open reviewer on --split val"
+                )
+                if status == "CERTIFIED":
+                    status = "STALE_OPEN_PERSONA"
+            elif entry_psha not in open_persona_hashes:
+                reasons.append(
+                    f"STALE_OPEN_PERSONA: certified on persona hash '{entry_psha}', active persona hash is {sorted(open_persona_hashes)}"
+                )
+                if status == "CERTIFIED":
+                    status = "STALE_OPEN_PERSONA"
         if entry.get("passed_gate") is not True or (ev is not None and st.get("passed_gate") is not True):
             reasons.append(
                 f"FAILED_VAL_GATE: registry passed_gate={entry.get('passed_gate')!r}, "
@@ -1142,14 +1346,31 @@ def evaluate_active_certifications(
 
         min_hm_rec = float(gov.get("calibration_min_hard_miss_recall", 0.70))
         max_rp_churn = float(gov.get("calibration_max_clean_redpen_churn", 0.08))
+        req_hard_hm = bool(gov.get("calibration_require_hard_human_miss", False))
+        block_len_dist = bool(gov.get("calibration_block_length_distortion", True))
+        req_tier_mono = bool(gov.get("calibration_require_tier_monotonicity", True))
         hm_rec = st.get("hard_human_miss_recall", entry.get("hard_human_miss_recall"))
         rp_churn = st.get("clean_redpen_churn_rate", entry.get("clean_redpen_churn_rate"))
+        len_dist_alarm = bool(st.get("length_distortion_alarm", entry.get("length_distortion_alarm", False)))
+        tier_mono_val = st.get("tier_monotonicity_ok") if st.get("tier_monotonicity_ok") is not None else entry.get("tier_monotonicity_ok")
+        if mode == "open" and req_hard_hm and hm_rec is None:
+            reasons.append("MISSING_HARD_HUMAN_MISS_CERT: active governance requires hard_human_miss_recall on --split val")
+            if status == "CERTIFIED":
+                status = "FAILED_VAL_GATE"
         if hm_rec is not None and (not _is_finite_number(hm_rec) or float(hm_rec) < min_hm_rec):
             reasons.append(f"LOW_HARD_HUMAN_MISS_RECALL: {hm_rec} < {min_hm_rec}")
             if status == "CERTIFIED":
                 status = "FAILED_VAL_GATE"
         if rp_churn is not None and (not _is_finite_number(rp_churn) or float(rp_churn) > max_rp_churn):
             reasons.append(f"HIGH_CLEAN_REDPEN_CHURN: {rp_churn} > {max_rp_churn}")
+            if status == "CERTIFIED":
+                status = "FAILED_VAL_GATE"
+        if block_len_dist and len_dist_alarm:
+            reasons.append("LENGTH_TAIL_DISTORTION: reviewer failed 5-bucket length tail distortion check")
+            if status == "CERTIFIED":
+                status = "FAILED_VAL_GATE"
+        if req_tier_mono and tier_mono_val is False:
+            reasons.append("TIER_MONOTONICITY_INVERTED: reviewer penalized high-tier originals more than low-tier originals")
             if status == "CERTIFIED":
                 status = "FAILED_VAL_GATE"
 
@@ -1193,6 +1414,7 @@ def check_reviewer_certifications(
     rubric_version: str = "",
     governance: dict[str, Any] | None = None,
     open_persona: str | None = None,
+    open_persona_hashes: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Return warnings for any host reviewer lacking valid active val-split certification for mode & rubric."""
     evals = evaluate_active_certifications(
@@ -1200,6 +1422,7 @@ def check_reviewer_certifications(
         rubric_version=rubric_version,
         governance=governance,
         open_persona=open_persona,
+        open_persona_hashes=open_persona_hashes,
     )
     warnings: list[dict[str, Any]] = []
     for m in models:
@@ -1250,6 +1473,7 @@ def export_blind_packets(
     split: str = "all",
     mode: str = "checklist",
     open_persona: str = "",
+    strictness: str = "standard",
     shard_size: int = 5,
     gt_dir: Path | None = None,
 ) -> dict[str, Any]:
@@ -1266,6 +1490,20 @@ def export_blind_packets(
     priv_dir.mkdir(parents=True, exist_ok=True)
 
     items = [it for it in ground_truth if it.get("split") == split] if split in ("dev", "val") else list(ground_truth)
+    skipped_open_only_hm = 0
+    if mode == "checklist":
+        # Track-2-only human_miss subtle surgical cases (expected_verdict=PASS, no rubric IDs) belong strictly to open dual-track calibration.
+        filtered_items = [
+            it
+            for it in items
+            if not (
+                str(it.get("source_kind") or "").strip().lower() == "human_miss"
+                and it.get("expected_verdict") == "PASS"
+                and not (it.get("expected_rubric_ids") or [])
+            )
+        ]
+        skipped_open_only_hm = len(items) - len(filtered_items)
+        items = filtered_items
     if split in ("dev", "val") and not items:
         raise ValueError(f"No calibration ground truth cases found for split='{split}'")
     eff_seed = seed if seed else secrets.randbits(64)
@@ -1346,7 +1584,14 @@ def export_blind_packets(
     dataset_sha256 = sha256_text("\n".join(sorted(dataset_hash_parts)))[:16]
 
     use_zh = _is_cjk_heavy(sample_txt)
-    persona_tag, persona_txt = resolve_open_persona(cfg, open_persona, use_zh=use_zh)
+    eff_strictness = (strictness or "standard").strip().lower()
+    if eff_strictness == "auto":
+        esc_flag, _ = detect_saturation_escalation(state_dir, governance=cfg.get("governance"))
+        eff_strictness = "escalated" if esc_flag else "standard"
+    if eff_strictness not in ("standard", "escalated"):
+        eff_strictness = "standard"
+    persona_tag, persona_txt = resolve_open_persona(cfg, open_persona, use_zh=use_zh, strictness=eff_strictness)
+    persona_sha = open_persona_sha256(persona_txt) if mode == "open" else None
 
     chunks = _chunk_list(blind_cases, shard_size)
     shard_files: list[str] = []
@@ -1362,6 +1607,7 @@ def export_blind_packets(
                 "case_count": len(chunk),
                 "rubric": rubric if mode == "checklist" else None,
                 "open_persona": persona_txt if mode == "open" else None,
+                "strictness": eff_strictness if mode == "open" else None,
                 "cases": chunk,
             },
         )
@@ -1445,14 +1691,34 @@ def export_blind_packets(
 ```
 """
     else:
+        esc_instr_cal = (
+            "\n  3. **Track 3 (Escalated Guilt-Presumption & Reverse-Proof `suspect_hypotheses`)**: Standard checks have saturated — list 1–3 concrete suspect spans first, then run BOTH `blocks_argument_or_action` AND `consistent_with_real_docs` counter-verification in `reverse_proof`. Promote ONLY suspects where `blocks_argument_or_action: true` AND `consistent_with_real_docs: false` (`proven_rejectable: true`) into `findings`; DISMISS (`proven_rejectable: false`) whenever authentic real docs legitimately write that way!"
+            if eff_strictness == "escalated"
+            else ""
+        )
+        esc_json_cal = (
+            """,
+    "suspect_hypotheses": [
+      {{
+        "quote": "exact suspicious span",
+        "suspect_reason": "why this looks AI-written or logically flawed",
+        "blocks_argument_or_action": true,
+        "consistent_with_real_docs": false,
+        "reverse_proof": "counter-argument testing real-doc conventions and substantive impact",
+        "proven_rejectable": true
+      }}
+    ]"""
+            if eff_strictness == "escalated"
+            else ""
+        )
         prompt_md = f"""# RedPen Blind Calibration Packet (Adversarial Open Mode · Host Reviewer)
 
-- Mode: `open` (`{persona_tag}`) | Cases: `{len(blind_cases)}` | Shards: `{len(chunks)}`
+- Mode: `open` (`{persona_tag}` · strictness=`{eff_strictness}`) | Cases: `{len(blind_cases)}` | Shards: `{len(chunks)}`
 - **Strict Isolation**: Read ONLY your assigned shard JSON inside `blind/`. Never read any rubric or skill files, and NEVER search the web.
 - {shard_hint}
 - Adopt `open_persona` and each case's `recipient_role_hint` (and `incoming_context` if provided — facts the recipient ALREADY knows from their incoming request).
   1. **Track 1 (Rejection Gate)**: Presume drafts may be AI-written and reject ONLY for concrete, quote-backed blocking flaws. If free of blocking defects, pass honestly as `"PASS"` with `"findings": []`.
-  2. **Track 2 (Minimal Red-Pen Surgery `redpen_edits`)**: Even if `"verdict": "PASS"`, if a busy director would cross out redundant restatement of `incoming_context`, superfluous pronouns/filler, role downgrades, or missing operational details before signing, list minimal `DELETE` / `REPLACE` / `INSERT` operations. **Anti-paraphrase rule**: NEVER swap synonyms on clean originals — return `"redpen_edits": []` when crisp and authentic.
+  2. **Track 2 (Minimal Red-Pen Surgery `redpen_edits`)**: Even if `"verdict": "PASS"`, if a busy director would cross out redundant restatement of `incoming_context`, superfluous pronouns/filler, role downgrades, or missing operational details before signing, list minimal `DELETE` / `REPLACE` / `INSERT` operations. **Anti-paraphrase rule**: NEVER swap synonyms on clean originals — return `"redpen_edits": []` when crisp and authentic.{esc_instr_cal}
 - Grade `decision_readiness_1_5` honestly (`1` = hard reject, `2` = must rework, `3` = conditional revision, `4` = ready to use, `5` = benchmark human quality).
 - **Output**: Write the valid JSON array to your assigned output file (or print ONLY the valid JSON array directly if read-only), one object per `case_id` in your shard:
 
@@ -1482,7 +1748,7 @@ def export_blind_packets(
         "reason_category": "redundancy_restating_incoming | authority_tone_slip | missing_actionable_detail | ai_template_filler | scope_or_logic_gap | other_substantive_edit",
         "reason": "why a real director crosses out or amends this before signing"
       }}
-    ]
+    ]{esc_json_cal}
   }}
 ]
 ```
@@ -1503,6 +1769,8 @@ def export_blind_packets(
             "split": split,
             "mode": mode,
             "open_persona": persona_tag if mode == "open" else None,
+            "open_persona_sha256": persona_sha if mode == "open" else None,
+            "strictness": eff_strictness if mode == "open" else None,
             "rubric_version": rubric["rubric_version"],
             "dataset_sha256": dataset_sha256,
             "shard_sha256": shard_sha256,
@@ -1515,10 +1783,12 @@ def export_blind_packets(
     return {
         "packet_id": packet_id,
         "exported": len(manifest),
+        "skipped_open_only_human_miss": skipped_open_only_hm,
         "shard_count": len(chunks),
         "shard_size": shard_size,
         "split": split,
         "mode": mode,
+        "strictness": eff_strictness if mode == "open" else None,
         "out_dir": str(out_dir),
         "blind_dir": str(blind_dir),
         "packet_file": str(blind_dir / "calibration_blind_packet.json"),
@@ -1559,6 +1829,7 @@ def import_calibration_verdicts(
     split = str(key_obj.get("split") or "all")
     mode = str(key_obj.get("mode") or "checklist")
     persona_tag = key_obj.get("open_persona")
+    persona_sha = key_obj.get("open_persona_sha256")
     dataset_sha256 = str(key_obj.get("dataset_sha256") or "")
     blind_to_real: dict[str, str] = key_obj.get("blind_to_real") or {}
     items = key_obj.get("ground_truth") or []
@@ -1744,6 +2015,7 @@ def import_calibration_verdicts(
             cal_report=score,
             reviewer_families=reviewer_families,
             open_persona=persona_tag,
+            open_persona_sha256_val=persona_sha,
             dataset_sha256=dataset_sha256,
             packet_id=cur_pid,
             packet_created_at_ns=cur_ns,
@@ -1758,6 +2030,7 @@ def import_calibration_verdicts(
         "split": split,
         "mode": mode,
         "open_persona": persona_tag if mode == "open" else None,
+        "open_persona_sha256": persona_sha if mode == "open" else None,
         "recorded_at": utc_now_iso(),
         "models": judge_ids,
         "host_harness_import": True,
@@ -1785,6 +2058,7 @@ def export_audit_packets(
     drafts_items: list[dict[str, str]],
     out_dir: Path,
     open_persona: str = "",
+    strictness: str = "auto",
     latency_records: list[dict[str, Any]] | None = None,
     positive_meta: dict[str, dict[str, Any]] | None = None,
     shard_size: int = 5,
@@ -1876,7 +2150,19 @@ def export_audit_packets(
     priv_dir.mkdir(parents=True, exist_ok=True)
 
     first_txt = drafts_items[0]["text"] if drafts_items else ""
-    persona_tag, persona_txt = resolve_open_persona(cfg, open_persona, use_zh=_is_cjk_heavy(first_txt))
+    req_strict = (strictness or str((cfg.get("governance") or {}).get("open_strictness") or "auto")).strip().lower()
+    escalation_reason = ""
+    if req_strict == "auto":
+        esc_flag, escalation_reason = detect_saturation_escalation(state_dir, governance=cfg.get("governance"))
+        eff_strictness = "escalated" if esc_flag else "standard"
+    elif req_strict in ("standard", "escalated"):
+        eff_strictness = req_strict
+        escalation_reason = "explicit_flag"
+    else:
+        eff_strictness = "standard"
+        escalation_reason = "fallback_standard"
+    persona_tag, persona_txt = resolve_open_persona(cfg, open_persona, use_zh=_is_cjk_heavy(first_txt), strictness=eff_strictness)
+    persona_sha = open_persona_sha256(persona_txt)
     domain_str = str(cfg.get("domain") or "general_writing")
 
     ordered_chk = list(drafts_items)
@@ -1935,7 +2221,7 @@ def export_audit_packets(
         chk_shard_files.append(str(sf))
     for idx, ch in enumerate(opn_chunks, 1):
         sf = opn_shards_dir / f"shard_{idx:02d}.json"
-        write_json(sf, {"mode": "open", "shard_index": idx, "total_shards": len(opn_chunks), "persona_tag": persona_tag, "open_persona": persona_txt, "cases": ch})
+        write_json(sf, {"mode": "open", "shard_index": idx, "total_shards": len(opn_chunks), "persona_tag": persona_tag, "strictness": eff_strictness, "open_persona": persona_txt, "cases": ch})
         opn_shard_files.append(str(sf))
 
     if len(chk_chunks) <= 1:
@@ -1995,14 +2281,34 @@ def export_audit_packets(
 ]
 ```
 """
+    esc_instr_aud = (
+        "\n  3. **Track 3 (Escalated Guilt-Presumption & Reverse-Proof `suspect_hypotheses`)**: Standard checks hit pass saturation — first list 1–3 concrete quote-backed suspect flaws/AI signals, then run BOTH `blocks_argument_or_action` AND `consistent_with_real_docs` counter-verification in `reverse_proof`. ONLY promote suspects where `blocks_argument_or_action: true` AND `consistent_with_real_docs: false` (`proven_rejectable: true`) into `findings` as high-AI/substantive rejections; DISMISS (`proven_rejectable: false`) whenever authentic real documents legitimately write that way!"
+        if eff_strictness == "escalated"
+        else ""
+    )
+    esc_json_aud = (
+        """,
+    "suspect_hypotheses": [
+      {{
+        "quote": "exact suspicious span",
+        "suspect_reason": "why this looks AI-written or logically flawed",
+        "blocks_argument_or_action": true,
+        "consistent_with_real_docs": false,
+        "reverse_proof": "counter-argument testing real-doc conventions and substantive impact",
+        "proven_rejectable": true
+      }}
+    ]"""
+        if eff_strictness == "escalated"
+        else ""
+    )
     opn_prompt = f"""# RedPen Blind Adversarial Audit (Out-of-Rubric Strict Recipient · Host Reviewer)
 
-- Cases: `{len(opn_cases)}` | Shards: `{len(opn_chunks)}` | Persona: `{persona_tag}`
+- Cases: `{len(opn_cases)}` | Shards: `{len(opn_chunks)}` | Persona: `{persona_tag}` | Strictness: `{eff_strictness}`
 - **Strict Isolation**: Read ONLY your assigned shard inside `blind_open/`. Do NOT read `blind_checklist/`, any rubric, or skill files, and NEVER search the web.
 - {shard_note}
 - Operate strictly WITHOUT a checklist using `open_persona`, each case's `recipient_role_hint`, and `incoming_context` (what the recipient already knows from their incoming request, if present):
   1. **Track 1 (Rejection Gate)**: Reject ONLY for concrete, quote-backed blocking flaws; pass honestly as `"PASS"` if ready to act on.
-  2. **Track 2 (Minimal Red-Pen Surgery `redpen_edits`)**: Even on `"PASS"` drafts, list minimal surgical `DELETE` / `REPLACE` / `INSERT` strokes you would make before signing (e.g. deleting redundant restatement of `incoming_context`, superfluous pronouns/filler, or fixing role/tone slips). **Never** do cosmetic synonym swaps — return `"redpen_edits": []` if crisp and clean.
+  2. **Track 2 (Minimal Red-Pen Surgery `redpen_edits`)**: Even on `"PASS"` drafts, list minimal surgical `DELETE` / `REPLACE` / `INSERT` strokes you would make before signing (e.g. deleting redundant restatement of `incoming_context`, superfluous pronouns/filler, or fixing role/tone slips). **Never** do cosmetic synonym swaps — return `"redpen_edits": []` if crisp and clean.{esc_instr_aud}
 - **Output**: Write the valid JSON array to your assigned file (or print ONLY the valid JSON array directly if read-only):
 
 ```json
@@ -2031,7 +2337,7 @@ def export_audit_packets(
         "reason_category": "redundancy_restating_incoming | authority_tone_slip | missing_actionable_detail | ai_template_filler | scope_or_logic_gap | other_substantive_edit",
         "reason": "concrete reason for red-pen edit"
       }}
-    ]
+    ]{esc_json_aud}
   }}
 ]
 ```
@@ -2059,6 +2365,9 @@ def export_audit_packets(
             "domain": domain_str,
             "rubric_version": rubric["rubric_version"],
             "open_persona": persona_tag,
+            "open_persona_sha256": persona_sha,
+            "open_strictness": eff_strictness,
+            "escalation_reason": escalation_reason,
             "blind_to_real": blind_to_real,
             "real_to_blind": real_to_blind,
             "blind_to_real_checklist": blind_to_real_checklist,
@@ -2086,6 +2395,8 @@ def export_audit_packets(
         "open_packet": str(opn_dir / "audit_open_packet.json"),
         "open_shards": opn_shard_files,
         "open_prompt": str(opn_dir / "audit_open_prompt.md"),
+        "open_strictness": eff_strictness,
+        "escalation_reason": escalation_reason,
         "meta_location": "isolated_in_state_dir",
     }
 
@@ -2107,8 +2418,8 @@ def import_audit_verdicts(
     """Import checklist + adversarial verdicts (merging shards per judge), enforcing dual-channel & content freshness."""
     from ledger import load_validated_verdicts, summarize_verdicts
     from open_diff import compare_checklist_vs_open
-    from reconstruct import _fact_token_recall, evaluate_length_guard
-    from watchlist import ingest_open_findings, ingest_verdicts, load_watchlist, save_watchlist
+    from reconstruct import _fact_token_recall, evaluate_length_guard, summarize_turing_runs
+    from watchlist import ingest_open_findings, ingest_redpen_edits, ingest_verdicts, load_watchlist, save_watchlist
 
     if not checklist_sources:
         raise ValueError("Provide at least one checklist verdict file via --checklist-verdicts")
@@ -2165,6 +2476,8 @@ def import_audit_verdicts(
     source_hashes: dict[str, str] = meta.get("source_hashes") or {}
     domain_str = str(meta.get("domain") or cfg.get("domain") or "general_writing")
     persona_tag = str(meta.get("open_persona") or "strict_recipient")
+    meta_psha = str(meta.get("open_persona_sha256") or "").strip()
+    expected_persona_hashes = {meta_psha} if meta_psha else accepted_open_persona_hashes(cfg, persona_tag)
 
     chk_grouped = group_verdict_sources(checklist_sources)
     opn_grouped = group_verdict_sources(list(open_sources or []))
@@ -2211,6 +2524,7 @@ def import_audit_verdicts(
             rubric_version=rubric["rubric_version"],
             governance=cfg.get("governance"),
             open_persona=persona_tag,
+            open_persona_hashes=expected_persona_hashes,
         )
         if opn_ids
         else []
@@ -2465,9 +2779,15 @@ def import_audit_verdicts(
                 continue
 
     round_hist_p = state_dir / "anchors" / "audit_round_history.jsonl"
+    max_stop_rp_hist = float((cfg.get("governance") or {}).get("stop_signal_max_redpen_rate", 0.20))
     if round_hist_p.is_file():
         for hrec in load_jsonl(round_hist_p):
-            if int(hrec.get("open_p01_findings") or 0) > 0 or hrec.get("dual_channel_complete") is False:
+            hr_rp = hrec.get("redpen_case_rate")
+            if (
+                int(hrec.get("open_p01_findings") or 0) > 0
+                or hrec.get("dual_channel_complete") is False
+                or (isinstance(hr_rp, (int, float)) and float(hr_rp) > max_stop_rp_hist)
+            ):
                 open_dirty_hist_runs.add(str(hrec.get("run_id") or ""))
 
     ledger_sum = summarize_verdicts(
@@ -2485,7 +2805,12 @@ def import_audit_verdicts(
         prev_r_rows = load_jsonl(round_hist_p)
         if prev_r_rows:
             last_prev = prev_r_rows[-1]
-            if int(last_prev.get("open_p01_findings") or 0) > 0 or last_prev.get("dual_channel_complete") is False:
+            lp_rp = last_prev.get("redpen_case_rate")
+            if (
+                int(last_prev.get("open_p01_findings") or 0) > 0
+                or last_prev.get("dual_channel_complete") is False
+                or (isinstance(lp_rp, (int, float)) and float(lp_rp) > max_stop_rp_hist)
+            ):
                 prior_round_dirty = True
     if open_p01_findings > 0 or not dual_channel_complete:
         ledger_sum["clean_tail_rounds"] = 0
@@ -2508,6 +2833,7 @@ def import_audit_verdicts(
             stop_thresh = int((cfg.get("governance") or {}).get("stop_signal_clean_rounds", 2))
             if adj_tail < stop_thresh:
                 ledger_sum["stop_signal"] = False
+    genre_by_cid = {it["case_id"]: it["genre"] for it in drafts_items}
     wl_ing = ingest_verdicts(wl, chk_verdicts, governance=cfg["governance"])
     open_ing: dict[str, Any] = {
         "added_open_sightings": 0,
@@ -2515,13 +2841,30 @@ def import_audit_verdicts(
         "open_newly_ready_to_promote": [],
     }
     if opn_diff:
-        genre_by_cid = {it["case_id"]: it["genre"] for it in drafts_items}
-        all_open_findings = list(opn_diff.get("open_only_novel_findings") or []) + list(
-            opn_diff.get("both_flagged_open_findings") or []
-        )
+        all_open_findings = [
+            f
+            for f in (
+                list(opn_diff.get("open_only_novel_findings") or [])
+                + list(opn_diff.get("both_flagged_open_findings") or [])
+            )
+            if str(f.get("failure_mode_id") or "") != "excessive_draft_latency"
+        ]
         open_ing = ingest_open_findings(
             wl,
             all_open_findings,
+            run_id=run_id,
+            genre_by_case=genre_by_cid,
+            governance=cfg["governance"],
+        )
+    redpen_ing: dict[str, Any] = {
+        "added_redpen_sightings": 0,
+        "redpen_modes_tracked": [],
+        "redpen_newly_ready_to_promote": [],
+    }
+    if opn_verdicts:
+        redpen_ing = ingest_redpen_edits(
+            wl,
+            opn_verdicts,
             run_id=run_id,
             genre_by_case=genre_by_cid,
             governance=cfg["governance"],
@@ -2541,13 +2884,23 @@ def import_audit_verdicts(
     redpen_del_ratios: list[float] = []
     redpen_churn_ratios: list[float] = []
     open_redpen_cases_set: set[str] = set()
+    open_prose_flagged_set: set[str] = set()
     open_redpen_edits_total = 0
+    suspect_total = 0
+    suspect_proven_total = 0
+    suspect_dismissed_total = 0
     for v in opn_verdicts:
+        cid_s = str(v["case_id"])
         if v.get("recipient_role"):
-            roles_assigned.setdefault(v["case_id"], v["recipient_role"])
+            roles_assigned.setdefault(cid_s, v["recipient_role"])
+        if v.get("verdict") != "PASS":
+            open_prose_flagged_set.add(cid_s)
+        suspect_total += int(v.get("suspect_total") or 0)
+        suspect_proven_total += int(v.get("suspect_proven_rejectable") or 0)
+        suspect_dismissed_total += int(v.get("suspect_dismissed_real_convention") or 0)
         r_eds = v.get("redpen_edits") or []
         if isinstance(r_eds, list) and r_eds:
-            open_redpen_cases_set.add(str(v["case_id"]))
+            open_redpen_cases_set.add(cid_s)
             open_redpen_edits_total += len(r_eds)
             for ed in r_eds:
                 if isinstance(ed, dict):
@@ -2559,14 +2912,58 @@ def import_audit_verdicts(
             redpen_churn_ratios.append(float(v.get("redpen_churn_ratio") or 0.0))
     avg_redpen_del_ratio = round(sum(redpen_del_ratios) / len(redpen_del_ratios), 4) if redpen_del_ratios else None
     avg_redpen_churn_ratio = round(sum(redpen_churn_ratios) / len(redpen_churn_ratios), 4) if redpen_churn_ratios else None
+    opn_case_denom = max(1, len(opn_cids)) if opn_cids else 0
+    clean_signoff_cids = sorted(opn_cids - open_prose_flagged_set - open_redpen_cases_set) if opn_cids else []
+    clean_signoff_rate = round(len(clean_signoff_cids) / opn_case_denom, 4) if opn_case_denom else None
+    redpen_case_rate = round(len(open_redpen_cases_set) / opn_case_denom, 4) if opn_case_denom else None
+    open_prose_pass_rate = (
+        round(sum(1 for v in opn_verdicts if v.get("verdict") == "PASS") / max(1, len(opn_verdicts)), 4)
+        if opn_verdicts
+        else None
+    )
+
+    # Prevent premature stop_signal when executive Red-Pen surgery is still active or Paired Turing fool rate lags target!
+    gov_cfg = cfg.get("governance") or {}
+    max_stop_rp = float(gov_cfg.get("stop_signal_max_redpen_rate", 0.20))
+    min_stop_turing = float(gov_cfg.get("stop_signal_min_turing_fool_rate", 0.35))
+    stop_blocked_reasons: list[str] = []
+    if stop_blocked_by_open:
+        stop_blocked_reasons.append("OPEN_P01_FINDINGS")
+    if not dual_channel_complete:
+        stop_blocked_reasons.append("INCOMPLETE_DUAL_CHANNEL")
+    if redpen_case_rate is not None and redpen_case_rate > max_stop_rp:
+        stop_blocked_reasons.append(
+            f"OPEN_REDPEN_SURGERY_ACTIVE: redpen_case_rate={redpen_case_rate:.1%} > {max_stop_rp:.1%} ({len(open_redpen_cases_set)}/{len(opn_cids)} cases still need red-pen surgery)"
+        )
+        ledger_sum["clean_tail_rounds"] = 0
+        ledger_sum["stop_signal"] = False
+    turing_ledger_p = state_dir / "anchors" / "turing_runs.jsonl"
+    latest_tur = summarize_turing_runs(turing_ledger_p).get("latest")
+    if isinstance(latest_tur, dict) and latest_tur.get("turing_fool_rate") is not None:
+        lt_fool = float(latest_tur["turing_fool_rate"])
+        if lt_fool < min_stop_turing:
+            stop_blocked_reasons.append(
+                f"TURING_FOOL_RATE_BELOW_TARGET: latest turing_fool_rate={lt_fool:.1%} < {min_stop_turing:.1%}"
+            )
+            ledger_sum["stop_signal"] = False
+
     strict_recipient_summary = (
         {
             "persona": persona_tag,
+            "strictness": str(meta.get("open_strictness") or "standard"),
+            "escalation_reason": str(meta.get("escalation_reason") or ""),
             "open_models": opn_ids,
             "open_flagged_cases": open_flagged_cases,
             "open_p01_findings": open_p01_findings,
+            "open_prose_pass_rate": open_prose_pass_rate,
+            "clean_signoff_cases": len(clean_signoff_cids),
+            "clean_signoff_rate": clean_signoff_rate,
             "open_redpen_cases": len(open_redpen_cases_set),
+            "redpen_case_rate": redpen_case_rate,
             "open_redpen_edits": open_redpen_edits_total,
+            "suspect_hypotheses_total": suspect_total,
+            "suspect_proven_rejectable": suspect_proven_total,
+            "suspect_dismissed_real_convention": suspect_dismissed_total,
             "avg_substantive_delete_ratio": avg_redpen_del_ratio,
             "avg_redpen_churn_ratio": avg_redpen_churn_ratio,
             "redpen_category_counts": dict(sorted(redpen_cat_counts.items(), key=lambda kv: (-kv[1], kv[0]))),
@@ -2630,8 +3027,8 @@ def import_audit_verdicts(
         gaming_flags.append(f"LOW_FACT_RETENTION: avg_fact_token_recall={avg_frec} (<0.85)")
     if lguard.get("flag"):
         gaming_flags.append(lguard["flag"])
-    if avg_dr is not None and ledger_sum.get("total_p01_findings", 0) == 0 and avg_dr < 3.0:
-        gaming_flags.append(f"HOLLOW_ZERO_DEFECT: 0 P0/P1 penalties but readiness is only {avg_dr}/5.0 (<3.0)")
+    if avg_dr is not None and ledger_sum.get("total_p01_findings", 0) == 0 and open_p01_findings == 0 and avg_dr < 3.5:
+        gaming_flags.append(f"HOLLOW_ZERO_DEFECT: 0 prose P0/P1 penalties but readiness is only {avg_dr}/5.0 (<3.5)")
 
     prev_compare: dict[str, Any] | None = None
     cur_combined_p01 = ledger_sum.get("total_p01_findings", 0) + open_p01_findings
@@ -2689,11 +3086,9 @@ def import_audit_verdicts(
         ux_latency["passed_ux_gate"] = False
         ux_latency["gate_note"] = "Latency score invalidated because quality/fact-retention Goodhart guard fired"
 
-    open_pass_rate = (
-        round(sum(1 for v in opn_verdicts if v.get("verdict") == "PASS") / max(1, len(opn_verdicts)), 4)
-        if opn_verdicts
-        else None
-    )
+    open_pass_rate = open_prose_pass_rate
+    ux_lat_passed = (ux_latency.get("passed_ux_gate") if isinstance(ux_latency, dict) else None)
+    ux_lat_severe = int((ux_latency or {}).get("severe_count") or 0)
     floor_gate = {
         "role": "floor_gate_only",
         "evidence_level": evidence_level,
@@ -2702,9 +3097,17 @@ def import_audit_verdicts(
         "min_coverage_required": min_cov,
         "checklist_p0_rate": ledger_sum.get("p0_rate"),
         "open_pass_rate": open_pass_rate,
+        "open_prose_pass_rate": open_prose_pass_rate,
+        "clean_signoff_rate": clean_signoff_rate,
+        "redpen_case_rate": redpen_case_rate,
+        "ux_latency_passed": ux_lat_passed,
         "checklist_floor_passed": audit_coverage_ok and (ledger_sum.get("p0_cases", 0) == 0),
-        "passed_floor": dual_channel_complete and (ledger_sum.get("p0_cases", 0) == 0) and (open_flagged_cases == 0),
-        "note": "Single-draft pass rate is a floor gate only and requires both checklist and adversarial open channels. True progress is measured by paired Turing fool rate, healthy length ratio, and fact retention.",
+        "passed_prose_floor": dual_channel_complete and (ledger_sum.get("p0_cases", 0) == 0) and (open_flagged_cases == 0),
+        "passed_floor": dual_channel_complete
+        and (ledger_sum.get("p0_cases", 0) == 0)
+        and (open_flagged_cases == 0)
+        and (ux_lat_severe == 0),
+        "note": "Single-draft rejection pass rate is a floor gate only. Track clean_signoff_rate (0 rejection AND 0 red-pen surgery), Paired Turing fool rate, healthy length ratio, and fact retention for real improvement.",
     }
 
     summary = {
@@ -2727,9 +3130,11 @@ def import_audit_verdicts(
         "open_models": opn_ids,
         "open_verdicts": len(opn_verdicts),
         "open_persona": persona_tag if opn_verdicts else None,
+        "open_persona_sha256": meta_psha or None,
         "strict_recipient_summary": strict_recipient_summary,
         "open_p01_findings": open_p01_findings,
         "stop_signal_blocked_by_open": stop_blocked_by_open,
+        "stop_signal_blocked_reasons": stop_blocked_reasons,
         "positive_utility": positive_utility,
         "gaming_alarm": gaming_alarm,
         "model_coverage": chk_cov,
@@ -2741,6 +3146,7 @@ def import_audit_verdicts(
         "open_diff": opn_diff,
         "watchlist_ingest": wl_ing,
         "open_watchlist_ingest": open_ing,
+        "redpen_watchlist_ingest": redpen_ing,
     }
     if eff_sandbox is not None:
         from sandbox import record_sandbox_evaluation
@@ -2812,6 +3218,9 @@ def import_audit_verdicts(
             "run_id": run_id,
             "recorded_at": utc_now_iso(),
             "open_p01_findings": open_p01_findings,
+            "open_redpen_cases": len(open_redpen_cases_set),
+            "redpen_case_rate": redpen_case_rate,
+            "clean_signoff_rate": clean_signoff_rate,
             "dual_channel_complete": dual_channel_complete,
             "checklist_p0_cases": int(ledger_sum.get("p0_cases") or 0),
         },

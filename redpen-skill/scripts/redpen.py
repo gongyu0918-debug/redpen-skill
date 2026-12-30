@@ -24,6 +24,7 @@ from anchor_diff import (  # noqa: E402
 )
 from budget import check_budget  # noqa: E402
 from calibrator import (  # noqa: E402
+    accepted_open_persona_hashes,
     export_audit_packets,
     export_blind_packets,
     import_audit_verdicts,
@@ -243,6 +244,7 @@ def _redact_for_writer(kind: str, rep: dict[str, Any]) -> dict[str, Any]:
     if kind == "audit":
         led = rep.get("ledger_summary") or {}
         ux = rep.get("ux_latency") or {}
+        sr = rep.get("strict_recipient_summary") or {}
         return {
             "writer_view": True,
             "run_id": rep.get("run_id"),
@@ -259,8 +261,27 @@ def _redact_for_writer(kind: str, rep: dict[str, Any]) -> dict[str, Any]:
             "cross_family_cases": led.get("cross_family_cases"),
             "dimension_counts": led.get("dimension_counts"),
             "open_p01_findings": rep.get("open_p01_findings"),
+            "redpen_surgery": {
+                "strictness": sr.get("strictness"),
+                "escalation_reason": sr.get("escalation_reason"),
+                "open_prose_pass_rate": sr.get("open_prose_pass_rate"),
+                "clean_signoff_cases": sr.get("clean_signoff_cases"),
+                "clean_signoff_rate": sr.get("clean_signoff_rate"),
+                "open_redpen_cases": sr.get("open_redpen_cases"),
+                "redpen_case_rate": sr.get("redpen_case_rate"),
+                "open_redpen_edits": sr.get("open_redpen_edits"),
+                "suspect_hypotheses_total": sr.get("suspect_hypotheses_total"),
+                "suspect_proven_rejectable": sr.get("suspect_proven_rejectable"),
+                "suspect_dismissed_real_convention": sr.get("suspect_dismissed_real_convention"),
+                "avg_substantive_delete_ratio": sr.get("avg_substantive_delete_ratio"),
+                "avg_redpen_churn_ratio": sr.get("avg_redpen_churn_ratio"),
+                "redpen_category_counts": sr.get("redpen_category_counts") or {},
+            }
+            if sr
+            else None,
             "stop_signal": led.get("stop_signal"),
             "stop_signal_blocked_by_open": rep.get("stop_signal_blocked_by_open"),
+            "stop_signal_blocked_reasons": rep.get("stop_signal_blocked_reasons") or [],
             "positive_utility": rep.get("positive_utility"),
             "length_guard": rep.get("length_guard"),
             "gaming_alarm": rep.get("gaming_alarm"),
@@ -268,6 +289,7 @@ def _redact_for_writer(kind: str, rep: dict[str, Any]) -> dict[str, Any]:
                 "avg_wall_sec": ux.get("avg_wall_sec"),
                 "p95_wall_sec": ux.get("p95_wall_sec"),
                 "exceeded_count": ux.get("exceeded_count"),
+                "severe_count": ux.get("severe_count"),
                 "passed_ux_gate": ux.get("passed_ux_gate"),
             }
             if ux
@@ -276,7 +298,10 @@ def _redact_for_writer(kind: str, rep: dict[str, Any]) -> dict[str, Any]:
             "open_watchlist_ready_to_promote": (rep.get("open_watchlist_ingest") or {}).get(
                 "open_newly_ready_to_promote", []
             ),
-            "note": "Per-case exam transcripts are isolated in external sidecar state; writer thread receives aggregate metrics only.",
+            "redpen_watchlist_ready_to_promote": (rep.get("redpen_watchlist_ingest") or {}).get(
+                "redpen_newly_ready_to_promote", []
+            ),
+            "note": "Per-case exam transcripts are isolated in external sidecar state; writer thread receives aggregate metrics, category counts & redpen surgery stats only.",
         }
     if kind == "reconstruct":
         sh = rep.get("shadow_judge_report") or {}
@@ -316,6 +341,8 @@ def _redact_for_writer(kind: str, rep: dict[str, Any]) -> dict[str, Any]:
             "domain": rep.get("domain"),
             "run_kind": rep.get("run_kind"),
             "counts_as_progress": rep.get("counts_as_progress"),
+            "passed": rep.get("passed"),
+            "gate_failure_reasons": rep.get("gate_failure_reasons") or [],
             "fresh_pair_count": rep.get("fresh_pair_count"),
             "retest_pair_count": rep.get("retest_pair_count"),
             "pair_count": rep.get("pair_count"),
@@ -981,7 +1008,7 @@ def cmd_reconstruct(args: argparse.Namespace) -> int:
             target_repo=target,
         )
         _print_json(_redact_for_writer("turing", rep) if args.writer_view else rep)
-        return 0
+        return 0 if rep.get("passed", True) else 3
 
     if args.rec_cmd == "gvg-export":
         pairs = export_gold_vs_gold_pairs(
@@ -1087,6 +1114,7 @@ def cmd_calibrate(args: argparse.Namespace) -> int:
                 split=args.split,
                 mode=args.mode,
                 open_persona=args.open_persona,
+                strictness=getattr(args, "strictness", "standard"),
                 shard_size=args.shard_size,
                 gt_dir=gt_path.parent,
             )
@@ -1240,6 +1268,7 @@ def cmd_audit_export(args: argparse.Namespace) -> int:
         drafts_items=items,
         out_dir=Path(args.out_dir).expanduser().resolve(),
         open_persona=args.open_persona,
+        strictness=getattr(args, "strictness", "auto"),
         latency_records=lat_recs,
         positive_meta=positive_meta,
         shard_size=args.shard_size,
@@ -1473,6 +1502,7 @@ def cmd_conveyor(args: argparse.Namespace) -> int:
     if args.conv_cmd == "ingest":
         raw_text = Path(args.file).expanduser().read_text(encoding="utf-8")
         errata_spec = json.loads(args.errata_json) if args.errata_json else None
+        human_miss_spec = json.loads(args.human_miss_json) if getattr(args, "human_miss_json", "") else None
         conv_cfg = cfg.get("conveyor") or {}
         rep = ingest_document(
             state_dir,
@@ -1487,6 +1517,8 @@ def cmd_conveyor(args: argparse.Namespace) -> int:
             source_kind=args.source_kind,
             strict_screen=not args.no_screen,
             errata_spec=errata_spec,
+            human_miss_spec=human_miss_spec,
+            incoming_context=getattr(args, "incoming_context", ""),
             notes=args.notes,
             allow_update=bool(getattr(args, "allow_update", False)),
             custom_genre_rules=conv_cfg.get("genre_rules"),
@@ -1594,11 +1626,16 @@ def cmd_caliper_health(args: argparse.Namespace) -> int:
     cfg = load_config(target, config_path=cfg_p)
     state_dir = Path(cfg["_state_dir"])
     active_rv = ""
+    rmap: dict[str, dict[str, Any]] = {}
     try:
-        active_rv = str(load_rubric(target, cfg).get("rubric_version") or "")
+        rub = load_rubric(target, cfg)
+        active_rv = str(rub.get("rubric_version") or "")
+        rmap = rubric_item_map(rub)
     except Exception:
         active_rv = str((cfg.get("rubric") or {}).get("active_version") or "")
     persona_tag, _ = resolve_open_persona(cfg)
+    cfg_strict = str((cfg.get("governance") or {}).get("open_strictness") or "auto").strip().lower()
+    persona_hashes = accepted_open_persona_hashes(cfg, strictness=cfg_strict)
     out_dir = (
         Path(args.out_dir).expanduser().resolve()
         if args.out_dir
@@ -1608,7 +1645,9 @@ def cmd_caliper_health(args: argparse.Namespace) -> int:
         state_dir,
         rubric_version=active_rv,
         open_persona=persona_tag,
+        open_persona_hashes=persona_hashes,
         governance=cfg.get("governance"),
+        rubric_map=rmap,
         out_dir=out_dir,
     )
     if args.markdown:
@@ -1852,6 +1891,7 @@ def build_parser() -> argparse.ArgumentParser:
     pc_exp.add_argument("--ground-truth", default=None)
     pc_exp.add_argument("--mode", default="checklist", choices=["checklist", "open"])
     pc_exp.add_argument("--open-persona", default="", choices=["", "strict_recipient", "strict_academic", "strict_editor"])
+    pc_exp.add_argument("--strictness", default="auto", choices=["auto", "standard", "escalated"], help="Open mode strictness ('auto' escalates upon saturation; 'escalated' enables guilt-presumption + reverse-proof)")
     pc_exp.add_argument("--split", default="all", choices=["dev", "val", "all"])
     pc_exp.add_argument("--shard-size", type=int, default=5)
     pc_exp.add_argument("--seed", type=int, default=0, help="0 = OS cryptographic entropy (default)")
@@ -1873,6 +1913,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_aexp.add_argument("--arm", default="arm_b")
     p_aexp.add_argument("--dataset", default="")
     p_aexp.add_argument("--open-persona", default="", choices=["", "strict_recipient", "strict_academic", "strict_editor"])
+    p_aexp.add_argument("--strictness", default="auto", choices=["auto", "standard", "escalated"], help="Open strictness: 'auto' escalates to guilt-presumption + reverse-proof upon pass-rate saturation")
     p_aexp.add_argument("--rubric", default=None)
     p_aexp.add_argument("--shard-size", type=int, default=5)
     p_aexp.add_argument("--sandbox", default="", help="Optional sandbox dir to lock arm_b_candidate snapshot hash before judging")
@@ -1937,8 +1978,10 @@ def build_parser() -> argparse.ArgumentParser:
     pcv_i.add_argument("--purpose", default="")
     pcv_i.add_argument("--issuer", default="")
     pcv_i.add_argument("--tier", default="", choices=["", "high", "medium", "low"])
-    pcv_i.add_argument("--source-kind", default="real_clean", choices=["real_clean", "official_errata"])
+    pcv_i.add_argument("--source-kind", default="real_clean", choices=["real_clean", "official_errata", "human_miss"])
     pcv_i.add_argument("--errata-json", default="")
+    pcv_i.add_argument("--human-miss-json", default="", help="JSON spec for subtle human_miss calibration controls")
+    pcv_i.add_argument("--incoming-context", default="", help="Optional known incoming request/context for redundancy auditing")
     pcv_i.add_argument("--no-screen", action="store_true")
     pcv_i.add_argument("--allow-update", action="store_true", help="Allow updating an existing doc_id in place without moving backwards")
     pcv_i.add_argument("--notes", default="")

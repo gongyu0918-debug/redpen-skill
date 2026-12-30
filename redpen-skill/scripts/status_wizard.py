@@ -6,12 +6,14 @@ from pathlib import Path
 import shlex
 from typing import Any
 
-from calibrator import evaluate_active_certifications, resolve_open_persona
+from calibrator import accepted_open_persona_hashes, evaluate_active_certifications, resolve_open_persona
+from caliper_health import detect_outer_loop_triggers
 from common import (
     git_head_short,
     load_config,
     load_rubric,
     resolve_state_path,
+    rubric_item_map,
     run_timestamp_key,
     sidecar_dir_for_repo,
     state_dir_for_target,
@@ -196,11 +198,14 @@ def build_status_report(
 
     active_rv = str(rubric.get("rubric_version") or "")
     persona_tag, _ = resolve_open_persona(cfg)
+    cfg_strict = str((cfg.get("governance") or {}).get("open_strictness") or "auto").strip().lower()
+    persona_hashes = accepted_open_persona_hashes(cfg, strictness=cfg_strict)
     active_certs = evaluate_active_certifications(
         state_dir,
         rubric_version=active_rv,
         governance=cfg.get("governance"),
         open_persona=persona_tag,
+        open_persona_hashes=persona_hashes,
     )
     cert_summary: dict[str, Any] = {}
     certified_checklist = 0
@@ -228,7 +233,9 @@ def build_status_report(
     conv = summarize_conveyor(state_dir)
     cal_pool_n = int((conv.get("by_pool") or {}).get("calibrate", 0))
     errata_total = int((conv.get("by_source_kind") or {}).get("official_errata", 0))
+    hm_total = int((conv.get("by_source_kind") or {}).get("human_miss", 0))
     cal_errata = 0
+    cal_human_miss = 0
     cal_clean = 0
     conv_idx = state_dir / "conveyor" / "index.json"
     if conv_idx.is_file():
@@ -236,12 +243,23 @@ def build_status_report(
             docs_map = json.loads(conv_idx.read_text(encoding="utf-8")).get("docs") or {}
             for d in docs_map.values():
                 if d.get("pool") == "calibrate":
-                    if d.get("source_kind") == "official_errata":
+                    sk = d.get("source_kind")
+                    if sk == "official_errata":
                         cal_errata += 1
+                    elif sk == "human_miss":
+                        cal_human_miss += 1
                     else:
                         cal_clean += 1
         except Exception:
             pass
+
+    outer_triggers = detect_outer_loop_triggers(
+        state_dir,
+        active_certs=active_certs,
+        conveyor_sum=conv,
+        governance=cfg.get("governance"),
+        rubric_map=rubric_item_map(rubric),
+    )
 
     holdout_candidates = [state_dir / "datasets" / "holdout.json"]
     holdouts_dir = state_dir / "holdouts"
@@ -305,38 +323,87 @@ def build_status_report(
                     }
                 )
         else:
-            stage = "READY_FOR_SANDBOX_LOOP"
-            if holdout_cases == 0:
-                next_commands.append(
-                    {
-                        "track": "inner_loop_sandbox",
-                        "title": "Create isolated temporary sandbox and extract dirty briefs from real docs",
-                        "command": f"{cli_prefix} sandbox create --baseline HEAD --out-dir /tmp/redpen_sandbox",
-                    }
-                )
-            elif drafts_cases == 0:
-                next_commands.append(
-                    {
-                        "track": "inner_loop_sandbox",
-                        "title": f"Export {holdout_cases} per-case blind briefs from {holdout_path.name} for 1-case-per-session sandbox drafting",
-                        "command": f"{cli_prefix} reconstruct draft-export --dataset {shlex.quote(str(holdout_path))} --out-dir /tmp/redpen_draft",
-                    }
-                )
+            if outer_triggers.get("needs_outer_recalibration"):
+                stage = "NEEDS_OUTER_RECALIBRATION"
+                cal_val_path = state_dir / "calibration" / "ground_truth_val.json"
+                q_cal_val = shlex.quote(str(cal_val_path))
+                for trg in outer_triggers.get("triggers") or []:
+                    if trg.get("severity") == "blocking":
+                        blockers.append(f"[{trg['code']}] {trg['message']}")
+                trig_codes = {t["code"] for t in (outer_triggers.get("triggers") or []) if t.get("severity") == "blocking"}
+                if "CALIBER_BLINDNESS_SCISSOR" in trig_codes or "UNRESOLVED_HUMAN_SURPLUS" in trig_codes:
+                    next_commands.append(
+                        {
+                            "track": "outer_loop_recalibrate",
+                            "title": "Ingest subtle human_miss hard controls (from Turing-busted or human-edited drafts) into calibrate pool",
+                            "command": (
+                                f"{cli_prefix} conveyor ingest --doc-id HM_01 --title \"...\" --file subtle_flaw.txt "
+                                "--tier high --genre document --source-kind human_miss --pool calibrate "
+                                "--incoming-context \"...\" "
+                                "--human-miss-json '{\"expected_verdict\":\"PASS\",\"expected_edit_categories\":[\"authority_tone_slip\"],\"expected_edit_keywords\":[\"...\"]}'"
+                            ),
+                        }
+                    )
+                if trig_codes & {"CALIBER_BLINDNESS_SCISSOR", "UNRESOLVED_HUMAN_SURPLUS", "UNCALIBRATED_HUMAN_MISS_POOL"}:
+                    next_commands.append(
+                        {
+                            "track": "outer_loop_recalibrate",
+                            "title": "Re-export val calibration split (including human_miss) and re-certify open reviewer in escalated reverse-proof mode",
+                            "command": (
+                                f"{cli_prefix} conveyor export-calibration --split val --out {q_cal_val} && "
+                                f"{cli_prefix} calibrate export --split val --mode open --strictness escalated --ground-truth {q_cal_val} --shard-size 5 --out-dir /tmp/redpen_cal_open"
+                            ),
+                        }
+                    )
+                if "OUT_OF_RUBRIC_WATCHLIST_BACKLOG" in trig_codes:
+                    next_commands.append(
+                        {
+                            "track": "outer_loop_recalibrate",
+                            "title": f"Inspect & graduate {len(outer_triggers['out_of_rubric_ready_ids'])} out-of-rubric READY watchlist mode(s)",
+                            "command": f"{cli_prefix} watchlist list --ready",
+                        }
+                    )
+                if "CORPUS_EXHAUSTION" in trig_codes:
+                    next_commands.append(
+                        {
+                            "track": "outer_loop_recalibrate",
+                            "title": "Replenish sealed pool with fresh unseen real documents before next eval batch",
+                            "command": f"{cli_prefix} conveyor ingest --doc-id FRESH_01 --title \"...\" --file fresh_real.txt --tier high --genre document --pool sealed",
+                        }
+                    )
             else:
-                next_commands.append(
-                    {
-                        "track": "inner_loop_sandbox",
-                        "title": f"Run sharded dual-channel blind audit on {drafts_cases} drafted cases",
-                        "command": f"{cli_prefix} audit-export --drafts-json {shlex.quote(str(drafts_path))} --dataset {shlex.quote(str(holdout_path))} --sandbox /tmp/redpen_sandbox --shard-size 5 --out-dir /tmp/redpen_audit",
-                    }
-                )
-                next_commands.append(
-                    {
-                        "track": "inner_loop_sandbox",
-                        "title": "Run Paired Turing and AB/BA comparison (lock --sandbox on export & import before promoting)",
-                        "command": f"{cli_prefix} reconstruct ab-export --dataset {shlex.quote(str(holdout_path))} --drafts-json {shlex.quote(str(drafts_path))} --sandbox /tmp/redpen_sandbox --shard-size 4 --out-dir /tmp/redpen_ab",
-                    }
-                )
+                stage = "READY_FOR_SANDBOX_LOOP"
+                if holdout_cases == 0:
+                    next_commands.append(
+                        {
+                            "track": "inner_loop_sandbox",
+                            "title": "Create isolated temporary sandbox and extract dirty briefs from real docs",
+                            "command": f"{cli_prefix} sandbox create --baseline HEAD --out-dir /tmp/redpen_sandbox",
+                        }
+                    )
+                elif drafts_cases == 0:
+                    next_commands.append(
+                        {
+                            "track": "inner_loop_sandbox",
+                            "title": f"Export {holdout_cases} per-case blind briefs from {holdout_path.name} for 1-case-per-session sandbox drafting",
+                            "command": f"{cli_prefix} reconstruct draft-export --dataset {shlex.quote(str(holdout_path))} --out-dir /tmp/redpen_draft",
+                        }
+                    )
+                else:
+                    next_commands.append(
+                        {
+                            "track": "inner_loop_sandbox",
+                            "title": f"Run sharded dual-channel blind audit on {drafts_cases} drafted cases",
+                            "command": f"{cli_prefix} audit-export --drafts-json {shlex.quote(str(drafts_path))} --dataset {shlex.quote(str(holdout_path))} --sandbox /tmp/redpen_sandbox --shard-size 5 --out-dir /tmp/redpen_audit",
+                        }
+                    )
+                    next_commands.append(
+                        {
+                            "track": "inner_loop_sandbox",
+                            "title": "Run Paired Turing and AB/BA comparison (lock --sandbox on export & import before promoting)",
+                            "command": f"{cli_prefix} reconstruct ab-export --dataset {shlex.quote(str(holdout_path))} --drafts-json {shlex.quote(str(drafts_path))} --sandbox /tmp/redpen_sandbox --shard-size 4 --out-dir /tmp/redpen_ab",
+                        }
+                    )
         next_commands.append(
             {
                 "track": "outer_loop_health",
@@ -369,9 +436,34 @@ def build_status_report(
         if certified_checklist == 0:
             blockers.append(f"No host reviewer holds an active `val` checklist certification for rubric `{active_rv}`.")
         if certified_open == 0:
-            blockers.append(f"No host reviewer holds an active `val` adversarial open certification for rubric `{active_rv}`.")
+            stale_open_reasons = [
+                f"{k} ({v.get('status')})"
+                for k, v in sorted(active_certs.items())
+                if v.get("mode") == "open" and not v.get("eligible")
+            ]
+            extra_s = f" [inactive: {', '.join(stale_open_reasons[:3])}]" if stale_open_reasons else ""
+            blockers.append(
+                f"No host reviewer holds an active `val` adversarial open certification for rubric `{active_rv}` & active dual-track persona.{extra_s}"
+            )
+        for trg in outer_triggers.get("triggers") or []:
+            if trg.get("severity") == "blocking":
+                blockers.append(f"[{trg['code']}] {trg['message']}")
+        trig_codes_cal = {t["code"] for t in (outer_triggers.get("triggers") or []) if t.get("severity") == "blocking"}
         cal_val_path = cal_gt_path if (has_external_gt and not has_conveyor_cal and cal_gt_path is not None) else (state_dir / "calibration" / "ground_truth_val.json")
         q_cal_val = shlex.quote(str(cal_val_path))
+        if cal_human_miss == 0 and ("CALIBER_BLINDNESS_SCISSOR" in trig_codes_cal or "UNRESOLVED_HUMAN_SURPLUS" in trig_codes_cal):
+            next_commands.append(
+                {
+                    "track": "outer_loop_recalibrate",
+                    "title": "Ingest subtle human_miss hard controls before re-certifying open reviewer",
+                    "command": (
+                        f"{cli_prefix} conveyor ingest --doc-id HM_01 --title \"...\" --file subtle_flaw.txt "
+                        "--tier high --genre document --source-kind human_miss --pool calibrate "
+                        "--incoming-context \"...\" "
+                        "--human-miss-json '{\"expected_verdict\":\"PASS\",\"expected_edit_categories\":[\"authority_tone_slip\"],\"expected_edit_keywords\":[\"...\"]}'"
+                    ),
+                }
+            )
         if has_conveyor_cal and not cal_val_path.is_file():
             next_commands.append(
                 {
@@ -389,11 +481,18 @@ def build_status_report(
                 }
             )
         if certified_open == 0:
+            cal_strict_flag = (
+                " --strictness escalated"
+                if ("CALIBER_BLINDNESS_SCISSOR" in trig_codes_cal or "UNRESOLVED_HUMAN_SURPLUS" in trig_codes_cal)
+                else ""
+            )
             next_commands.append(
                 {
                     "track": "step_3_calibrate",
-                    "title": "Export sharded adversarial open calibration packet (persona auto-resolved from profile)",
-                    "command": f"{cli_prefix} calibrate export --split val --mode open --ground-truth {q_cal_val} --shard-size 5 --out-dir /tmp/redpen_cal_open",
+                    "title": "Export sharded adversarial open calibration packet (auto-escalated reverse-proof mode when saturated)"
+                    if cal_strict_flag
+                    else "Export sharded adversarial open calibration packet (persona auto-resolved from profile)",
+                    "command": f"{cli_prefix} calibrate export --split val --mode open{cal_strict_flag} --ground-truth {q_cal_val} --shard-size 5 --out-dir /tmp/redpen_cal_open",
                 }
             )
 
@@ -425,7 +524,15 @@ def build_status_report(
         "watchlist_counts": wl_counts,
         "watchlist_ready_ids": wl_ready_ids,
         "conveyor": conv,
-        "calibrate_pool_breakdown": {"total": cal_pool_n, "clean": cal_clean, "official_errata": cal_errata, "total_errata_all_pools": errata_total},
+        "calibrate_pool_breakdown": {
+            "total": cal_pool_n,
+            "clean": cal_clean,
+            "official_errata": cal_errata,
+            "human_miss": cal_human_miss,
+            "total_errata_all_pools": errata_total,
+            "total_human_miss_all_pools": hm_total,
+        },
+        "outer_loop_triggers": outer_triggers,
         "datasets": {"holdout_cases": holdout_cases, "drafts_cases": drafts_cases},
         "pending_packets": pending,
         "reconstruct_runs": rec_sum["total_runs"],
@@ -457,7 +564,7 @@ def render_status_markdown(report: dict[str, Any]) -> str:
             [
                 f"- **Domain / Rubric**: `{report.get('domain')}` · `{report.get('rubric_version')}` ({report.get('rubric_items')} clauses)",
                 f"- **State Dir**: `{report.get('state_dir')}` (`{report.get('storage_mode')}`)",
-                f"- **Calibrate Pool**: {cb.get('clean', 0)} authoritative clean + {cb.get('official_errata', 0)} counter-examples/errata (total {cb.get('total', 0)})",
+                f"- **Calibrate Pool**: {cb.get('clean', 0)} authoritative clean + {cb.get('official_errata', 0)} errata + {cb.get('human_miss', 0)} human_miss subtle controls (total {cb.get('total', 0)})",
                 f"- **Certified Calipers**: checklist={c.get('checklist', 0)}, adversarial_open={c.get('open', 0)} | GVG passed: {len(report.get('gvg_passed_judges') or [])}",
                 f"- **Datasets**: holdout={ds.get('holdout_cases', 0)}, drafts={ds.get('drafts_cases', 0)}",
                 f"- **Watchlist**: {report.get('watchlist_counts') or {}} (ready: {len(report.get('watchlist_ready_ids') or [])})",
@@ -475,6 +582,13 @@ def render_status_markdown(report: dict[str, Any]) -> str:
                 lines.append(f"  - shard: `{sf}`")
             if len(p.get("shard_files") or []) > 8:
                 lines.append(f"  - ... ({len(p['shard_files']) - 8} more shard files)")
+
+    outer_tr = report.get("outer_loop_triggers") or {}
+    tr_list = outer_tr.get("triggers") or []
+    if tr_list:
+        lines.extend(["", "## Outer-Loop Triggers"])
+        for t in tr_list:
+            lines.append(f"- **[{str(t.get('severity') or 'info').upper()}] `{t.get('code')}`**: {t.get('message')}")
 
     blockers = report.get("blockers") or []
     if blockers:

@@ -85,13 +85,16 @@ rp --target <SKILL_REPO> conveyor ingest --doc-id LOW_01  --title "..." --file r
 rp --target <SKILL_REPO> conveyor ingest --doc-id EVAL_01 --title "..." --file fresh_news_1.txt     --tier high   --genre news --pool sealed
 rp --target <SKILL_REPO> conveyor ingest --doc-id EVAL_02 --title "..." --file fresh_news_2.txt     --tier medium --genre news --pool sealed
 
-# Ingest frozen dirty counter-examples (logic contradictions, heavy AI tone) and published errata
+# Ingest frozen dirty counter-examples, published errata, and subtle human_miss red-pen controls
 rp --target <SKILL_REPO> conveyor ingest --doc-id ERR_01 --title "..." --file dirty_or_correction_1.txt --tier high --genre news \
   --source-kind official_errata --pool sealed \
   --errata-json '{"expected_verdict":"FAIL","expected_rubric_ids":["R1.1"],"error_summary":"Line items sum to 165, not 180"}'
 rp --target <SKILL_REPO> conveyor ingest --doc-id ERR_02 --title "..." --file dirty_or_correction_2.txt --tier high --genre news \
   --source-kind official_errata --pool sealed \
   --errata-json '{"expected_verdict":"FAIL","expected_rubric_ids":["R2.1"],"error_summary":"Unapproved decision announced as final"}'
+rp --target <SKILL_REPO> conveyor ingest --doc-id HM_01 --title "..." --file subtle_human_miss_1.txt --tier high --genre news \
+  --source-kind human_miss --pool calibrate --incoming-context "Summary of facts recipient already knows" \
+  --human-miss-json '{"expected_verdict":"PASS","expected_edit_categories":["redundancy_restating_incoming"],"expected_edit_keywords":["restates","redundant"]}'
 
 # Strictly one-way promotion: sealed -> eval (keep EVAL_* in eval; promote calibration controls -> calibrate)
 rp --target <SKILL_REPO> conveyor promote --doc-ids HIGH_01,HIGH_02,MID_01,MID_02,LOW_01,ERR_01,ERR_02,EVAL_01,EVAL_02 --to-pool eval
@@ -103,8 +106,8 @@ rp --target <SKILL_REPO> conveyor export-calibration --split dev --out cal_dev.j
 rp --target <SKILL_REPO> conveyor export-eval --max-docs 12 --out eval_batch.json
 ```
 
-### Stage 1 · Outer Loop: Calibrate Your Host Models
-`val` certification strictly requires `coverage_rate >= 0.95`, `pos_n >= 1`, `neg_n >= 1`, `defect_recall >= 0.80`, checklist `defect_localization_recall >= 0.50` (with non-empty `expected_rubric_ids`), `weighted_fpr <= 0.10`, zero high-tier `P0` false positives, and zero rubric/schema/severity-cap violations. Omit `--open-persona` to auto-select from `config.json` / domain (`strict_academic` for academic, `strict_recipient` otherwise):
+### Stage 1 · Outer Loop: Calibrate Your Host Models (Continuous Ratchet)
+`val` certification strictly requires `coverage_rate >= 0.95`, `pos_n >= 1`, `neg_n >= 1`, `defect_recall >= 0.80`, checklist `defect_localization_recall >= 0.50` (with non-empty `expected_rubric_ids`), `weighted_fpr <= 0.10`, zero high-tier `P0` false positives, zero length tail distortion (`length_distortion_alarm == false`), non-inverted tier monotonicity (`tier_monotonicity_ok != false`), active dual-track `open_persona_sha256` binding, `hard_human_miss_recall >= 0.70` & `clean_redpen_churn_rate <= 0.08` on `human_miss` controls, and zero rubric/schema/severity-cap violations. `status --markdown` and `caliper-health --markdown` automatically re-engage the Outer Loop (`NEEDS_OUTER_RECALIBRATION`) whenever a Caliber Blindness Scissor fires (single-draft prose pass `>= 90%` while Paired Turing `< 25%`), unresolved human surplus is logged, or `>= 3` out-of-rubric watchlist modes accumulate:
 
 ```bash
 # Checklist calibration (repeat --verdicts for EVERY shard & EVERY host model)
@@ -113,7 +116,7 @@ rp --target <SKILL_REPO> calibrate import --packet-dir /tmp/redpen_cal_chk \
   --verdicts model_a@fam_a=/tmp/redpen_cal_chk/out_a_s01.json \
   --verdicts model_b@fam_b=/tmp/redpen_cal_chk/out_b_s01.json
 
-# Adversarial checklist-free calibration (auto-resolves strict_recipient / strict_academic / strict_editor)
+# Adversarial checklist-free calibration (auto-resolves strict_recipient / strict_academic / strict_editor; pass --strictness escalated upon pass-rate saturation)
 rp --target <SKILL_REPO> calibrate export --split val --mode open --ground-truth cal_val.json --shard-size 5 --out-dir /tmp/redpen_cal_open
 rp --target <SKILL_REPO> calibrate import --packet-dir /tmp/redpen_cal_open \
   --verdicts model_a@fam_a=/tmp/redpen_cal_open/out_a_s01.json \
@@ -174,7 +177,7 @@ rp --target <SKILL_REPO> reconstruct turing-import --packet-dir /tmp/redpen_turi
   --verdicts model_b@fam_b=/tmp/redpen_turing/t_b_s01.json --verdicts model_b@fam_b=/tmp/redpen_turing/t_b_s02.json \
   --sandbox /tmp/redpen_sandbox --writer-view
 
-# 7. Promote ONLY after all latest snapshot-bound gates pass (refuses unevaluated, failed, or modified sandboxes)
+# 7. Promote ONLY after all required latest snapshot-bound gates pass (default: audit + ab + turing; refuses unevaluated, incomplete, failed, or modified sandboxes)
 rp --target <SKILL_REPO> sandbox diff --sandbox /tmp/redpen_sandbox
 rp --target <SKILL_REPO> sandbox promote --sandbox /tmp/redpen_sandbox
 rp --target <SKILL_REPO> sandbox clean --sandbox /tmp/redpen_sandbox

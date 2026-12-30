@@ -322,6 +322,100 @@ def ingest_turing_clues(
     }
 
 
+def ingest_redpen_edits(
+    watchlist: dict[str, Any],
+    open_verdicts: list[dict[str, Any]],
+    *,
+    run_id: str,
+    genre_by_case: dict[str, str] | None = None,
+    governance: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Harvest Track-2 minimal surgical redpen_edits into watchlist under the two-strike / cross-family gate."""
+    gov = dict(DEFAULT_GOVERNANCE)
+    if governance:
+        gov.update(governance)
+    min_genres = int(gov["watchlist_min_genres"])
+    min_families = int(gov["watchlist_min_families"])
+
+    items = watchlist.setdefault("items", {})
+    added = 0
+    tracked: list[str] = []
+    newly_ready: list[str] = []
+    gmap = genre_by_case or {}
+
+    for rec in open_verdicts:
+        cid = str(rec.get("case_id") or "")
+        rev_id = str(rec.get("reviewer_id") or "open_reviewer")
+        fam = str(rec.get("reviewer_family") or "unknown")
+        genre = gmap.get(cid, str(rec.get("genre") or "document"))
+        for ed in rec.get("redpen_edits") or []:
+            if not isinstance(ed, dict):
+                continue
+            cat = str(ed.get("reason_category") or "other_substantive_edit").strip().lower()
+            if not cat:
+                cat = "other_substantive_edit"
+            fmid = cat if cat.startswith("redpen_") else f"redpen_{cat}"
+            entry = items.get(fmid)
+            if entry is None:
+                entry = {
+                    "failure_mode_id": fmid,
+                    "status": "WATCHING",
+                    "source": "redpen_surgery",
+                    "rubric_ids": ["REDPEN_SURGERY"],
+                    "genres": [],
+                    "reviewer_families": [],
+                    "severities": ["P1"],
+                    "preferred_carrier": "L2_domain_leaf",
+                    "fast_track_l1_p0": False,
+                    "promoted_at": None,
+                    "promoted_carrier": None,
+                    "promoted_note": None,
+                    "sightings": [],
+                }
+                items[fmid] = entry
+
+            dedup_key = (run_id, cid, rev_id, "REDPEN_SURGERY")
+            existing_keys = {
+                (s["run_id"], s["case_id"], s.get("reviewer_id", ""), s["rubric_id"])
+                for s in entry["sightings"]
+            }
+            if dedup_key in existing_keys:
+                continue
+
+            op_lbl = str(ed.get("op") or "REPLACE").upper()
+            q_txt = str(ed.get("quote") or "")[:140]
+            rsn_txt = str(ed.get("reason") or "")[:180]
+            entry["sightings"].append(
+                {
+                    "run_id": run_id,
+                    "case_id": cid,
+                    "genre": genre,
+                    "reviewer_id": rev_id,
+                    "reviewer_family": fam,
+                    "severity": "P1",
+                    "rubric_id": "REDPEN_SURGERY",
+                    "recommended_carrier": "L2_domain_leaf",
+                    "evidence_quote": q_txt,
+                    "reason": f"[RedPen {op_lbl}] {rsn_txt}",
+                }
+            )
+            added += 1
+            tracked.append(fmid)
+            for field, val in (("genres", genre), ("reviewer_families", fam)):
+                if val not in entry[field]:
+                    entry[field].append(val)
+            if entry["status"] == "WATCHING":
+                if len(entry["genres"]) >= min_genres or len(entry["reviewer_families"]) >= min_families:
+                    entry["status"] = "READY_TO_PROMOTE"
+                    newly_ready.append(fmid)
+
+    return {
+        "added_redpen_sightings": added,
+        "redpen_modes_tracked": sorted(set(tracked)),
+        "redpen_newly_ready_to_promote": sorted(set(newly_ready)),
+    }
+
+
 def retire_item(watchlist: dict[str, Any], failure_mode_id: str, *, note: str) -> dict[str, Any]:
     items = watchlist.get("items") or {}
     if failure_mode_id not in items:

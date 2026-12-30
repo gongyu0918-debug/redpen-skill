@@ -143,7 +143,11 @@ def screen_document_cleanliness(
     if require_issuer and not (issuer_name or "").strip():
         reasons.append("MISSING_ISSUER: issuer metadata is required")
 
-    min_chars = 80 if (genre.lower() in ("errata", "correction") or source_kind == "official_errata") else 150
+    min_chars = (
+        80
+        if (genre.lower() in ("errata", "correction") or source_kind in ("official_errata", "human_miss"))
+        else 150
+    )
     if chars < min_chars:
         reasons.append(f"TOO_SHORT_OR_TRUNCATED: cleaned body has only {chars} chars (minimum {min_chars})")
     if chars < 350 and _ATTACHMENT_STUB_RE.search(body):
@@ -414,6 +418,8 @@ def ingest_document(
     strip_chrome: bool = True,
     strict_screen: bool = True,
     errata_spec: dict[str, Any] | None = None,
+    human_miss_spec: dict[str, Any] | None = None,
+    incoming_context: str = "",
     notes: str = "",
     allow_update: bool = False,
     custom_genre_rules: list[dict[str, str]] | None = None,
@@ -423,6 +429,10 @@ def ingest_document(
     """Ingest a real document into the 4-pool conveyor with canonical doc_id & pool-boundary protection."""
     if pool not in POOL_INDEX:
         raise ValueError(f"Invalid pool '{pool}'; expected one of {POOL_ORDER}")
+    if source_kind not in ("real_clean", "official_errata", "human_miss"):
+        raise ValueError(
+            f"Invalid source_kind '{source_kind}'; expected 'real_clean', 'official_errata', or 'human_miss'."
+        )
     clean_doc_id = (doc_id or "").strip()
     if (
         not clean_doc_id
@@ -515,6 +525,9 @@ def ingest_document(
     else:
         pool_history.append({"pool": pool, "at": utc_now_iso(), "note": "updated_in_place"})
 
+    eff_hm_spec = dict(human_miss_spec) if isinstance(human_miss_spec, dict) else (dict(errata_spec) if (source_kind == "human_miss" and isinstance(errata_spec, dict)) else None)
+    eff_incoming = str(incoming_context or (eff_hm_spec or {}).get("incoming_context") or "").strip()
+
     rec: dict[str, Any] = {
         "doc_id": doc_id,
         "title": title.strip(),
@@ -533,7 +546,9 @@ def ingest_document(
         "source_kind": source_kind,
         "content_sha256": digest,
         "text_file": rel_doc_file,
-        "errata_spec": errata_spec,
+        "errata_spec": errata_spec if source_kind == "official_errata" else None,
+        "human_miss_spec": eff_hm_spec if source_kind == "human_miss" else None,
+        "incoming_context": eff_incoming,
         "notes": notes.strip(),
         "ingested_at": (existing_rec.get("ingested_at") if existing_rec else None) or utc_now_iso(),
     }
@@ -678,7 +693,7 @@ def export_calibration_ground_truth(
         d
         for d in sorted(all_docs.values(), key=lambda x: x["doc_id"])
         if d["pool"] in pools
-        and d["purpose"] not in exclude_purposes
+        and (d.get("source_kind", "real_clean") in ("official_errata", "human_miss") or d["purpose"] not in exclude_purposes)
         and (split == "all" or d.get("cal_split") == split)
     ]
     limits = max_per_tier or {}
@@ -706,9 +721,37 @@ def export_calibration_ground_truth(
                     "source_kind": "official_errata",
                     "expected_verdict": es.get("expected_verdict", "FAIL"),
                     "expected_rubric_ids": list(es.get("expected_rubric_ids") or []),
+                    "incoming_context": str(es.get("incoming_context") or d.get("incoming_context") or "").strip(),
                     "text_file": d["text_file"],
                     "source_brief": es.get("source_brief", ""),
                     "notes": f"[Official Errata] {es.get('error_summary') or es.get('defect_description') or d.get('notes', '')}",
+                }
+            )
+            continue
+        if sk == "human_miss":
+            hm = d.get("human_miss_spec") or d.get("errata_spec") or {}
+            items.append(
+                {
+                    "case_id": d["doc_id"],
+                    "split": doc_split,
+                    "genre": hm.get("original_genre") or d["genre"],
+                    "purpose": d["purpose"],
+                    "chars": d.get("chars", 0),
+                    "length_bucket": d["length_bucket"],
+                    "fine_length_bucket": classify_fine_length_bucket(int(d.get("chars") or 0)),
+                    "quality_tier": d["quality_tier"],
+                    "quality_weight": d["quality_weight"],
+                    "issuer_name": d.get("issuer_name", ""),
+                    "source_kind": "human_miss",
+                    "expected_verdict": hm.get("expected_verdict", "PASS"),
+                    "expected_rubric_ids": list(hm.get("expected_rubric_ids") or []),
+                    "incoming_context": str(hm.get("incoming_context") or d.get("incoming_context") or "").strip(),
+                    "expected_edit_categories": list(hm.get("expected_edit_categories") or []),
+                    "expected_edit_keywords": list(hm.get("expected_edit_keywords") or []),
+                    "expected_edit_ops": list(hm.get("expected_edit_ops") or []),
+                    "text_file": d["text_file"],
+                    "source_brief": hm.get("source_brief", ""),
+                    "notes": f"[Human Miss] {hm.get('error_summary') or hm.get('defect_description') or d.get('notes', '')}",
                 }
             )
             continue
