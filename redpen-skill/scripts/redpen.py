@@ -273,6 +273,7 @@ def _redact_for_writer(kind: str, rep: dict[str, Any]) -> dict[str, Any]:
                 "suspect_hypotheses_total": sr.get("suspect_hypotheses_total"),
                 "suspect_proven_rejectable": sr.get("suspect_proven_rejectable"),
                 "suspect_dismissed_real_convention": sr.get("suspect_dismissed_real_convention"),
+                "suspect_by_lens": sr.get("suspect_by_lens") or {},
                 "avg_substantive_delete_ratio": sr.get("avg_substantive_delete_ratio"),
                 "avg_redpen_churn_ratio": sr.get("avg_redpen_churn_ratio"),
                 "redpen_category_counts": sr.get("redpen_category_counts") or {},

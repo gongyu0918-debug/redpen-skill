@@ -143,6 +143,10 @@ _ACADEMIC_GENRES = (
     "论文", "学术论文", "学位论文", "期刊论文", "开题报告", "文献综述", "综述",
     "paper", "journal_paper", "thesis", "dissertation", "literature_review", "academic",
 )
+_NEWS_GENRES = (
+    "新闻稿", "新闻", "通稿", "消息", "通讯", "报道", "评论", "特稿", "快讯", "时评", "新闻通稿", "央媒",
+    "news", "press_release", "wire_story", "journalism", "editorial", "op_ed", "feature_article", "dispatch",
+)
 
 
 def _is_cjk_heavy(text: str) -> bool:
@@ -243,7 +247,7 @@ def infer_recipient_role(text: str, genre: str, source_brief: str = "", domain: 
     g = (genre or "").strip()
     g_low = g.lower()
     dom = (domain or "").strip().lower()
-    use_zh = _is_cjk_heavy(text) or _is_cjk_heavy(genre)
+    use_zh = _is_cjk_heavy(text) or bool(re.search(r"[\u4e00-\u9fff]", genre or ""))
     head_text = "\n".join(text.splitlines()[:14])
 
     if "academic" in dom or any(k in g_low for k in _ACADEMIC_GENRES):
@@ -254,6 +258,11 @@ def infer_recipient_role(text: str, genre: str, source_brief: str = "", domain: 
                 return "核心期刊综述栏目匿名审稿专家"
             return f"核心期刊匿名盲审专家（文体：{g or '学术论文'}）"
         return f"Anonymous senior peer reviewer ({g or 'academic manuscript'})"
+
+    if "news" in dom or "journalism" in dom or "media" in dom or any(k in g_low for k in _NEWS_GENRES):
+        if use_zh:
+            return f"权威新闻媒体终审值班主编兼事实核查把关人（体裁：{g or '新闻稿'}）"
+        return f"Senior managing editor & fact-checking desk at a flagship news agency ({g or 'news release'})"
 
     if use_zh:
         addressee = ""
@@ -297,30 +306,32 @@ _REDPEN_TRACK2_ADDENDUM_ZH = (
 )
 
 _ESCALATED_GUILT_REVERSE_PROOF_EN = (
-    " [SATURATION ESCALATION · Enhanced Guilt-Presumption & Reverse-Proof Protocol]: Standard single-draft checks have approached 100% pass saturation. "
-    "Do NOT rubber-stamp polished prose! Before passing ANY draft, you MUST execute three strict adversarial steps in `suspect_hypotheses`: "
-    "(1) Suspect Generation (Hunt Concrete High-AI / Fidelity Flaws): strongly presume the draft is AI-generated; list 1–3 concrete quote-backed suspect signals across three high-yield lenses: "
-    "(a) Source Fidelity & Scope Boundary (when `source_brief`/`incoming_context` is given: did the draft invent procedural outcomes, commitments, or distribution scopes NOT in the brief, restate known incoming facts, or dilute/alter fixed institutional or technical terms from the brief?); "
-    "(b) Genre Fit & Textbook AI Over-Engineering (forcing uniform abstract noun-phrase subheadings onto a short flowing document, burying a standalone overarching/effective-date clause inside a sub-item, converting an unnumbered closing instruction into a parallel numbered item, or writing mechanical recap prose instead of direct complete lists); "
-    "(c) Argument/Action Gaps & Tone Slips (unsupported conclusions, vague or shifting actors, redundant prefixes/titles, hollow template booster tails). "
-    "(2) Rigorous Reverse-Proof (`reverse_proof`): for EACH suspect, test BOTH (a) `blocks_argument_or_action` (does this genuinely alter authority/fidelity/actionability or betray unmistakable non-human AI writing?) "
-    "and (b) `consistent_with_real_docs` (would a benchmark authoritative human original in this EXACT genre legitimately write this way?). "
-    "ANTI-RATIONALIZATION RULE: NEVER excuse unprompted source extrapolation, altered fixed terms, or textbook AI restructuring with 'maybe some office/author writes it like this' — only true genre/statutory conventions (standard formulas, attachment references, public-release redactions, or harmless web-capture chrome) count as `consistent_with_real_docs: true`! "
-    "(3) Verdict Promotion: ONLY if `blocks_argument_or_action: true` AND `consistent_with_real_docs: false`, mark `proven_rejectable: true` and promote it into `findings` as a formal high-AI / substantive rejection (`CONDITIONAL_PASS` or `FAIL`). "
-    "If genuine real-doc convention applies (`consistent_with_real_docs: true`), honestly dismiss (`proven_rejectable: false`) and PASS clean originals with `redpen_edits: []`!"
+    " [SATURATION ESCALATION · Multi-Lens Guilt-Presumption & Reverse-Proof Protocol]: Standard single-draft checks have approached 100% pass saturation. "
+    "Do NOT rubber-stamp polished prose, and do NOT stop at surface formatting! Before passing ANY draft, execute three strict adversarial steps in `suspect_hypotheses`: "
+    "(1) Full 4-Lens Prosecution (produce 4 quote-backed suspects — 1 per lens across ALL FOUR lenses below, prioritizing deep substantive flaws BEFORE surface form, NEVER skipping a lens before passing a draft; tag each with `guilt_lens`): "
+    "(a) `liability_authority` [HIGHEST PRIORITY — Liability, Blame-Shift, Offense & Register-Gravity Presumption]: presume publishing or signing this draft will cause real-world blowback — assume the writer is subtly shifting blame, arguing back or lecturing superiors in an accountability reply, offending the recipient's authority/dignity, using an unduly casual/perfunctory register on a serious assignment (signaling disrespect), making unauthorized procedural/policy/budget commitments that leave the leader no room to maneuver, assigning duties to external/peer parties without sign-off, or leaving accountability ambiguous; hunt verbatim evidence; "
+    "(b) `focus_drift_intrusion` [HIGH PRIORITY — Hierarchy, Topic Drift & 'Saying What Must Not Be Said' Presumption]: presume the draft buries the primary decision or news lead under uniform secondary filler, drifts off-topic, or injects material that MUST NOT appear here (unrecorded procedures/figures/distribution lists not in `source_brief`, internal working details, disputes, or speculative claims leaked into a public/media release, redundant restatement of `incoming_context` the recipient already knows, or unrequested scope expansion); "
+    "(c) `logic_mindset` [HIGH PRIORITY — Whole-Document Logic, Institutional Mindset & Situational Attitude Calibration]: presume the whole piece is a smooth shell whose problem→evidence→conclusion→action chain is broken (generic remedies disconnected from stated issues, empty slogans with no verifiable actor/lever, logical leaps), OR whose situational attitude & register baseline miss the real-world stakes implied by `source_brief`/`incoming_context` — specifically hunt LLM drift into flat neutral customer-service/consultant detachment: (i) accountability/remediation replies must show earnest urgency and full ownership without defensive arguing; (ii) downward reprimands/bulletins must stay stern and restrained without abusive heat OR soft-soaping praise; (iii) upward requests must stay deferential while conveying real urgency and leaving decision power intact (neither cold form-filling nor ultimatum pressure); (iv) flagship public/media releases must stay assured, objective, and fact-anchored rather than sloganizing or casual; "
+    "(d) `ai_form_overengineering` [FOURTH LENS — Genre Form & Textbook AI Over-Engineering]: after probing (a)–(c), also inspect textbook AI restructuring (forcing uniform abstract subheadings onto short flowing prose, burying standalone governing/effective clauses inside sub-items, numbering an overarching closing directive, or mechanical recap prose instead of direct lists). "
+    "(2) Gold-Benchmark Reverse-Proof (`reverse_proof`): for EACH suspect, test BOTH (a) `blocks_argument_or_action` (does this genuinely create liability/blame-shift/offense/attitude blowback, derail focus/scope, break whole-document logic/posture, or betray unmistakable non-human AI writing?) "
+    "and (b) `consistent_with_real_docs` (would a flagship, authoritative published gold original — such as a state-published official document or flagship news-agency dispatch — in this EXACT genre legitimately write this way?). "
+    "ANTI-PARANOIA & ANTI-RATIONALIZATION BALANCE: Legitimate firm accountability directives, crisp understated real-world prose (NEVER demand melodramatic flattery or fake humility!), standard statutory formulas, macro policy framing, authoritative journalistic scene-setting, public-release redactions, and harmless web-capture chrome are `consistent_with_real_docs: true` — NEVER falsely accuse gold originals of 'offending', 'wrong attitude', or 'drifting'! Conversely, NEVER excuse genuine blame-shifting, defensive arguing in accountability replies, perfunctory casual register on grave matters, unauthorized extrapolation, forbidden/off-topic intrusions, broken problem-solution logic, or textbook AI restructuring with 'maybe some office/writer writes it like this'! "
+    "(3) Verdict Promotion: ONLY if `blocks_argument_or_action: true` AND `consistent_with_real_docs: false`, mark `proven_rejectable: true` and promote it into `findings` as a formal substantive/high-AI rejection (`CONDITIONAL_PASS` or `FAIL`). "
+    "If genuine flagship real-doc convention applies (`consistent_with_real_docs: true`), honestly dismiss (`proven_rejectable: false`) and PASS clean originals with `redpen_edits: []`!"
 )
 
 _ESCALATED_GUILT_REVERSE_PROOF_ZH = (
-    " 【饱和升级模式 · 增强有罪推定 + 反向证伪把关】：常规单篇检测已趋近 100% 通过率（预设初筛进入饱和失效区），严禁因为文字表面工整就顺手放行！"
+    " 【饱和升级模式 · 多维有罪推定 + 金标反向证伪把关】：常规单篇检测已趋近 100% 通过率（预设初筛进入饱和失效区），严禁因文字表面工整就顺手放行，更绝不能只停留在表面格式挑刺！"
     "对每篇稿件必须先完成三步严苛反向论证并写入 `suspect_hypotheses`："
-    "① 强制列疑（聚焦三类高发 AI/隐蔽硬伤罗盘）：先默认本稿大概率是 AI 代写，逐篇对照 `source_brief`（来料速记/要求）与 `incoming_context`（收文方已知前提）重点排查并列 1–3 个带原文引述的疑点："
-    "(a) 来料边界与术语忠实度：是否凭空增补了来料未载的程序定论、后续承诺或分发/抄送范围，是否啰嗦复述收文方已知的来文内容，或为了避词而篡改稀释来料中的固定法定/专业/制度术语；"
-    "(b) 体裁体式与教科书式 AI 过度规整：是否违背该文种短/长篇自然结构，把本应直叙的短文机械硬拆成清一色的抽象名词短语小标题、把统领全文的生效/兜底条款塞进分条尾巴或强行编入并列序号，或把应直接列明的完整清单改写成凑数式汇报/提纲；"
-    "(c) 论证落地与权责语感：是否存在结论缺依据、主语/责任主体疏离模糊、冗余重复称谓/前缀、叠音语病或空洞对称套话尾句；"
-    "② 严苛反向论证（reverse_proof）：逐条做两项检验——(a) `blocks_argument_or_action`：该疑点是否确实改变权责/来料忠实度、阻碍结论成立或执行落地，或构成确凿的高 AI 非真稿特征？(b) `consistent_with_real_docs`：同级别、同文种的权威标杆真实原稿是否本来就应如此书写？"
-    "【反和稀泥铁律】绝不允许用“也许个别单位/作者偶尔也这么写”替凭空增补未载程序、篡改固定术语或教科书式过度重构开脱；只有真正属于该文种的法定/成熟真实惯例（如标准行业套语、正文外公开版脱敏省略、无伤大雅的网页采集残符等）才判 `consistent_with_real_docs: true`！"
-    "③ 成立即打回：凡同时满足 `blocks_argument_or_action: true` 且 `consistent_with_real_docs: false`，必须设 `proven_rejectable: true` 并升格写入 `findings` 作为高 AI 味或实质缺陷打回（`CONDITIONAL_PASS` 或 `FAIL`）；"
-    "若确属真实权威原稿惯例（`consistent_with_real_docs: true`），则诚实设 `proven_rejectable: false` 排除疑点、保护真稿零误杀；不够退稿但明显不如真稿干脆的，则下沉写入 `redpen_edits`。"
+    "① 四重有罪推定（魂与骨优先于皮相，必须逐一核查全部 4 个维度，每个维度各列 1 条带原文引述的疑点、共 4 条，严禁跳过任一维度就放行，并标注 `guilt_lens`）："
+    "(a) `liability_authority`【最高优先 · 权责、冒犯、规格失当与「发出即出事」有罪推定】：先假设这篇稿子一签发/一发布就会出事故、背锅或让收文方拍桌子，假设对方正在暗中甩锅推责、在问责/督办回复里争辩顶撞或反指上级、隐蔽逼宫、冒犯层级尊严、对严肃交办事项用轻飘敷衍/大白话口吻显得根本没当回事、越权拍板把话说死不留余地、未会签替外部门派活、跳步授权（把意向/原则通过写成既成定论或擅编分送范围）、或用“有关部门”悬空主责——请用原文证据把埋雷处揪出来；"
+    "(b) `focus_drift_intrusion`【高优先 · 主次失衡、偏题与「写出不该写的东西」有罪推定】：先假设作者抓不住核心矛盾，存在段落主次倒挂/平均用力、写着写着顺嘴跑偏，或把「不该写进本稿的东西」硬塞进来（如来料未载却脑补程序/数据/分发范围、把内部博弈/未定草案/家丑敏感细节写进公开稿或新闻稿、大段复述 `incoming_context` 收文方早已知道的来文前提、无关背景套话占半篇而把核心决定或核心新闻点埋没）；"
+    "(c) `logic_mindset`【高优先 · 整篇论证断链与政务/态度温差心智错位有罪推定】：先假设整篇稿件只是表面通顺的空转拼盘——一方面检查“问题/现状—依据—结论—落地抓手”是否两张皮（前文说的病和后文开的药对不上、只喊空口号无责任人与可核查抓手、因果跳跃）；另一方面对照 `source_brief` / `incoming_context` 场景先定好应有的「态度温差与郑重度基准线」，严查大模型退化回“中立理性客服/顾问腔、平铺直叙或和稀泥”：（1）被问责/督办整改回复须诚恳紧张、立行立改、绝不争辩反指；（2）质询/追责/批评下级须冷峻克制、不骂人也绝不说好话给台阶；（3）向上请示求批复须谦抑恳请、托出紧迫感且把拍板权完整留给上级，既不冷冰冰填表也不逼宫；（4）权威对外/央媒发布须笃定客观、事实锚定，绝不喊空口号或轻浮口语化；"
+    "(d) `ai_form_overengineering`【第四维度 · 体式结构与教科书式 AI 过度规整】：在深挖完前三轴之后，同样必须核查是否违背该文种自然体式（把短篇直叙文机械强拆成清一色抽象名词短语小标题、把统领全文的生效/兜底条款塞进分条尾巴或强行编入并列序号、把直白清单写成凑数式汇报或空洞对称尾句）。"
+    "② 金标反向证伪（reverse_proof）：逐条做两项检验——(a) `blocks_argument_or_action`：该疑点是否确实带来权责/冒犯/甩锅/态度规格翻车风险、偏题或写出不该写的东西、整篇逻辑/心智硬伤，或确凿的高 AI 非真稿特征？(b) `consistent_with_real_docs`：国家级公开发布真稿或央媒等权威标杆原稿在同级别、同体裁下是否本来就如此书写？"
+    "【防神经过敏与反和稀泥双铁律】一方面，国家级公文合法的压实责任/严肃部署/平实克制行文（绝不强迫AI写出浮夸假客套！）、法定套语、宏观政策定调、央媒新闻合法的背景铺垫与客观报道、公开版脱敏省略及无害网页残符，均属 `consistent_with_real_docs: true`，绝不能草木皆兵误判成“冒犯”“态度不对”或“偏题”；另一方面，绝不允许用“也许个别单位/作者偶尔也这么写”替真实甩锅顶撞、严肃事项敷衍大白话、问责回函辩解、来料外脑补、偏题塞入不该写的内容、整篇逻辑两张皮或教科书式 AI 重构开脱！"
+    "③ 成立即打回：凡同时满足 `blocks_argument_or_action: true` 且 `consistent_with_real_docs: false`，必须设 `proven_rejectable: true` 并升格写入 `findings` 作为实质硬伤或高 AI 味打回（`CONDITIONAL_PASS` 或 `FAIL`）；"
+    "若确属国家级/权威标杆真稿惯例（`consistent_with_real_docs: true`），则诚实设 `proven_rejectable: false` 排除疑点、保护真稿零误杀；不够退稿但明显不如真稿干脆的，则下沉写入 `redpen_edits`。"
 )
 
 
@@ -512,14 +523,29 @@ def _sanitize_redpen_edits(raw_edits: Any, *, doc_chars: int = 0) -> tuple[list[
     }
 
 
-def _sanitize_suspect_hypotheses(raw_hyps: Any) -> tuple[list[dict[str, Any]], dict[str, int]]:
-    """Sanitize escalated guilt-presumption suspect hypotheses & enforce real-doc reverse-proof dismissal guard."""
+_VALID_GUILT_LENSES = {
+    "liability_authority",
+    "focus_drift_intrusion",
+    "logic_mindset",
+    "ai_form_overengineering",
+    "other",
+}
+
+
+def _sanitize_suspect_hypotheses(raw_hyps: Any) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Sanitize escalated multi-lens guilt-presumption suspect hypotheses & enforce real-doc reverse-proof dismissal guard."""
     if not isinstance(raw_hyps, list):
-        return [], {"suspect_total": 0, "suspect_proven_rejectable": 0, "suspect_dismissed_real_convention": 0}
+        return [], {
+            "suspect_total": 0,
+            "suspect_proven_rejectable": 0,
+            "suspect_dismissed_real_convention": 0,
+            "suspect_by_lens": {},
+        }
     cleaned: list[dict[str, Any]] = []
     proven_n = 0
     dismissed_n = 0
-    for item in raw_hyps[:6]:
+    by_lens: dict[str, dict[str, int]] = {}
+    for item in raw_hyps[:8]:
         if not isinstance(item, dict):
             continue
         q_ok, q_s = is_substantive_text(item.get("quote"), min_chars=2, min_cjk=1)
@@ -527,17 +553,24 @@ def _sanitize_suspect_hypotheses(raw_hyps: Any) -> tuple[list[dict[str, Any]], d
         rp_ok, rp_s = is_substantive_text(item.get("reverse_proof"), min_chars=3, min_cjk=2)
         if not (q_ok and sr_ok and rp_ok):
             continue
+        raw_lens = str(item.get("guilt_lens") or "other").strip().lower()
+        lens = raw_lens if raw_lens in _VALID_GUILT_LENSES else "other"
         blocks = parse_bool_strict(item.get("blocks_argument_or_action", False))
         real_ok = parse_bool_strict(item.get("consistent_with_real_docs", False))
         raw_proven = parse_bool_strict(item.get("proven_rejectable", False))
         # Hard anti-FP guard: if reverse-proof finds authentic real docs legitimately write this way, it CANNOT be proven rejectable!
         proven = bool(raw_proven and blocks and (not real_ok))
+        st = by_lens.setdefault(lens, {"total": 0, "proven": 0, "dismissed": 0})
+        st["total"] += 1
         if proven:
             proven_n += 1
-        elif real_ok or (not proven):
+            st["proven"] += 1
+        else:
             dismissed_n += 1
+            st["dismissed"] += 1
         cleaned.append(
             {
+                "guilt_lens": lens,
                 "quote": q_s[:400],
                 "suspect_reason": sr_s[:240],
                 "blocks_argument_or_action": blocks,
@@ -550,6 +583,7 @@ def _sanitize_suspect_hypotheses(raw_hyps: Any) -> tuple[list[dict[str, Any]], d
         "suspect_total": len(cleaned),
         "suspect_proven_rejectable": proven_n,
         "suspect_dismissed_real_convention": dismissed_n,
+        "suspect_by_lens": by_lens,
     }
 
 
@@ -694,14 +728,16 @@ def _sanitize_verdict(
     # (proven_rejectable=true) yet the judge forgot to promote it into findings, auto-promote it cleanly into a P1 finding!
     if review_mode == "open" and proven_hypotheses and not [f for f in cleaned_findings if f["recommended_carrier"] not in NON_REAL_CARRIERS and f["severity"] in ("P0", "P1")]:
         for ph in proven_hypotheses[:3]:
+            lens_tag = str(ph.get("guilt_lens") or "other")
+            fmid_auto = f"reverse_proven_{lens_tag}" if lens_tag in _VALID_GUILT_LENSES and lens_tag != "other" else "reverse_proven_ai_or_logic_flaw"
             cleaned_findings.append(
                 {
                     "rubric_id": "OPEN_NEW",
-                    "failure_mode_id": "reverse_proven_ai_or_logic_flaw",
+                    "failure_mode_id": fmid_auto,
                     "severity": "P1",
                     "evidence_quote": ph["quote"],
                     "reason": f"{ph['suspect_reason']} [Reverse-proof: {ph['reverse_proof']}]"[:360],
-                    "basis": "escalated_reverse_proof",
+                    "basis": f"escalated_reverse_proof:{lens_tag}",
                     "recommended_carrier": "L2_domain_leaf",
                 }
             )
@@ -1692,7 +1728,7 @@ def export_blind_packets(
 """
     else:
         esc_instr_cal = (
-            "\n  3. **Track 3 (Escalated Guilt-Presumption & Reverse-Proof `suspect_hypotheses`)**: Standard checks have saturated — list 1–3 concrete suspect spans first, then run BOTH `blocks_argument_or_action` AND `consistent_with_real_docs` counter-verification in `reverse_proof`. Promote ONLY suspects where `blocks_argument_or_action: true` AND `consistent_with_real_docs: false` (`proven_rejectable: true`) into `findings`; DISMISS (`proven_rejectable: false`) whenever authentic real docs legitimately write that way!"
+            "\n  3. **Track 3 (Escalated Multi-Lens Guilt-Presumption & Reverse-Proof `suspect_hypotheses`)**: Standard checks have saturated — list 4 concrete suspect spans (1 per lens across ALL FOUR lenses: `liability_authority` [blame-shift/offense/arguing back/casual register on grave matters/unauthorized commitments leaving no room], `focus_drift_intrusion` [priority inversion/topic drift/saying what must not be said], `logic_mindset` [whole-document logic breaks & situational attitude/register mismatch vs neutral consultant drift], `ai_form_overengineering` [textbook AI restructuring]), prioritizing deep substantive flaws BEFORE surface form and NEVER skipping a lens before passing. Then run BOTH `blocks_argument_or_action` AND `consistent_with_real_docs` counter-verification in `reverse_proof` against flagship published gold originals. Promote ONLY suspects where `blocks_argument_or_action: true` AND `consistent_with_real_docs: false` (`proven_rejectable: true`) into `findings`; DISMISS (`proven_rejectable: false`) whenever authentic flagship originals legitimately write that way!"
             if eff_strictness == "escalated"
             else ""
         )
@@ -1700,11 +1736,12 @@ def export_blind_packets(
             """,
     "suspect_hypotheses": [
       {{
+        "guilt_lens": "liability_authority | focus_drift_intrusion | logic_mindset | ai_form_overengineering",
         "quote": "exact suspicious span",
-        "suspect_reason": "why this looks AI-written or logically flawed",
+        "suspect_reason": "why this creates liability/blame-shift, focus drift/intrusion, logic/mindset break, or AI over-engineering",
         "blocks_argument_or_action": true,
         "consistent_with_real_docs": false,
-        "reverse_proof": "counter-argument testing real-doc conventions and substantive impact",
+        "reverse_proof": "counter-argument testing flagship published gold conventions and substantive impact",
         "proven_rejectable": true
       }}
     ]"""
@@ -2282,7 +2319,7 @@ def export_audit_packets(
 ```
 """
     esc_instr_aud = (
-        "\n  3. **Track 3 (Escalated Guilt-Presumption & Reverse-Proof `suspect_hypotheses`)**: Standard checks hit pass saturation — first list 1–3 concrete quote-backed suspect flaws/AI signals, then run BOTH `blocks_argument_or_action` AND `consistent_with_real_docs` counter-verification in `reverse_proof`. ONLY promote suspects where `blocks_argument_or_action: true` AND `consistent_with_real_docs: false` (`proven_rejectable: true`) into `findings` as high-AI/substantive rejections; DISMISS (`proven_rejectable: false`) whenever authentic real documents legitimately write that way!"
+        "\n  3. **Track 3 (Escalated Multi-Lens Guilt-Presumption & Reverse-Proof `suspect_hypotheses`)**: Standard checks hit pass saturation — first list 4 concrete quote-backed suspect spans (1 per lens across ALL FOUR lenses: `liability_authority` [blame-shift/offense/arguing back/casual register on grave matters/unauthorized commitments leaving no room], `focus_drift_intrusion` [priority inversion/topic drift/saying what must not be said], `logic_mindset` [whole-document logic breaks & situational attitude/register mismatch vs neutral consultant drift], `ai_form_overengineering` [textbook AI restructuring]), prioritizing deep substantive flaws BEFORE surface form and NEVER skipping a lens before passing. Then run BOTH `blocks_argument_or_action` AND `consistent_with_real_docs` counter-verification in `reverse_proof` against flagship published gold originals. ONLY promote suspects where `blocks_argument_or_action: true` AND `consistent_with_real_docs: false` (`proven_rejectable: true`) into `findings`; DISMISS (`proven_rejectable: false`) whenever authentic flagship documents legitimately write that way!"
         if eff_strictness == "escalated"
         else ""
     )
@@ -2290,11 +2327,12 @@ def export_audit_packets(
         """,
     "suspect_hypotheses": [
       {{
+        "guilt_lens": "liability_authority | focus_drift_intrusion | logic_mindset | ai_form_overengineering",
         "quote": "exact suspicious span",
-        "suspect_reason": "why this looks AI-written or logically flawed",
+        "suspect_reason": "why this creates liability/blame-shift, focus drift/intrusion, logic/mindset break, or AI over-engineering",
         "blocks_argument_or_action": true,
         "consistent_with_real_docs": false,
-        "reverse_proof": "counter-argument testing real-doc conventions and substantive impact",
+        "reverse_proof": "counter-argument testing flagship published gold conventions and substantive impact",
         "proven_rejectable": true
       }}
     ]"""
@@ -2889,6 +2927,7 @@ def import_audit_verdicts(
     suspect_total = 0
     suspect_proven_total = 0
     suspect_dismissed_total = 0
+    suspect_by_lens_agg: dict[str, dict[str, int]] = {}
     for v in opn_verdicts:
         cid_s = str(v["case_id"])
         if v.get("recipient_role"):
@@ -2898,6 +2937,12 @@ def import_audit_verdicts(
         suspect_total += int(v.get("suspect_total") or 0)
         suspect_proven_total += int(v.get("suspect_proven_rejectable") or 0)
         suspect_dismissed_total += int(v.get("suspect_dismissed_real_convention") or 0)
+        for lk, lv in (v.get("suspect_by_lens") or {}).items():
+            if isinstance(lv, dict):
+                dst = suspect_by_lens_agg.setdefault(str(lk), {"total": 0, "proven": 0, "dismissed": 0})
+                dst["total"] += int(lv.get("total") or 0)
+                dst["proven"] += int(lv.get("proven") or 0)
+                dst["dismissed"] += int(lv.get("dismissed") or 0)
         r_eds = v.get("redpen_edits") or []
         if isinstance(r_eds, list) and r_eds:
             open_redpen_cases_set.add(cid_s)
@@ -2964,6 +3009,7 @@ def import_audit_verdicts(
             "suspect_hypotheses_total": suspect_total,
             "suspect_proven_rejectable": suspect_proven_total,
             "suspect_dismissed_real_convention": suspect_dismissed_total,
+            "suspect_by_lens": suspect_by_lens_agg,
             "avg_substantive_delete_ratio": avg_redpen_del_ratio,
             "avg_redpen_churn_ratio": avg_redpen_churn_ratio,
             "redpen_category_counts": dict(sorted(redpen_cat_counts.items(), key=lambda kv: (-kv[1], kv[0]))),

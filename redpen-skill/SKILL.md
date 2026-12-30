@@ -116,7 +116,7 @@ rp --target <SKILL_REPO> calibrate import --packet-dir /tmp/redpen_cal_chk \
   --verdicts model_a@fam_a=/tmp/redpen_cal_chk/out_a_s01.json \
   --verdicts model_b@fam_b=/tmp/redpen_cal_chk/out_b_s01.json
 
-# Adversarial checklist-free calibration (auto-resolves strict_recipient / strict_academic / strict_editor; pass --strictness escalated upon pass-rate saturation)
+# Adversarial checklist-free calibration (auto-resolves strict_recipient / strict_academic / strict_editor + newsroom desk; auto-escalates upon pass saturation to 4-lens guilt-presumption [liability_authority, focus_drift_intrusion, logic_mindset, ai_form_overengineering] + gold-benchmark reverse-proof)
 rp --target <SKILL_REPO> calibrate export --split val --mode open --ground-truth cal_val.json --shard-size 5 --out-dir /tmp/redpen_cal_open
 rp --target <SKILL_REPO> calibrate import --packet-dir /tmp/redpen_cal_open \
   --verdicts model_a@fam_a=/tmp/redpen_cal_open/out_a_s01.json \

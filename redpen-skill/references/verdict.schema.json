@@ -38,12 +38,27 @@
     "suspect_total": {"type": "integer", "minimum": 0},
     "suspect_proven_rejectable": {"type": "integer", "minimum": 0},
     "suspect_dismissed_real_convention": {"type": "integer", "minimum": 0},
+    "suspect_by_lens": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "total": {"type": "integer", "minimum": 0},
+          "proven": {"type": "integer", "minimum": 0},
+          "dismissed": {"type": "integer", "minimum": 0}
+        }
+      }
+    },
     "suspect_hypotheses": {
       "type": "array",
       "items": {
         "type": "object",
         "required": ["quote", "suspect_reason", "blocks_argument_or_action", "consistent_with_real_docs", "reverse_proof", "proven_rejectable"],
         "properties": {
+          "guilt_lens": {
+            "type": "string",
+            "enum": ["liability_authority", "focus_drift_intrusion", "logic_mindset", "ai_form_overengineering", "other"]
+          },
           "quote": {"type": "string", "minLength": 1},
           "suspect_reason": {"type": "string", "minLength": 1},
           "blocks_argument_or_action": {"type": "boolean"},
